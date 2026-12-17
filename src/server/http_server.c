@@ -250,7 +250,6 @@ static const char *json_member(const char *obj, const char *key) {
     return NULL;
 }
 
-__attribute__((noinline))
 static bool json_find_bool(const char *obj, const char *key, bool def, bool *valid) {
     const char *p = json_member(obj, key);
     if (!p) return def;
@@ -274,7 +273,6 @@ static int json_find_int(const char *obj, const char *key, int def) {
     return n > INT_MAX ? INT_MAX : (int)n;
 }
 
-__attribute__((noinline))
 static bool read_message_content(const char *p, char *out, size_t cap) {
     out[0] = '\0';
     if (!p) return false;
@@ -417,10 +415,51 @@ static int extract_tool_calls_json(const char *text, char *out, size_t out_sz) {
     return n_calls;
 }
 
+static bool append_tool_calls(const char *arr, char *content, size_t cap) {
+    size_t used = strlen(content);
+    const char *p = skip_space(arr + 1);
+    while (*p && *p != ']') {
+        const char *end = json_value_end(p);
+        const char *fn = json_member(p, "function");
+        const char *name = json_member(fn, "name");
+        const char *args = json_member(fn, "arguments");
+        if (!end || !name || *name != '"' || !args || (*args != '{' && *args != '"'))
+            return false;
+        const char *ne = json_value_end(name), *ae = json_value_end(args);
+        if (!ne || !ae || ne - name > INT_MAX || ae - args > INT_MAX) return false;
+        int n = snprintf(content + used, cap - used,
+                         "%s<tool_call>\n{\"name\": %.*s, \"arguments\": ",
+                         used ? "\n" : "", (int)(ne - name), name);
+        if (n < 0 || (size_t)n >= cap - used) return false;
+        used += (size_t)n;
+        if ((size_t)(ae - args) >= cap - used) return false;
+        if (*args == '"') {
+            parse_json_str(args, content + used, cap - used);
+            if (!content[used]) {
+                if (cap - used < 3) return false;
+                memcpy(content + used, "{}", 3);
+            }
+            used += strlen(content + used);
+        } else {
+            memcpy(content + used, args, (size_t)(ae - args));
+            used += (size_t)(ae - args);
+        }
+        static const char tail[] = "}\n</tool_call>";
+        if (sizeof(tail) > cap - used) return false;
+        memcpy(content + used, tail, sizeof(tail));
+        used += sizeof(tail) - 1;
+        p = skip_space(end);
+        if (*p != ',') return *p == ']';
+        p = skip_space(p + 1);
+    }
+    return *p == ']';
+}
+
 static bool build_prompt_from_messages(const char *json, bool inkling, bool enable_thinking, char *out, size_t out_sz) {
     const char *arr = json_member(skip_space(json), "messages");
     if (!arr || *arr != '[') return false;
 
+    if (out_sz < 512) return false;
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, out_sz - pos,
                             inkling ? "<|message_system|><|content_text|>Thinking effort level: %s"
@@ -430,12 +469,10 @@ static bool build_prompt_from_messages(const char *json, bool inkling, bool enab
     // Fix 9: Inject OpenAI "tools":[...] definitions into Qwen4 native <tools> system schema
     const char *ta = json_member(json, "tools");
     if (ta && strstr(json, "\"tool_choice\":\"none\"") == NULL) {
-        const char *te = ta ? find_json_balanced(ta, '[', ']') : NULL;
-        if (ta && te && (size_t)(te - ta) < 32768 && pos + (size_t)(te - ta) + 512 < out_sz) {
+        const char *te = find_json_balanced(ta, '[', ']');
+        if (te && (size_t)(te - ta) < 32768 && pos + (size_t)(te - ta) + 512 < out_sz) {
             pos += (size_t)snprintf(out + pos, out_sz - pos,
-                inkling ? "\n\n# Tools\nFunction signatures:\n<tools>\n%.*s\n</tools>\n"
-                "Return function calls inside <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>."
-                : "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
+                "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
                 "Function signatures within <tools></tools> XML tags:\n<tools>\n%.*s\n</tools>\n"
                 "For each function call, return a json object with function name and arguments within "
                 "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
@@ -470,11 +507,18 @@ static bool build_prompt_from_messages(const char *json, bool inkling, bool enab
         size_t obj_len = (size_t)(obj_end - p);
         char role[32] = "user";
         parse_json_str(json_member(p, "role"), role, sizeof(role));
-        char *content = malloc(obj_len + 1);
+        if (pos >= out_sz) return false;
+        const char *calls = !strcmp(role, "assistant") ? json_member(p, "tool_calls") : NULL;
+        size_t cap = calls && *calls == '[' ? out_sz - pos : obj_len + 1;
+        char *content = malloc(cap);
         if (!content) return false;
-        bool has_content = read_message_content(json_member(p, "content"), content, obj_len + 1);
+        bool has_content = read_message_content(json_member(p, "content"), content, cap);
+        if (calls && *calls == '[' && !append_tool_calls(calls, content, cap)) {
+            free(content);
+            return false;
+        }
 
-        if (has_content) {
+        if (has_content || content[0]) {
             const char *fmt;
             if (!strcmp(role, "assistant"))
                 fmt = inkling ? "<|message_model|><|content_text|>%s<|end_message|><|content_model_end_sampling|>"
@@ -655,6 +699,10 @@ static void send_http_response(int fd, const char *status, const char *ctype, co
     if (body && len > 0) send_all(fd, body, len);
 }
 
+static void send_json(int fd, const char *body, size_t len) {
+    send_http_response(fd, "200 OK", "application/json", body, len);
+}
+
 static void *handle_client(void *arg) {
     client_arg_t *ca = (client_arg_t *)arg;
     srv_ctx_t *ctx = ca->ctx;
@@ -722,11 +770,11 @@ static void *handle_client(void *arg) {
                          st.vram_gib, jko_sys_read_rss_mib(), st.load_s, watts > 0 ? watts : 0.0,
                          st.prompt_tokens, st.generated_tokens, st.prefill_ms,
                          ctx->sys.has_xdna_npu ? "true" : "false");
-        send_http_response(fd, "200 OK", "application/json", body, (size_t)n);
+        send_json(fd, body, (size_t)n);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/sessions") == 0) {
         char sb[2048];
         int n = jko_engine_sessions_json(ctx->eng, sb, sizeof(sb));
-        send_http_response(fd, "200 OK", "application/json", sb, (size_t)n);
+        send_json(fd, sb, (size_t)n);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/sessions/reset") == 0) {
         char sid[64] = {0};
         if (hdr_end) {
@@ -738,14 +786,14 @@ static void *handle_client(void *arg) {
         }
         jko_engine_reset_session(ctx->eng, sid[0] ? sid : "*");
         const char *ok = "{\"status\":\"reset\"}";
-        send_http_response(fd, "200 OK", "application/json", ok, strlen(ok));
+        send_json(fd, ok, strlen(ok));
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         const char *hb = "{\"status\":\"ok\",\"engine\":\"jaikooo\",\"version\":\"2.3.0\",\"vendor\":\"Ninmu Labs\"}";
-        send_http_response(fd, "200 OK", "application/json", hb, strlen(hb));
+        send_json(fd, hb, strlen(hb));
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/theme") == 0) {
         char tb[256];
         int n = read_omarchy_theme_json(tb, sizeof(tb));
-        send_http_response(fd, "200 OK", "application/json", tb, (size_t)n);
+        send_json(fd, tb, (size_t)n);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
         jko_gen_stats_t st;
         jko_engine_get_stats(ctx->eng, &st);
@@ -753,27 +801,13 @@ static void *handle_client(void *arg) {
         double rss   = jko_sys_read_rss_mib();
         char mb[1536];
         int n = snprintf(mb, sizeof(mb),
-                         "# HELP jaikooo_decode_tps Last request decode throughput (tokens/sec)\n"
-                         "# TYPE jaikooo_decode_tps gauge\n"
-                         "jaikooo_decode_tps %.2f\n"
-                         "# HELP jaikooo_prefill_ms Last request prefill latency (ms)\n"
-                         "# TYPE jaikooo_prefill_ms gauge\n"
-                         "jaikooo_prefill_ms %.2f\n"
-                         "# HELP jaikooo_spec_al Last request DFlash2 acceptance length\n"
-                         "# TYPE jaikooo_spec_al gauge\n"
-                         "jaikooo_spec_al %.2f\n"
-                         "# HELP jaikooo_vram_gib Allocated GPU VRAM (GiB)\n"
-                         "# TYPE jaikooo_vram_gib gauge\n"
-                         "jaikooo_vram_gib %.2f\n"
-                         "# HELP jaikooo_rss_mib Process Host RAM RSS (MiB)\n"
-                         "# TYPE jaikooo_rss_mib gauge\n"
-                         "jaikooo_rss_mib %.1f\n"
-                         "# HELP jaikooo_watts Live Strix Halo APU package power (W)\n"
-                         "# TYPE jaikooo_watts gauge\n"
-                         "jaikooo_watts %.1f\n"
-                         "# HELP jaikooo_requests_total Total chat completion requests served\n"
-                         "# TYPE jaikooo_requests_total counter\n"
-                         "jaikooo_requests_total %llu\n",
+                         "# TYPE jaikooo_decode_tps gauge\njaikooo_decode_tps %.2f\n"
+                         "# TYPE jaikooo_prefill_ms gauge\njaikooo_prefill_ms %.2f\n"
+                         "# TYPE jaikooo_spec_al gauge\njaikooo_spec_al %.2f\n"
+                         "# TYPE jaikooo_vram_gib gauge\njaikooo_vram_gib %.2f\n"
+                         "# TYPE jaikooo_rss_mib gauge\njaikooo_rss_mib %.1f\n"
+                         "# TYPE jaikooo_watts gauge\njaikooo_watts %.1f\n"
+                         "# TYPE jaikooo_requests_total counter\njaikooo_requests_total %llu\n",
                          st.decode_tps, st.prefill_ms, st.spec_accept_len,
                          st.vram_gib, rss, watts > 0 ? watts : 0.0,
                          (unsigned long long)atomic_load(&ctx->requests_total));

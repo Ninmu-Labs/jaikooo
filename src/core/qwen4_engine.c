@@ -1728,6 +1728,7 @@ static void q4_forward_batch(
     // Ensure physical KV pages are allocated for [base_pos .. base_pos + B - 1]
     if (!e->cb_active && !kv_session_ensure_pages(e, e->cur_session, base_pos + B)) {
         fprintf(stderr, "[jaikooo/kv] Paged KV pool exhausted at pos=%u+%u (max_ctx=%u)\n", base_pos, B, e->max_ctx);
+        if (out_preds) memset(out_preds, 0, (size_t)B * sizeof(uint32_t));
         return;
     }
 
@@ -4367,11 +4368,11 @@ static void *cbatch_worker(void *arg) {
                             sl->df_warm = true;
                         }
                     }
-                    if (hit_sys_ckpt || (is_last && sl->same_sid_hit && e->pos > e->sessions[pick].ckpt_pos)) {
+                    if (hit_sys_ckpt) {
                         engine_save_ckpt(e);
                         e->sessions[pick].ckpt_pos   = e->ckpt_pos;
                         e->sessions[pick].ckpt_valid = true;
-                        if (hit_sys_ckpt) sl->sys_ckpt_target = 0;
+                        sl->sys_ckpt_target = 0;
                     }
                     sl->prefill_idx += (int)chunk;
                     if (is_last) {
@@ -4426,7 +4427,7 @@ static void *cbatch_worker(void *arg) {
             cb_slot_t *sl = &slots[sole_slot];
             jko_cb_req_t *r = sl->req;
             int rem = r->max_tokens - sl->n_gen;
-            if (rem >= 2 && e->sessions[sole_slot].pos + Q4_MAX_B < e->max_ctx) {
+            if (rem >= 2 && e->sessions[sole_slot].pos + Q4_PLU_MAX_B < e->max_ctx) {
                 engine_bind_session_ptrs(e, (uint32_t)sole_slot);
                 const float *inj_ptr = (sl->pend_inj_cnt > 0)
                     ? (e->dflash_taps + (size_t)sl->pend_inj_off * (5ULL * Q4_D_MODEL)) : NULL;
