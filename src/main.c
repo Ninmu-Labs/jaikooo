@@ -58,13 +58,16 @@ static int exec_hub(int argc, char **argv, const char *sub) {
     return 127;
 }
 
+#define SERVE_USAGE "%s serve [-m MODEL] [--draft MODEL] [--mmproj FILE] [--ctx N] [--kv-q8|--kv-q4] " \
+                   "[--sessions 1..8] [--port N] [--bind IP] [--telemetry-log FILE]\n"
+
 static void print_usage(const char *a) {
     printf(
         "jaikooo — Bare-Metal Linux LLM Engine for AMD Strix Halo (gfx1151 + Zen 5)\n"
         "Usage:\n"
         "  %s doctor | probe | inspect <gguf> [s2] | bench-kernels <gguf> | optimize <in> <out>\n"
         "  %s run [options]    -m <p> --draft <p> -p <txt> -n <N> --ctx <N> --kv-q8|--kv-q4 --mmproj <p> --image <p> --think --raw\n"
-        "  %s serve [options]  -m <p> --draft <p> --mmproj <p> --ctx <N> --kv-q8|--kv-q4 --sessions <1..8> --port <N> --bind <ip> --telemetry-log <f>\n"
+        "  " SERVE_USAGE
         "  %s chat [options]   -m <p> --draft <p> --think\n"
         "  %s search|pull|list|use|hub  HuggingFace & PirateFace model hub (jaikooo-hub)\n",
         a, a, a, a, a);
@@ -182,6 +185,12 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(argv[1], "serve") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+                print_usage(argv[0]);
+                return 0;
+            }
+        }
         const char *model_path = default_qwen4_model();
         const char *draft_path = NULL;
         const char *bind_addr   = "127.0.0.1";

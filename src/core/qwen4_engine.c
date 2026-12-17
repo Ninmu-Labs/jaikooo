@@ -3689,6 +3689,7 @@ int jko_engine_generate_session(
     st.prompt_tokens      = n_prompt;
     st.generated_tokens   = n_gen;
     st.context_pos        = e->pos;
+    st.context_exhausted  = !stopped && e->pos + Q4_MAX_B >= e->max_ctx;
     st.prefix_cached_toks = cached_prefix;
     st.prefill_ms         = pre_ms;
     st.ttft_ms            = pre_ms;
@@ -3741,6 +3742,7 @@ typedef struct {
     uint32_t      cached_prefix;
     bool          decoding;
     bool          stopped;
+    bool          context_exhausted;
     int           n_gen;
     uint32_t      next_tok;
     uint64_t      t_start_ns;
@@ -3970,6 +3972,7 @@ static void cb_finish_slot(jko_engine_t *e, cb_slot_t *sl) {
     st.prompt_tokens      = r->n_prompt;
     st.generated_tokens   = sl->n_gen;
     st.context_pos        = s->pos;
+    st.context_exhausted  = sl->context_exhausted;
     st.prefix_cached_toks = sl->cached_prefix;
     st.prefill_ms         = pre_ms;
     st.ttft_ms            = pre_ms;
@@ -4513,6 +4516,7 @@ static void *cbatch_worker(void *arg) {
             for (uint32_t k = 0; k < e->max_sessions; k++) {
                 if (!slots[k].in_use || !slots[k].decoding) continue;
                 if (e->sessions[k].pos + 1 >= e->max_ctx) {
+                    slots[k].context_exhausted = true;
                     slots[k].stopped = true;
                     cb_finish_slot(e, &slots[k]);
                     continue;

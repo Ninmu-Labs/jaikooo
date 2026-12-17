@@ -123,6 +123,7 @@ typedef struct {
     bool          in_use;
     bool          decoding;
     bool          stopped;
+    bool          context_exhausted;
     bool          pre_init;
     ink_cb_req_t *req;
     uint32_t      cached;
@@ -2520,6 +2521,7 @@ int jko_ink_generate_session(
     jko_gen_stats_t st;
     ink_fill_stats(e, &st, n_ptoks, generated, s->pos, cached, prefill_ms, ttft_ms, decode_s,
                    gpu_ns_dec, spec_steps, spec_acc, ds_draft_ns, (e->ds_active && greedy));
+    st.context_exhausted = s->pos >= e->max_ctx - ((e->ds_active && greedy) ? 10u : 1u);
     if (out_stats) *out_stats = st;
 
     pthread_mutex_unlock(&e->mu);
@@ -2602,6 +2604,7 @@ static void ink_cb_finish_slot(jko_ink_t *e, uint32_t sid, ink_cb_slot_t *sl) {
     jko_gen_stats_t st;
     ink_fill_stats(e, &st, r->n_prompt, sl->n_gen, s->pos, sl->cached, prefill_ms, ttft_ms, decode_s,
                    sl->gpu_dec_ns, sl->spec_steps, sl->spec_acc, sl->ds_draft_ns, (sl->spec_steps > 0));
+    st.context_exhausted = sl->context_exhausted;
     if (r->out_stats) *r->out_stats = st;
     s->last_used_ns = t_dec1;
     s->active = false;
@@ -2886,6 +2889,7 @@ static void *ink_cbatch_worker(void *arg) {
         for (uint32_t i = 0; i < e->max_sessions; i++) {
             if (slots[i].in_use && slots[i].decoding) {
                 if (e->sess[i].pos + 10 >= e->max_ctx) {
+                    slots[i].context_exhausted = true;
                     slots[i].stopped = true;
                     ink_cb_finish_slot(e, i, &slots[i]);
                 } else {

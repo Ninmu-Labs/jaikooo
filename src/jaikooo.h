@@ -274,6 +274,7 @@ typedef struct {
     bool     dflash2_active;
     bool     vision_active;
     char     model_name[128];
+    bool     context_exhausted;
 } jko_gen_stats_t;
 
 // Fix 8: Full Stochastic Sampling & Stop Sequence Configuration

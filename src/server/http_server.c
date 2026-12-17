@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop_server = 0;
@@ -151,18 +153,30 @@ static const char *parse_json_str(const char *p, char *out, size_t out_sz) {
             if      (c == 'n') c = '\n';
             else if (c == 'r') c = '\r';
             else if (c == 't') c = '\t';
+            else if (c == 'b') c = '\b';
+            else if (c == 'f') c = '\f';
             else if (c == 'u' && p[1] && p[2] && p[3] && p[4]) {
                 unsigned int cp = 0;
                 if (sscanf(p + 1, "%4x", &cp) == 1) {
                     p += 4;
-                    if (cp < 0x80 && o + 1 < out_sz) out[o++] = (char)cp;
-                    else if (cp < 0x800 && o + 2 < out_sz) {
-                        out[o++] = (char)(0xC0 | (cp >> 6));
-                        out[o++] = (char)(0x80 | (cp & 0x3F));
-                    } else if (o + 3 < out_sz) {
-                        out[o++] = (char)(0xE0 | (cp >> 12));
-                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    if (cp >= 0xd800 && cp <= 0xdbff && p[1] == '\\' && p[2] == 'u') {
+                        unsigned low;
+                        if (p[3] && p[4] && p[5] && p[6] &&
+                            sscanf(p + 3, "%4x", &low) == 1 && low >= 0xdc00 && low <= 0xdfff) {
+                            cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+                            p += 6;
+                        }
+                    }
+                    if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+                    size_t width = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+                    if (o + width < out_sz) {
+                        static const unsigned char lead[] = {0, 0, 0xc0, 0xe0, 0xf0};
+                        for (size_t i = width - 1; i > 0; i--) {
+                            out[o + i] = (char)(0x80 | (cp & 0x3f));
+                            cp >>= 6;
+                        }
+                        out[o] = (char)(lead[width] | cp);
+                        o += width;
                     }
                     p++;
                     continue;
@@ -177,46 +191,6 @@ static const char *parse_json_str(const char *p, char *out, size_t out_sz) {
     }
     out[o] = '\0';
     return (*p == '"') ? (p + 1) : p;
-}
-
-static bool json_find_bool(const char *json, const char *key, bool def) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return def;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return def;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if (strncmp(p, "true", 4) == 0) return true;
-    if (strncmp(p, "false", 5) == 0) return false;
-    return def;
-}
-
-static float json_find_float(const char *json, const char *key, float def) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return def;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return def;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if ((*p >= '0' && *p <= '9') || *p == '-' || *p == '.') return strtof(p, NULL);
-    return def;
-}
-
-static int json_find_int(const char *json, const char *key, int def) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return def;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return def;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if (*p >= '0' && *p <= '9') return atoi(p);
-    return def;
 }
 
 // Find a balanced JSON array/object span `[`..`]` or `{`..`}` starting at `p`; returns end ptr (past close) or NULL
@@ -235,6 +209,100 @@ static const char *find_json_balanced(const char *p, char open_c, char close_c) 
         p++;
     }
     return (depth == 0) ? p : NULL;
+}
+
+static const char *skip_space(const char *p) {
+    return p + strspn(p, " \t\r\n");
+}
+
+static const char *json_value_end(const char *p) {
+    if (*p == '{') return find_json_balanced(p, '{', '}');
+    if (*p == '[') return find_json_balanced(p, '[', ']');
+    if (*p == '"') {
+        for (p++; *p; p++) {
+            if (*p == '"') return p + 1;
+            if (*p == '\\' && p[1]) p++;
+        }
+        return NULL;
+    }
+    size_t n = strcspn(p, " \t\r\n,]}");
+    return n ? p + n : NULL;
+}
+
+static const char *json_member(const char *obj, const char *key) {
+    if (!obj || *obj != '{') return NULL;
+    const char *p = skip_space(obj + 1);
+    size_t len = strlen(key);
+    while (*p == '"') {
+        const char *end = json_value_end(p);
+        if (!end) break;
+        bool match = (size_t)(end - p) == len + 2 && !memcmp(p + 1, key, len);
+        p = skip_space(end);
+        if (*p != ':') break;
+        p = skip_space(p + 1);
+        if (match) return p;
+        end = json_value_end(p);
+        if (!end) break;
+        p = skip_space(end);
+        if (*p != ',') break;
+        p = skip_space(p + 1);
+    }
+    return NULL;
+}
+
+__attribute__((noinline))
+static bool json_find_bool(const char *obj, const char *key, bool def, bool *valid) {
+    const char *p = json_member(obj, key);
+    if (!p) return def;
+    size_t n = strcspn(p, " \t\r\n,]}");
+    if (n == 4 && !memcmp(p, "true", 4)) return true;
+    if (n == 5 && !memcmp(p, "false", 5)) return false;
+    if (valid) *valid = false;
+    return def;
+}
+
+static float json_find_float(const char *obj, const char *key, float def) {
+    const char *p = json_member(obj, key);
+    if (p && ((*p >= '0' && *p <= '9') || *p == '-' || *p == '.')) return strtof(p, NULL);
+    return def;
+}
+
+static int json_find_int(const char *obj, const char *key, int def) {
+    const char *p = json_member(obj, key);
+    if (!p || *p < '0' || *p > '9') return def;
+    long n = strtol(p, NULL, 10);
+    return n > INT_MAX ? INT_MAX : (int)n;
+}
+
+__attribute__((noinline))
+static bool read_message_content(const char *p, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!p) return false;
+    if (*p == '"') {
+        parse_json_str(p, out, cap);
+        return out[0] != '\0';
+    }
+    if (*p != '[') return false;
+    size_t used = 0;
+    bool has_media = false;
+    p = skip_space(p + 1);
+    while (*p && *p != ']') {
+        const char *end = json_value_end(p);
+        if (!end) return false;
+        const char *type = json_member(p, "type");
+        if (type && !strncmp(type, "\"text\"", 6)) {
+            const char *value = json_member(p, "text");
+            if (parse_json_str(value, out + used, cap - used))
+                used += strlen(out + used);
+        } else if (type && !strncmp(type, "\"image_url\"", 11) && json_member(p, "image_url")) {
+            has_media = true;
+        }
+        p = skip_space(end);
+        if (*p == ']') break;
+        if (*p != ',') return false;
+        p = skip_space(p + 1);
+    }
+    return used > 0 || has_media;
 }
 
 // Extract OpenAI <tool_call>{"name":...,"arguments":...}</tool_call> blocks into OpenAI tool_calls JSON array.
@@ -329,37 +397,45 @@ static int extract_tool_calls_json(const char *text, char *out, size_t out_sz) {
             char esc_name[256], esc_args[8192];
             json_escape(esc_name, sizeof(esc_name), fname);
             json_escape(esc_args, sizeof(esc_args), args_raw);
-            pos += (size_t)snprintf(out + pos, out_sz - pos,
+            if (pos + 2 >= out_sz) break;
+            int w = snprintf(out + pos, out_sz - pos - 1,
                 "%s{\"id\":\"call_jko_%d\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}",
                 n_calls > 0 ? "," : "", n_calls, esc_name, esc_args);
+            if (w < 0 || (size_t)w >= out_sz - pos - 1) {
+                out[pos] = '\0';
+                break;
+            }
+            pos += (size_t)w;
             n_calls++;
         }
         p = end_tag ? (end_tag + 12) : lim;
     }
-    pos += (size_t)snprintf(out + pos, out_sz - pos, "]");
+    if (pos + 1 < out_sz) {
+        out[pos++] = ']';
+        out[pos] = '\0';
+    }
     return n_calls;
 }
 
-// Build full Qwen4 multi-turn formatted prompt from OpenAI "messages":[...] JSON array
-static bool build_qwen4_prompt_from_messages(const char *json, bool enable_thinking, char *out, size_t out_sz) {
-    const char *m = strstr(json, "\"messages\"");
-    if (!m) return false;
-    const char *arr = strchr(m, '[');
-    if (!arr) return false;
+static bool build_prompt_from_messages(const char *json, bool inkling, bool enable_thinking, char *out, size_t out_sz) {
+    const char *arr = json_member(skip_space(json), "messages");
+    if (!arr || *arr != '[') return false;
 
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, out_sz - pos,
-                            "<|im_start|>system\nReasoning effort is set to %s.",
-                            enable_thinking ? "high" : "off");
+                            inkling ? "<|message_system|><|content_text|>Thinking effort level: %s"
+                                    : "<|im_start|>system\nReasoning effort is set to %s.",
+                            inkling ? (enable_thinking ? "1" : "0") : (enable_thinking ? "high" : "off"));
 
     // Fix 9: Inject OpenAI "tools":[...] definitions into Qwen4 native <tools> system schema
-    const char *tp = strstr(json, "\"tools\"");
-    if (tp && strstr(json, "\"tool_choice\":\"none\"") == NULL) {
-        const char *ta = strchr(tp + 7, '[');
+    const char *ta = json_member(json, "tools");
+    if (ta && strstr(json, "\"tool_choice\":\"none\"") == NULL) {
         const char *te = ta ? find_json_balanced(ta, '[', ']') : NULL;
         if (ta && te && (size_t)(te - ta) < 32768 && pos + (size_t)(te - ta) + 512 < out_sz) {
             pos += (size_t)snprintf(out + pos, out_sz - pos,
-                "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
+                inkling ? "\n\n# Tools\nFunction signatures:\n<tools>\n%.*s\n</tools>\n"
+                "Return function calls inside <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>."
+                : "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
                 "Function signatures within <tools></tools> XML tags:\n<tools>\n%.*s\n</tools>\n"
                 "For each function call, return a json object with function name and arguments within "
                 "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
@@ -381,7 +457,7 @@ static bool build_qwen4_prompt_from_messages(const char *json, bool enable_think
         pos += (size_t)snprintf(out + pos, out_sz - pos,
             "\nRespond with ONLY a single valid JSON object. Do not wrap in markdown fences or add extra text.");
     }
-    pos += (size_t)snprintf(out + pos, out_sz - pos, "<|im_end|>\n");
+    pos += (size_t)snprintf(out + pos, out_sz - pos, "%s", inkling ? "<|end_message|>" : "<|im_end|>\n");
 
     const char *p = arr + 1;
     int count = 0;
@@ -392,151 +468,43 @@ static bool build_qwen4_prompt_from_messages(const char *json, bool enable_think
         if (!obj_end) break;
 
         size_t obj_len = (size_t)(obj_end - p);
-        char *obj = malloc(obj_len + 1);
-        if (!obj) break;
-        memcpy(obj, p, obj_len);
-        obj[obj_len] = '\0';
-
         char role[32] = "user";
-        char *content = malloc(obj_len + 16);
-        content[0] = '\0';
+        parse_json_str(json_member(p, "role"), role, sizeof(role));
+        char *content = malloc(obj_len + 1);
+        if (!content) return false;
+        bool has_content = read_message_content(json_member(p, "content"), content, obj_len + 1);
 
-        const char *rp = strstr(obj, "\"role\"");
-        if (rp) {
-            rp = strchr(rp + 6, '"');
-            if (rp) parse_json_str(rp, role, sizeof(role));
-        }
-        const char *cp = strstr(obj, "\"content\"");
-        if (cp) {
-            cp = strchr(cp + 9, '"');
-            if (cp) parse_json_str(cp, content, obj_len + 16);
-        }
-
-        if (content[0]) {
-            if (strcmp(role, "assistant") == 0) {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|im_start|>assistant\n<think></think>%s<|im_end|>\n", content);
-            } else if (strcmp(role, "system") == 0) {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|im_start|>system\n%s<|im_end|>\n", content);
-            } else if (strcmp(role, "tool") == 0) {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|im_start|>user\n<tool_response>\n%s\n</tool_response><|im_end|>\n", content);
-            } else {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|im_start|>user\n%s<|im_end|>\n", content);
-            }
+        if (has_content) {
+            const char *fmt;
+            if (!strcmp(role, "assistant"))
+                fmt = inkling ? "<|message_model|><|content_text|>%s<|end_message|><|content_model_end_sampling|>"
+                              : "<|im_start|>assistant\n<think></think>%s<|im_end|>\n";
+            else if (!strcmp(role, "system"))
+                fmt = inkling ? "<|message_system|><|content_text|>%s<|end_message|>"
+                              : "<|im_start|>system\n%s<|im_end|>\n";
+            else if (!strcmp(role, "tool"))
+                fmt = inkling ? "<|message_tool|><|content_text|>%s<|end_message|>"
+                              : "<|im_start|>user\n<tool_response>\n%s\n</tool_response><|im_end|>\n";
+            else
+                fmt = inkling ? "<|message_user|><|content_text|>%s<|end_message|>"
+                              : "<|im_start|>user\n%s<|im_end|>\n";
+            pos += (size_t)snprintf(out + pos, out_sz - pos, fmt, content);
             count++;
         }
 
         free(content);
-        free(obj);
+        if (pos >= out_sz) return false;
         p = obj_end;
     }
 
     if (count == 0) return false;
     pos += (size_t)snprintf(out + pos, out_sz - pos,
-                            enable_thinking ? "<|im_start|>assistant\n<think>"
+                            inkling ? (enable_thinking ? "<|message_model|><|content_thinking|>" : "<|message_model|><|content_text|>")
+                                    : enable_thinking ? "<|im_start|>assistant\n<think>"
                                             : "<|im_start|>assistant\n<think></think>");
-    return true;
+    return pos < out_sz;
 }
 
-// Build Inkling 2 Mini native multi-turn prompt from OpenAI "messages":[...] JSON array
-static bool build_inkling2_prompt_from_messages(const char *json, bool enable_thinking, char *out, size_t out_sz) {
-    const char *m = strstr(json, "\"messages\"");
-    if (!m) return false;
-    const char *arr = strchr(m, '[');
-    if (!arr) return false;
-
-    size_t pos = 0;
-    pos += (size_t)snprintf(out + pos, out_sz - pos,
-                            "<|message_system|><|content_text|>Thinking effort level: %s",
-                            enable_thinking ? "1" : "0");
-
-    const char *tp = strstr(json, "\"tools\"");
-    if (tp && strstr(json, "\"tool_choice\":\"none\"") == NULL) {
-        const char *ta = strchr(tp + 7, '[');
-        const char *te = ta ? find_json_balanced(ta, '[', ']') : NULL;
-        if (ta && te && (size_t)(te - ta) < 32768 && pos + (size_t)(te - ta) + 512 < out_sz) {
-            pos += (size_t)snprintf(out + pos, out_sz - pos,
-                "\n\n# Tools\nFunction signatures:\n<tools>\n%.*s\n</tools>\n"
-                "Return function calls inside <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>.",
-                (int)(te - ta), ta);
-        }
-    }
-    const char *rf_js = strstr(json, "\"json_schema\"");
-    if (rf_js) {
-        const char *sp_k = strstr(rf_js, "\"schema\"");
-        const char *sa = sp_k ? strchr(sp_k + 8, '{') : NULL;
-        const char *se = sa ? find_json_balanced(sa, '{', '}') : NULL;
-        if (sa && se && (size_t)(se - sa) < 16384 && pos + (size_t)(se - sa) + 256 < out_sz) {
-            pos += (size_t)snprintf(out + pos, out_sz - pos,
-                "\nRespond with ONLY valid JSON strictly conforming to this JSON Schema (no markdown fences, no extra text):\n%.*s",
-                (int)(se - sa), sa);
-        }
-    } else if (strstr(json, "\"json_object\"") != NULL) {
-        pos += (size_t)snprintf(out + pos, out_sz - pos,
-            "\nRespond with ONLY a single valid JSON object. Do not wrap in markdown fences or add extra text.");
-    }
-    pos += (size_t)snprintf(out + pos, out_sz - pos, "<|end_message|>");
-
-    const char *p = arr + 1;
-    int count = 0;
-    while (*p) {
-        while (*p && *p != '{' && *p != ']') p++;
-        if (*p != '{') break;
-        const char *obj_end = find_json_balanced(p, '{', '}');
-        if (!obj_end) break;
-
-        size_t obj_len = (size_t)(obj_end - p);
-        char *obj = malloc(obj_len + 1);
-        if (!obj) break;
-        memcpy(obj, p, obj_len);
-        obj[obj_len] = '\0';
-
-        char role[32] = "user";
-        char *content = malloc(obj_len + 16);
-        content[0] = '\0';
-
-        const char *rp = strstr(obj, "\"role\"");
-        if (rp) {
-            rp = strchr(rp + 6, '"');
-            if (rp) parse_json_str(rp, role, sizeof(role));
-        }
-        const char *cp = strstr(obj, "\"content\"");
-        if (cp) {
-            cp = strchr(cp + 9, '"');
-            if (cp) parse_json_str(cp, content, obj_len + 16);
-        }
-
-        if (content[0]) {
-            if (strcmp(role, "assistant") == 0) {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|message_model|><|content_text|>%s<|end_message|><|content_model_end_sampling|>", content);
-            } else if (strcmp(role, "system") == 0) {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|message_system|><|content_text|>%s<|end_message|>", content);
-            } else if (strcmp(role, "tool") == 0) {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|message_tool|><|content_text|>%s<|end_message|>", content);
-            } else {
-                pos += (size_t)snprintf(out + pos, out_sz - pos,
-                                        "<|message_user|><|content_text|>%s<|end_message|>", content);
-            }
-            count++;
-        }
-
-        free(content);
-        free(obj);
-        p = obj_end;
-    }
-
-    if (count == 0) return false;
-    pos += (size_t)snprintf(out + pos, out_sz - pos,
-                            enable_thinking ? "<|message_model|><|content_thinking|>"
-                                            : "<|message_model|><|content_text|>");
-    return true;
-}
 
 typedef struct {
     int         fd;
@@ -555,6 +523,7 @@ typedef struct {
     int         json_depth;
     char        utf8_buf[8];
     size_t      utf8_len;
+    bool        stopped_by_cb;
 } http_gen_cb_t;
 
 // Compute how many trailing bytes in [buf, buf+len) belong to an incomplete UTF-8 sequence (0..3)
@@ -571,6 +540,19 @@ static size_t utf8_incomplete_tail(const unsigned char *buf, size_t len) {
     else return 0; // ASCII or invalid lead byte
     size_t have = back + 1;
     return (have < need) ? have : 0;
+}
+
+static const char SSE_PFX[] = "data: {\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion.chunk\",\"model\":\"";
+
+static bool send_sse_content(int fd, const char *model, const char *esc) {
+    size_t cap = strlen(esc) + 256;
+    char *buf = malloc(cap);
+    if (!buf) return false;
+    int n = snprintf(buf, cap, "%s%s\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
+                     SSE_PFX, model, esc);
+    bool ok = n > 0 && (size_t)n < cap && send_all(fd, buf, (size_t)n);
+    free(buf);
+    return ok;
 }
 
 static bool http_token_cb(const char *piece, uint32_t tok_id, void *user) {
@@ -614,9 +596,13 @@ static bool http_token_cb(const char *piece, uint32_t tok_id, void *user) {
         }
         g->tail[g->tail_len] = '\0';
         for (int si = 0; si < g->n_stop; si++) {
-            if (g->stop_seqs[si][0] && strstr(g->tail, g->stop_seqs[si]) != NULL) return false;
+            if (g->stop_seqs[si][0] && strstr(g->tail, g->stop_seqs[si]) != NULL) {
+                g->stopped_by_cb = true;
+                return false;
+            }
         }
     }
+    if (json_done) g->stopped_by_cb = true;
     if (g->stream) {
         char combined[520];
         size_t plen = piece ? strlen(piece) : 0;
@@ -637,14 +623,7 @@ static bool http_token_cb(const char *piece, uint32_t tok_id, void *user) {
         combined[emit_len] = '\0';
         char esc_piece[1024];
         json_escape(esc_piece, sizeof(esc_piece), combined);
-        char chunk[1536];
-        int n = snprintf(chunk, sizeof(chunk),
-                         "data: {\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion.chunk\","
-                         "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-                         "\"finish_reason\":null}]}\n\n",
-                         g->model, esc_piece);
-        if (n <= 0) return false;
-        return send_all(g->fd, chunk, (size_t)n) && !json_done;
+        return send_sse_content(g->fd, g->model, esc_piece) && !json_done;
     } else {
         size_t plen = strlen(piece);
         if (g->accum_len + plen + 1 > g->accum_cap) {
@@ -810,12 +789,14 @@ static void *handle_client(void *arg) {
                          esc_m);
         send_http_response(fd, "200 OK", "application/json", body, (size_t)n);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0 && hdr_end) {
-        const char *body = hdr_end + 4;
-        bool stream   = json_find_bool(body, "stream", false);
-        bool thinking = json_find_bool(body, "enable_thinking", false);
-        int  max_toks = json_find_int(body, "max_tokens", 512);
+        const char *body = skip_space(hdr_end + 4);
+        const char *body_end = (*body == '{') ? json_value_end(body) : NULL;
+        bool valid_req = body_end && !*skip_space(body_end);
+        bool stream   = json_find_bool(body, "stream", false, &valid_req);
+        bool thinking = json_find_bool(body, "enable_thinking", false, &valid_req);
+        bool include_usage = json_find_bool(json_member(body, "stream_options"), "include_usage", false, &valid_req);
+        int max_toks = json_find_int(body, "max_completion_tokens", json_find_int(body, "max_tokens", 4096));
         if (max_toks < 1) max_toks = 1;
-        if (max_toks > 3072) max_toks = 3072;
 
         char session_id[64] = {0};
         const char *xh = strcasestr(req, "X-Session-Id:");
@@ -834,10 +815,9 @@ static void *handle_client(void *arg) {
             }
         }
 
-        char *prompt_buf = malloc(1048576);
-        bool ok_fmt = prompt_buf && (jko_engine_is_inkling2(ctx->eng)
-            ? build_inkling2_prompt_from_messages(body, thinking, prompt_buf, 1048576)
-            : build_qwen4_prompt_from_messages(body, thinking, prompt_buf, 1048576));
+        char *prompt_buf = valid_req ? malloc(1048576) : NULL;
+        bool ok_fmt = valid_req && prompt_buf && build_prompt_from_messages(body, jko_engine_is_inkling2(ctx->eng),
+                                                               thinking, prompt_buf, 1048576);
         if (!ok_fmt) {
             free(prompt_buf);
             const char *err = "{\"error\":\"Invalid or empty messages array\"}";
@@ -943,7 +923,7 @@ static void *handle_client(void *arg) {
         }
         if (vis_embeds && vis_n_toks > 0) jko_engine_set_pending_image(ctx->eng, vis_embeds, vis_n_toks);
 
-        jko_gen_stats_t st;
+        jko_gen_stats_t st = {0};
         bool use_js_pda = (schema_str != NULL && jko_engine_set_json_schema(ctx->eng, schema_str) == 0);
         if ((vis_embeds && vis_n_toks > 0) || use_js_pda) {
             jko_engine_generate_session(ctx->eng, session_id[0] ? session_id : NULL, prompt_buf, max_toks, false, thinking, http_token_cb, &cb, &st);
@@ -955,18 +935,21 @@ static void *handle_client(void *arg) {
         free(vis_embeds);
         append_telemetry_jsonl(ctx, &st, stream);
         double watts = st.watts;
+        unsigned cached = st.prefix_cached_toks;
+        if (cached > (unsigned)st.prompt_tokens) cached = (unsigned)st.prompt_tokens;
+        char usage[192];
+        snprintf(usage, sizeof(usage),
+                 "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                 "\"prompt_tokens_details\":{\"cached_tokens\":%u}}",
+                 st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, cached);
+        const char *reason = (!cb.stopped_by_cb && (st.generated_tokens >= max_toks || st.context_exhausted)) ? "length" : "stop";
 
         if (stream) {
             if (cb.utf8_len > 0) {
                 cb.utf8_buf[cb.utf8_len] = '\0';
                 char esc_rem[64];
                 json_escape(esc_rem, sizeof(esc_rem), cb.utf8_buf);
-                char rem_chunk[512];
-                int rn = snprintf(rem_chunk, sizeof(rem_chunk),
-                    "data: {\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion.chunk\","
-                    "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-                    "\"finish_reason\":null}]}\n\n", st.model_name, esc_rem);
-                if (rn > 0) send_all(fd, rem_chunk, (size_t)rn);
+                send_sse_content(fd, st.model_name, esc_rem);
                 cb.utf8_len = 0;
             }
             char tc_json[16384];
@@ -977,9 +960,8 @@ static void *handle_client(void *arg) {
                     char *tchunk = malloc(csz);
                     if (tchunk) {
                         int tn = snprintf(tchunk, csz,
-                            "data: {\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion.chunk\","
-                            "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":%s},"
-                            "\"finish_reason\":null}]}\n\n", st.model_name, tc_json);
+                            "%s%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":%s},"
+                            "\"finish_reason\":null}]}\n\n", SSE_PFX, st.model_name, tc_json);
                         if (tn > 0) send_all(fd, tchunk, (size_t)tn);
                         free(tchunk);
                     }
@@ -988,37 +970,35 @@ static void *handle_client(void *arg) {
                     char *ea = malloc(ecap);
                     if (ea) {
                         json_escape(ea, ecap, cb.accum);
-                        size_t csz = strlen(ea) + 512;
-                        char *cchunk = malloc(csz);
-                        if (cchunk) {
-                            int cn = snprintf(cchunk, csz,
-                                "data: {\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion.chunk\","
-                                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
-                                "\"finish_reason\":null}]}\n\n", st.model_name, ea);
-                            if (cn > 0) send_all(fd, cchunk, (size_t)cn);
-                            free(cchunk);
-                        }
+                        send_sse_content(fd, st.model_name, ea);
                         free(ea);
                     }
                 }
             }
-            char fin[1024];
+            char fin[2048];
             int n = snprintf(fin, sizeof(fin),
-                             "data: {\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion.chunk\","
-                             "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+                             "%s%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
                              "\"jaikooo_stats\":{\"prompt_tokens\":%d,\"generated_tokens\":%d,\"context_pos\":%u,\"prefix_cached_toks\":%u,"
                              "\"prefill_ms\":%.1f,\"decode_tps\":%.2f,\"gpu_ms\":%.2f,\"eff_gbs\":%.1f,"
                              "\"spec_al\":%.2f,\"dflash_draft_ms\":%.2f,\"dflash_inject_ms\":%.2f,"
-                             "\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"is_jko\":%s,\"dflash2\":%s,\"watts\":%.1f}}\n\n"
-                             "data: [DONE]\n\n",
-                             st.model_name, n_tc > 0 ? "tool_calls" : "stop",
+                             "\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"is_jko\":%s,\"dflash2\":%s,\"watts\":%.1f}}\n\n",
+                             SSE_PFX, st.model_name, n_tc > 0 ? "tool_calls" : reason,
                              st.prompt_tokens, st.generated_tokens, st.context_pos, st.prefix_cached_toks,
                              st.prefill_ms, st.decode_tps, st.gpu_ms_per_tok, st.eff_gbs,
                              st.spec_accept_len, st.dflash_draft_ms, st.dflash_inject_ms,
                              st.vram_gib, st.rss_mib,
                              st.is_jko ? "true" : "false", st.dflash2_active ? "true" : "false",
                              watts > 0 ? watts : 0.0);
-            send_all(fd, fin, (size_t)n);
+            if (n > 0 && (size_t)n < sizeof(fin)) send_all(fd, fin, (size_t)n);
+            if (include_usage) {
+                char model[sizeof(st.model_name) * 6 + 8];
+                json_escape(model, sizeof(model), st.model_name);
+                n = snprintf(fin, sizeof(fin),
+                             "%s%s\",\"created\":%lld,\"choices\":[],\"usage\":%s}\n\n",
+                             SSE_PFX, model, (long long)time(NULL), usage);
+                if (n > 0 && (size_t)n < sizeof(fin)) send_all(fd, fin, (size_t)n);
+            }
+            send_all(fd, "data: [DONE]\n\n", sizeof("data: [DONE]\n\n") - 1);
         } else {
             const char *ans = cb.accum ? cb.accum : "";
             char tc_json[16384];
@@ -1039,34 +1019,19 @@ static void *handle_client(void *arg) {
             json_escape(esc_ans, esc_cap, ans);
             size_t resp_cap = strlen(esc_ans) + (n_tc > 0 ? strlen(tc_json) : 0) + 1280;
             char *resp = malloc(resp_cap);
-            int n;
-            if (n_tc > 0) {
-                n = snprintf(resp, resp_cap,
+            int n = snprintf(resp, resp_cap,
                              "{\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion\",\"model\":\"%s\","
-                             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":%s},"
-                             "\"finish_reason\":\"tool_calls\"}],"
-                             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
+                             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":%s%s%s},"
+                             "\"finish_reason\":\"%s\"}],"
+                             "\"usage\":%s,"
                              "\"jaikooo_stats\":{\"prefill_ms\":%.1f,\"decode_tps\":%.2f,\"gpu_ms\":%.2f,"
                              "\"eff_gbs\":%.1f,\"spec_al\":%.2f,\"dflash_draft_ms\":%.2f,\"dflash_inject_ms\":%.2f,"
                              "\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"watts\":%.1f}}",
-                             st.model_name, tc_json, st.prompt_tokens, st.generated_tokens,
-                             st.prompt_tokens + st.generated_tokens,
+                             st.model_name, n_tc ? "null,\"tool_calls\":" : "\"",
+                             n_tc ? tc_json : esc_ans, n_tc ? "" : "\"",
+                             n_tc ? "tool_calls" : reason, usage,
                              st.prefill_ms, st.decode_tps, st.gpu_ms_per_tok, st.eff_gbs, st.spec_accept_len,
                              st.dflash_draft_ms, st.dflash_inject_ms, st.vram_gib, st.rss_mib, watts);
-            } else {
-                n = snprintf(resp, resp_cap,
-                             "{\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion\",\"model\":\"%s\","
-                             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
-                             "\"finish_reason\":\"stop\"}],"
-                             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
-                             "\"jaikooo_stats\":{\"prefill_ms\":%.1f,\"decode_tps\":%.2f,\"gpu_ms\":%.2f,"
-                             "\"eff_gbs\":%.1f,\"spec_al\":%.2f,\"dflash_draft_ms\":%.2f,\"dflash_inject_ms\":%.2f,"
-                             "\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"watts\":%.1f}}",
-                             st.model_name, esc_ans, st.prompt_tokens, st.generated_tokens,
-                             st.prompt_tokens + st.generated_tokens,
-                             st.prefill_ms, st.decode_tps, st.gpu_ms_per_tok, st.eff_gbs, st.spec_accept_len,
-                             st.dflash_draft_ms, st.dflash_inject_ms, st.vram_gib, st.rss_mib, watts);
-            }
             send_http_response(fd, "200 OK", "application/json", resp, (size_t)n);
             free(resp);
             free(esc_ans);
