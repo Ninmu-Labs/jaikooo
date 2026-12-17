@@ -1,0 +1,16 @@
+build/
+*.o
+*.hsaco
+*.jko
+*.gguf
+.cache/
+compile_commands.json
+__pycache__/
+gpucore.*
+benchmarks/results/soak_*/requests.jsonl
+benchmarks/results/soak_*/telemetry.jsonl
+benchmarks/results/soak_*/events.jsonl
+benchmarks/results/soak_*/runner.log
+benchmarks/results/soak_*/server.log
+benchmarks/results/soak_*/DONE
+benchmarks/results/soak_latest

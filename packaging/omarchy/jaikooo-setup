@@ -1,0 +1,54 @@
+#!/bin/bash
+# Ninmu Labs (London, UK) · https://jaik.ooo
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+if [[ -d $here/plugin && -f $here/../../Makefile ]]; then
+    prefix=${PREFIX:-$HOME/.local}
+    make -C "$here/../.." install install-omarchy PREFIX="$prefix"
+    exec "$prefix/bin/jaikooo-setup" "$@"
+fi
+prefix=$(dirname "$here")
+data="$prefix/share/jaikooo"
+config="$HOME/.config/jaikooo"
+mkdir -p "$config"
+if [[ ! -e $config/env && ! -L $config/env ]]; then
+    for model in "$HOME/models/qwen4-swift/Swift-Qwen4-35B-A3B-strix-halo-lossless.jko" \
+                 "$HOME/models/qwen4/Qwen4-35B-A3B-strix-halo-lossless.jko"; do
+        if [[ -f $model ]]; then
+            "$here/jaikooo-hub" use "$model" --draft none
+            break
+        fi
+    done
+    [[ -f $config/env ]] || echo "Choose a model with jaikooo list and jaikooo use before starting the daemon."
+fi
+
+# Keep existing customizations, including older user units which take precedence.
+unit="$HOME/.config/systemd/user/jaikooo.service"
+if [[ -e $unit || -L $unit ]]; then
+    echo "Existing $unit overrides the installed service. Review it before using braid."
+fi
+if ! systemctl --user daemon-reload; then
+    echo "Run systemctl --user daemon-reload from a logged-in user session." >&2
+fi
+
+if command -v omarchy >/dev/null; then
+    src="$data/omarchy-plugin"
+    dest="$HOME/.config/omarchy/plugins/ninmu.jaikooo"
+    omarchy plugin validate "$src"
+    if [[ ! -e $dest && ! -L $dest ]]; then
+        mkdir -p "$(dirname "$dest")"
+        cp -R "$src" "$dest"
+    elif ! diff -qr "$src" "$dest" >/dev/null; then
+        echo "Kept the existing plugin. Compare $dest with $src to update it."
+    fi
+    omarchy plugin validate "$dest"
+    echo "Add the widget with omarchy bar put ninmu.jaikooo --section right"
+    skills="$HOME/.agents/skills"
+    mkdir -p "$skills"
+    if [[ ! -e $skills/jaikooo && ! -L $skills/jaikooo ]]; then
+        ln -s "$data/skill" "$skills/jaikooo"
+    fi
+fi
+echo "Check hardware with jaikooo doctor"
+echo "Start with systemctl --user enable --now jaikooo.service"
+echo "Open Jaikooo Chat in the launcher or run jaikooo-sanity"

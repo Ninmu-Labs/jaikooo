@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "ninmu.jaikooo",
+  "name": "Jaikooo LLM",
+  "version": "2.11.0",
+  "author": "Ninmu Labs",
+  "description": "Local chat, model management and optional core or braid telemetry",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Jaikooo LLM",
+    "description": "Open chat and show local inference speed",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

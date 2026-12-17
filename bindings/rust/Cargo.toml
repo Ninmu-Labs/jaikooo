@@ -1,0 +1,7 @@
+[package]
+name = "jaikooo"
+version = "0.8.0"
+edition = "2021"
+description = "Safe Rust bindings for Ninmu Labs libjaikooo (bare-metal AMD Strix Halo LLM engine)"
+
+[dependencies]

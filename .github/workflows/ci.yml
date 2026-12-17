@@ -1,0 +1,68 @@
+name: Formal Verification & Hygiene CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  formal-verify:
+    name: Z3 SMT, BFS Model Checkers & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install C23 compiler & Z3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-14
+          python3 -m pip install --quiet z3-solver
+
+      - name: Run Python Formal State-Machine BFS, Kernel Math & HSA Safety Audit
+        run: |
+          python3 -c '
+          import sys
+          sys.path.insert(0, "tests/formal")
+          import verify_invariants as vi
+          vi.check_speculative_state_machine()
+          vi.check_paged_kv_multisession_bfs()
+          vi.check_kernel_index_math()
+          vi.check_hsa_barrier_and_fence_safety()
+          '
+
+      - name: Run Z3 SMT Universal Theorem Prover
+        run: python3 tests/formal/verify_z3.py
+
+      - name: Run Continuous-Batching & CoW Radix KV BFS (ASan + UBSan)
+        run: |
+          gcc-14 -std=c23 -D_GNU_SOURCE -O2 -fsanitize=address,undefined -Wall -Wextra \
+            tests/formal/verify_cbatch_bfs.c -o /tmp/verify_cbatch_bfs
+          /tmp/verify_cbatch_bfs
+
+      - name: Repository Hygiene Audit (No Local Home Paths or Private Keys)
+        run: |
+          python3 -c '
+          import re, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad = []
+          rx_home = re.compile(r"/home/[A-Za-z0-9_.-]+/")
+          rx_key  = re.compile(r"BEGIN (?:RSA |OPENSSH |EC |PGP )?PRIVATE KEY")
+          for f in files:
+              if f == ".github/workflows/ci.yml":
+                  continue
+              try:
+                  txt = open(f, encoding="utf-8", errors="replace").read()
+              except OSError:
+                  continue
+              for i, ln in enumerate(txt.splitlines(), 1):
+                  if rx_home.search(ln) or rx_key.search(ln):
+                      bad.append(f"{f}:{i}: {ln.strip()[:120]}")
+          if bad:
+              print("Hygiene check failed:\n" + "\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print(f"[PASS] Hygiene audit: {len(files)} tracked files clean")
+          '

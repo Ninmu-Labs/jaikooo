@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jaikooo"
+version = "0.8.0"
+description = "Zero-dependency Python bindings for Ninmu Labs jaikooo (AMD Strix Halo bare-metal LLM engine)"
+requires-python = ">=3.10"
+authors = [{ name = "Ninmu Labs", email = "sovereign.ai@jaik.ooo" }]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["jaikooo*"]

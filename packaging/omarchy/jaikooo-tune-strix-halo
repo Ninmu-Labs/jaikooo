@@ -1,0 +1,57 @@
+#!/bin/bash
+# Optional system changes. No daemon, session or machine restart.
+set -euo pipefail
+usage() {
+    cat <<'HELP'
+Preview only. No settings changed.
+  sudo jaikooo-tune-strix-halo --memlock
+      Allow unlimited pinned memory for the invoking user, including user services.
+      This can exhaust available RAM. Log out completely and back in to apply.
+  sudo jaikooo-tune-strix-halo --boot
+      Add amdgpu.cwsr_enable=0 and iommu=pt to Limine for the next boot.
+      These change GPU preemption and system-wide DMA isolation. Review first.
+HELP
+}
+case ${1:-} in
+    ""|--help|--dry-run) usage; exit 0 ;;
+    --memlock|--boot) ;;
+    *) usage >&2; exit 2 ;;
+esac
+[[ $# == 1 && $EUID == 0 ]] || { usage >&2; exit 2; }
+
+# Never replace an administrator's file, including a dangling symlink.
+write_new() {
+    mkdir -p "$(dirname "$1")"
+    if [[ -e $1 || -L $1 ]]; then
+        echo "Already exists. Review $1 before making changes." >&2
+        return 1
+    fi
+    (set -C; umask 022; cat > "$1")
+    echo "Created $1"
+}
+
+if [[ $1 == --memlock ]]; then
+    user=${SUDO_USER:-}
+    [[ $user =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ && $user != root ]] || {
+        echo "Run via sudo as the account that will run jaikooo." >&2
+        exit 1
+    }
+    uid=$(id -u "$user")
+    write_new "/etc/security/limits.d/99-jaikooo-$uid.conf" <<< "$user - memlock unlimited"
+    write_new "/etc/systemd/system/user@$uid.service.d/99-jaikooo.conf" <<'UNIT'
+[Service]
+LimitMEMLOCK=infinity
+UNIT
+    systemctl daemon-reload
+    echo "Log out of all sessions and back in. Check with jaikooo doctor."
+else
+    [[ -d /etc/limine-entry-tool.d ]] && command -v limine-update >/dev/null || {
+        echo "Requires Limine and limine-update." >&2
+        exit 1
+    }
+    write_new /etc/limine-entry-tool.d/jaikooo-strix-halo.conf <<'BOOT'
+KERNEL_CMDLINE[default]+=" amdgpu.cwsr_enable=0 iommu=pt"
+BOOT
+    limine-update
+    echo "Boot entries updated. Changes take effect on the next reboot."
+fi

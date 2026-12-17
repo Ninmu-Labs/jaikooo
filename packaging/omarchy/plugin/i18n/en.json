@@ -1,0 +1,18 @@
+{
+  "title": "Jaikooo · Ninmu Labs",
+  "tooltip": "Click for Jaikooo controls · Right-click to chat",
+  "checking": "Connecting…",
+  "offline": "Local daemon unavailable",
+  "controlError": "Check the jaikooo.service journal.",
+  "braid": "Braid · %1 tok/s · Slots %2/%3",
+  "core": "%1 tok/s · %2 GiB VRAM · %3 W",
+  "chat": "Chat",
+  "models": "Switch model",
+  "search": "Search and pull",
+  "start": "Start daemon",
+  "stop": "Stop daemon",
+  "web": "Web UI",
+  "copy": "Copy API URL",
+  "enable": "Show speed every 5 s",
+  "disable": "Stop background updates"
+}

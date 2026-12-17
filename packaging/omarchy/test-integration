@@ -1,0 +1,74 @@
+#!/bin/bash
+# All service, plugin and account writes are isolated from the running desktop.
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for script in jaikooo-{setup,models,sanity,serve,tune-strix-halo} PKGBUILD; do
+    bash -n "$script"
+done
+desktop-file-validate jaikooo.desktop
+./jaikooo-tune-strix-halo --dry-run
+/usr/lib/qt6/bin/qmllint --unqualified disable chat/src/Main.qml
+if command -v luac >/dev/null; then luac -p hypr-jaikooo.lua; fi
+if command -v omarchy >/dev/null; then
+    omarchy plugin validate plugin
+    ln -s "${OMARCHY_PATH:-/usr/share/omarchy}/shell" "$tmp/qs"
+    # Omarchy types bar, Style.font and Color.popups as opaque QtObjects.
+    /usr/lib/qt6/bin/qmllint -I "$tmp" --unqualified disable --missing-property disable plugin/BarWidget.qml
+fi
+
+# Verify catalogs and the only display of externally supplied text. The shell
+# tooltip and all button labels take only local, translated strings.
+python3 - <<'PY'
+import json, pathlib, re
+root = pathlib.Path("plugin")
+qml = (root / "BarWidget.qml").read_text()
+assert set(re.findall(r'strings.t\("([^"]+)"\)', qml)) == set(json.loads((root / "i18n/en.json").read_text()))
+assert re.findall(r'tooltipText: (.*)', qml) == ['strings.t("tooltip")']
+assert re.search(r'component Detail: Text \{[^}]*textFormat: Text.PlainText', qml)
+assert re.search(r'Detail \{\s+text: root.daemonOnline \? root.modelName', qml)
+PY
+
+prefix="$tmp/test prefix"
+export HOME="$tmp/home"
+mkdir -p "$prefix/bin" "$prefix/lib/jaikooo" "$prefix/share/jaikooo" "$HOME/.config/jaikooo"
+cp jaikooo-serve "$prefix/lib/jaikooo/"
+cp jaikooo-setup "$prefix/bin/"
+cp -R plugin "$prefix/share/jaikooo/omarchy-plugin"
+cp -R skill "$prefix/share/jaikooo/"
+touch "$prefix/share/jaikooo/ds41_kernels.hsaco" "$tmp/model with spaces" "$tmp/draft"
+cat > "$prefix/bin/jaikooo" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$(basename "$0")" "$@"
+STUB
+cp "$prefix/bin/jaikooo" "$prefix/bin/jaikooo-braid"
+cat > "$prefix/bin/systemctl" <<'STUB'
+#!/bin/bash
+[[ $* == "--user daemon-reload" ]]
+STUB
+chmod +x "$prefix"/bin/*
+export PATH="$prefix/bin:$PATH"
+echo "keep" > "$HOME/.config/jaikooo/env"
+jaikooo-setup
+jaikooo-setup
+grep -qx keep "$HOME/.config/jaikooo/env"
+[[ ! -e $HOME/.config/systemd/user/jaikooo.service ]]
+if command -v omarchy >/dev/null; then
+    diff -r plugin "$HOME/.config/omarchy/plugins/ninmu.jaikooo"
+    cmp skill/SKILL.md "$HOME/.agents/skills/jaikooo/SKILL.md"
+fi
+serve="$prefix/lib/jaikooo/jaikooo-serve"
+env -i PATH="$PATH" JAIKOOO_MODEL="$tmp/model with spaces" "$serve" > "$tmp/core"
+diff -u <(printf '%s\n' jaikooo serve --bind 127.0.0.1 --port 11434 --sessions 4 -m "$tmp/model with spaces") "$tmp/core"
+env -i PATH="$PATH" JAIKOOO_ENGINE=braid JAIKOOO_MODEL="$tmp/model with spaces" \
+    JAIKOOO_DRAFT="$tmp/draft" JAIKOOO_UMA_GIB=max JAIKOOO_TP_INT8=1 "$serve" > "$tmp/braid"
+diff -u <(printf '%s\n' jaikooo-braid serve "$tmp/model with spaces" --bind 127.0.0.1 --port 11434 \
+    --sessions 4 --draft "$tmp/draft" --hsaco "$prefix/share/jaikooo/ds41_kernels.hsaco" \
+    --vram-gib 2 --uma-gib max --tp-int8) "$tmp/braid"
+if env -i PATH="$PATH" JAIKOOO_ENGINE=braid JAIKOOO_MODEL="$tmp" JAIKOOO_SESSIONS=5 "$serve"; then
+    exit 1
+else
+    [[ $? == 78 ]]
+fi
+echo "Omarchy integration checks passed"

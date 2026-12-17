@@ -1,0 +1,13 @@
+#!/bin/bash
+set -eu
+if [[ ${1:-} == --help ]]; then
+    echo "Usage: jaikooo-sanity"
+    echo "Check model discovery, arithmetic, Python and JSON on loopback (JAIKOOO_PORT defaults to 11434)."
+    exit 0
+fi
+here=$(dirname "$(realpath "$0")")
+if [[ -f $here/chat/CMakeLists.txt ]]; then
+    here="$here/chat/build"
+    [[ -x $here/jaikooo-chat ]] || { echo "Build with make omarchy first." >&2; exit 1; }
+fi
+exec "$here/jaikooo-chat" --sanity "$@"

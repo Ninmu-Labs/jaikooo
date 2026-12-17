@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Same-host comparison of jaikooo v2.11.0 versus gufo on Qwen4-35B-A3B and Inkling 2 Mini on AMD Strix Halo.">
+  <rect width="960" height="440" rx="14" fill="#FAF9F6" stroke="#DCDCD7" stroke-width="1.5"/>
+  <text x="28" y="38" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="22" font-weight="700" fill="#18191D">Same-machine comparison on AMD Strix Halo</text>
+  <text x="28" y="59" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13.5" fill="#555962">10-turn agentic suite · 4 GiB BIOS VRAM + 115.5 GiB GTT · --ctx 32768 --sessions 4 · temp=0.0</text>
+  <!-- Compact inline key -->
+  <rect x="734" y="25" width="12" height="12" rx="3" fill="#A8E6D0" stroke="#2E9A7D" stroke-width="1"/>
+  <text x="752" y="35" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" font-weight="700" fill="#18191D">jaikooo v2.11</text>
+  <rect x="866" y="25" width="12" height="12" rx="3" fill="#9296A1" opacity="0.72"/>
+  <text x="884" y="35" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" fill="#555962">gufo</text>
+  
+  <rect x="28" y="76" width="4" height="20" rx="2" fill="#6D5FD0"/>
+  <text x="42" y="92" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="19" font-weight="700" fill="#18191D">Qwen4-35B-A3B</text>
+  <text x="248" y="91" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13.5" fill="#555962">jaikooo lossless Q8_0 dense vs. gufo UD-Q4_K_XL</text>
+  <line x1="28" y1="102" x2="932" y2="102" stroke="#DCDCD7" stroke-width="1"/>
+  <text x="232" y="134" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15.5" font-weight="500" fill="#18191D">Warm first token ↓</text>
+  <line x1="248" y1="114" x2="248" y2="146" stroke="#DCDCD7" stroke-width="1.2"/>
+  <rect x="248" y="116" width="329.5" height="12" rx="3" fill="#A8E6D0" stroke="#2E9A7D" stroke-width="0.9"/>
+  <rect x="248" y="131" width="374.5" height="12" rx="3" fill="#9296A1" opacity="0.72"/>
+  <text x="716" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13.5" font-weight="700" fill="#18191D">102.5 ms</text>
+  <text x="716" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" fill="#555962">116.5 ms</text>
+  <text x="232" y="178" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15.5" font-weight="500" fill="#18191D">10-turn avg decode ↑</text>
+  <line x1="248" y1="158" x2="248" y2="190" stroke="#DCDCD7" stroke-width="1.2"/>
+  <rect x="248" y="160" width="367.6" height="12" rx="3" fill="#A8E6D0" stroke="#2E9A7D" stroke-width="0.9"/>
+  <rect x="248" y="175" width="380.0" height="12" rx="3" fill="#9296A1" opacity="0.72"/>
+  <text x="716" y="171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13.5" font-weight="700" fill="#18191D">130.7 tok/s</text>
+  <text x="716" y="186" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" fill="#555962">135.1 tok/s</text>
+  <text x="232" y="222" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15.5" font-weight="500" fill="#18191D">Power efficiency ↑</text>
+  <line x1="248" y1="202" x2="248" y2="234" stroke="#DCDCD7" stroke-width="1.2"/>
+  <rect x="248" y="204" width="385.7" height="12" rx="3" fill="#A8E6D0" stroke="#2E9A7D" stroke-width="0.9"/>
+  <rect x="248" y="219" width="334.3" height="12" rx="3" fill="#9296A1" opacity="0.72"/>
+  <text x="716" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13.5" font-weight="700" fill="#18191D">1.20 tok/s/W</text>
+  <text x="716" y="230" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" fill="#555962">1.04 tok/s/W</text>
+  <rect x="28" y="250" width="4" height="20" rx="2" fill="#6D5FD0"/>
+  <text x="42" y="266" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="19" font-weight="700" fill="#18191D">Inkling 2 Mini</text>
+  <text x="248" y="265" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="13.5" fill="#555962">jaikooo native DSpark + prompt-lookup vs. gufo non-speculative</text>
+  <line x1="28" y1="276" x2="932" y2="276" stroke="#DCDCD7" stroke-width="1"/>
+  <text x="232" y="308" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15.5" font-weight="500" fill="#18191D">Warm first token ↓</text>
+  <line x1="248" y1="288" x2="248" y2="320" stroke="#DCDCD7" stroke-width="1.2"/>
+  <rect x="248" y="290" width="168.9" height="12" rx="3" fill="#A8E6D0" stroke="#2E9A7D" stroke-width="0.9"/>
+  <rect x="248" y="305" width="398.8" height="12" rx="3" fill="#9296A1" opacity="0.72"/>
+  <text x="716" y="301" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13.5" font-weight="700" fill="#18191D">127.6 ms</text>
+  <text x="716" y="316" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" fill="#555962">301.3 ms</text>
+  <text x="232" y="352" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15.5" font-weight="500" fill="#18191D">10-turn avg decode ↑</text>
+  <line x1="248" y1="332" x2="248" y2="364" stroke="#DCDCD7" stroke-width="1.2"/>
+  <rect x="248" y="334" width="370.4" height="12" rx="3" fill="#A8E6D0" stroke="#2E9A7D" stroke-width="0.9"/>
+  <rect x="248" y="349" width="309.5" height="12" rx="3" fill="#9296A1" opacity="0.72"/>
+  <text x="716" y="345" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13.5" font-weight="700" fill="#18191D">53.5 tok/s</text>
+  <text x="716" y="360" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" fill="#555962">44.7 tok/s</text>
+  <text x="232" y="396" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="15.5" font-weight="500" fill="#18191D">10-turn total time ↓</text>
+  <line x1="248" y1="376" x2="248" y2="408" stroke="#DCDCD7" stroke-width="1.2"/>
+  <rect x="248" y="378" width="286.7" height="12" rx="3" fill="#A8E6D0" stroke="#2E9A7D" stroke-width="0.9"/>
+  <rect x="248" y="393" width="396.3" height="12" rx="3" fill="#9296A1" opacity="0.72"/>
+  <text x="716" y="389" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13.5" font-weight="700" fill="#18191D">21.66 s</text>
+  <text x="716" y="404" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace" font-size="13" fill="#555962">29.94 s</text>
+  <text x="28" y="424" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12.5" fill="#555962">Each metric uses its own zero-based scale. Arrows show direction of improvement (↓ lower is better, ↑ higher is better).</text>
+</svg>

@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>jaikooo — Strix Halo Bare-Metal LLM</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%2310141c'/%3E%3Cpath fill='%23f3f5f8' d='M35 12h11l-4 8h-7zM35 24h9v19c0 8.5-5.5 13-14.5 13H21l3-8h5.5c4 0 5.5-1.8 5.5-5.5V24z'/%3E%3Ccircle cx='21' cy='33' r='6' fill='none' stroke='%23f3f5f8' stroke-width='5'/%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#0b0d12;--panel:#131722;--panel2:#1a2030;--border:#252d42;
+  --text:#e6ecf8;--muted:#8894b0;--accent:#ff4d2e;--accent2:#ff8a3d;
+  --ok:#27d980;--cyan:#38bdf8;--code:#0d111a;
+  --font:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:15px;line-height:1.55}
+body{display:flex;flex-direction:column;overflow:hidden}
+header{
+  background:var(--panel);border-bottom:1px solid var(--border);
+  padding:10px 18px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;justify-content:space-between;
+}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{
+  width:30px;height:30px;border-radius:7px;overflow:hidden;flex-shrink:0;
+  border:1px solid var(--border);display:grid;place-items:center;background:#10141c;
+}
+.wordmark{display:block;height:20px;width:auto;color:var(--text);margin-bottom:4px}
+.welcome-wordmark{display:block;height:38px;width:auto;color:var(--text);margin:0 auto 12px}
+.badges{display:flex;gap:6px;flex-wrap:wrap}
+.badge{
+  font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:99px;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted);
+}
+.badge.on{color:var(--ok);border-color:rgba(39,217,128,.35);background:rgba(39,217,128,.08)}
+.badge.hot{color:var(--accent2);border-color:rgba(255,138,61,.35);background:rgba(255,138,61,.08)}
+.telemetry{display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-family:var(--mono);font-size:12px}
+.metric{display:flex;flex-direction:column;line-height:1.2}
+.metric span{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
+.metric b{font-size:13px;color:var(--text);font-weight:600}
+.metric.primary b{color:var(--ok);font-size:15px}
+.bwbar{width:84px;height:5px;background:#20273a;border-radius:99px;overflow:hidden;margin-top:3px}
+.bwfill{height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--ok));transition:width .35s}
+main{flex:1;overflow-y:auto;padding:22px 16px;scroll-behavior:smooth}
+.chat{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.welcome{
+  text-align:center;padding:44px 16px;color:var(--muted);
+  border:1px dashed var(--border);border-radius:14px;background:rgba(19,23,34,.5);
+}
+.welcome h2{color:var(--text);font-size:20px;margin-bottom:8px}
+.welcome p{font-size:13px;max-width:520px;margin:0 auto 16px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.chip{
+  background:var(--panel2);border:1px solid var(--border);color:var(--text);
+  padding:7px 12px;border-radius:99px;font-size:13px;cursor:pointer;transition:.15s;
+}
+.chip:hover{border-color:var(--accent2);color:#fff}
+.msg{display:flex;flex-direction:column;gap:6px;max-width:100%}
+.msg.user{align-items:flex-end}
+.msg.assistant{align-items:flex-start}
+.bubble{
+  padding:12px 15px;border-radius:13px;max-width:92%;word-break:break-word;
+  border:1px solid var(--border);
+}
+.msg.user .bubble{background:#1c2438;border-color:#2c3857;color:#f3f6ff}
+.msg.assistant .bubble{background:var(--panel);width:100%}
+.meta{font-family:var(--mono);font-size:11px;color:var(--muted);padding:0 4px}
+.bubble p{margin:0 0 8px}.bubble p:last-child{margin:0}
+.bubble pre{
+  background:var(--code);border:1px solid var(--border);border-radius:9px;
+  padding:11px 12px;margin:10px 0;overflow-x:auto;position:relative;font-family:var(--mono);font-size:13px;
+}
+.bubble code{font-family:var(--mono);font-size:13px;background:rgba(255,255,255,.06);padding:1px 5px;border-radius:4px}
+.bubble pre code{background:none;padding:0}
+.copy-btn{
+  position:absolute;top:7px;right:8px;background:var(--panel2);border:1px solid var(--border);
+  color:var(--muted);font-size:11px;padding:2px 8px;border-radius:6px;cursor:pointer;
+}
+.copy-btn:hover{color:#fff;border-color:var(--cyan)}
+details.think{
+  background:rgba(56,189,248,.05);border:1px solid rgba(56,189,248,.22);
+  border-radius:8px;padding:7px 10px;margin-bottom:10px;font-size:13px;color:var(--muted);
+}
+details.think summary{cursor:pointer;color:var(--cyan);font-family:var(--mono);font-size:12px}
+footer{background:var(--panel);border-top:1px solid var(--border);padding:12px 16px}
+.composer{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:9px}
+.row{display:flex;gap:8px;align-items:flex-end}
+textarea{
+  flex:1;resize:none;min-height:46px;max-height:180px;padding:11px 13px;
+  border-radius:11px;border:1px solid var(--border);background:var(--bg);color:var(--text);
+  font-family:var(--font);font-size:15px;outline:none;
+}
+textarea:focus{border-color:var(--accent2)}
+button.btn{
+  height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--border);
+  background:var(--panel2);color:var(--text);font-weight:600;cursor:pointer;font-size:14px;
+}
+button.btn.send{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;color:#fff}
+button.btn.stop{background:#3a1820;border-color:#8c2838;color:#ff8ea0;display:none}
+button.btn:disabled{opacity:.45;cursor:not-allowed}
+.controls{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;font-size:12px;color:var(--muted)}
+.controls label{display:flex;align-items:center;gap:6px;cursor:pointer}
+input[type=range]{accent-color:var(--accent2);width:110px}
+</style>
+</head>
+<body>
+<svg style="display:none" aria-hidden="true">
+  <symbol id="jk-word" viewBox="0 0 520 132">
+    <path fill="currentColor" d="M28 10h14l4 4v12H28V10zm0 24h18v68c0 14-8.5 22-22 22H12l3.5-15h7c4 0 5.5-2 5.5-7V34z"/>
+    <path fill="currentColor" fill-rule="evenodd" d="M98 34c-19 0-34 15-34 34s15 34 34 34c8.5 0 15.8-3.2 21-8.5V102h17V40l-6-6h-11v8.5C113.8 37.2 106.5 34 98 34zm1 17c9.5 0 17 7.6 17 17s-7.5 17-17 17-17-7.6-17-17 7.5-17 17-17z"/>
+    <path fill="currentColor" d="M154 10h14l4 4v12h-18V10zm0 24h18v68h-18V34z"/>
+    <path fill="currentColor" d="M190 14l4-4h14v51l31-27h23l-33 29 36 39h-23l-26-29-8 7v22h-18V14z"/>
+    <path fill="currentColor" fill-rule="evenodd" d="M308 34c-19 0-34 15-34 34s15 34 34 34 34-15 34-34-15-34-34-34zm0 17c9.4 0 17 7.6 17 17s-7.6 17-17 17-17-7.6-17-17 7.6-17 17-17z"/>
+    <path fill="currentColor" fill-rule="evenodd" d="M386 34c-19 0-34 15-34 34s15 34 34 34 34-15 34-34-15-34-34-34zm0 17c9.4 0 17 7.6 17 17s-7.6 17-17 17-17-7.6-17-17 7.6-17 17-17z"/>
+    <path fill="currentColor" fill-rule="evenodd" d="M464 34c-19 0-34 15-34 34s15 34 34 34 34-15 34-34-15-34-34-34zm0 17c9.4 0 17 7.6 17 17s-7.6 17-17 17-17-7.6-17-17 7.6-17 17-17z"/>
+    <path fill="currentColor" d="M459 63h8l3 3v7h-11V63z"/>
+  </symbol>
+</svg>
+<header>
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 64 64" width="30" height="30">
+        <path fill="#f3f5f8" d="M35 12h11l-4 8h-7zM35 24h9v19c0 8.5-5.5 13-14.5 13H21l3-8h5.5c4 0 5.5-1.8 5.5-5.5V24z"/>
+        <circle cx="21" cy="33" r="6" fill="none" stroke="#f3f5f8" stroke-width="5"/>
+      </svg>
+    </div>
+    <div>
+      <svg class="wordmark" viewBox="0 0 520 132" role="img" aria-label="jaikooo"><use href="#jk-word"/></svg>
+      <div class="badges">
+        <span class="badge hot" id="b-gpu">gfx1151 · 40 CU</span>
+        <span class="badge" id="b-model">Loading...</span>
+        <span class="badge" id="b-jko">.jko</span>
+        <span class="badge" id="b-df">DFlash2</span>
+      </div>
+    </div>
+  </div>
+  <div class="telemetry">
+    <div class="metric primary"><span>Decode</span><b id="m-tps">-- tok/s</b></div>
+    <div class="metric"><span>GPU / tok</span><b id="m-gpu">-- ms</b></div>
+    <div class="metric">
+      <span>LPDDR5X Bus</span>
+      <b id="m-bw">-- GB/s</b>
+      <div class="bwbar"><div class="bwfill" id="m-bwbar"></div></div>
+    </div>
+    <div class="metric"><span>Spec AL</span><b id="m-al">1.00×</b></div>
+    <div class="metric"><span>VRAM / RAM</span><b id="m-mem">-- GiB</b></div>
+    <div class="metric"><span>APU Power</span><b id="m-pwr">-- W</b></div>
+  </div>
+</header>
+
+<main id="scroll">
+  <div class="chat" id="chat">
+    <div class="welcome" id="welcome">
+      <svg class="welcome-wordmark" viewBox="0 0 520 132" role="img" aria-label="jaikooo"><use href="#jk-word"/></svg>
+      <h2>Bare-Metal AMD Strix Halo Inference</h2>
+      <p>Direct /dev/kfd AQL ring · 32 GiB VRAM carveout · 359 KB native C23 binary · Ninmu Labs, London</p>
+      <div class="chips">
+        <button class="chip" onclick="quick('Write a Python quicksort function and explain it briefly.')">Python Quicksort</button>
+        <button class="chip" onclick="quick('Explain how AMD RDNA 3.5 Wave32 register butterflies speed up LLM GEMV.')">Wave32 Butterfly GEMV</button>
+        <button class="chip" onclick="quick('Write a numbered list of 1 to 20 with the English word for each number.')">Numbered List 1–20</button>
+        <button class="chip" onclick="quick('Write a haiku about Strix Halo unified memory.')">Strix Halo Haiku</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="composer">
+    <div class="row">
+      <textarea id="input" rows="1" placeholder="Ask Qwen4-35B-A3B on Strix Halo... (Enter to send, Shift+Enter for newline)"></textarea>
+      <button class="btn stop" id="stopBtn" onclick="stopGen()">Stop</button>
+      <button class="btn send" id="sendBtn" onclick="send()">Send</button>
+    </div>
+    <div class="controls">
+      <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+        <label><input type="checkbox" id="think"> Thinking Mode</label>
+        <label>Max tokens: <input type="range" id="maxTok" min="64" max="2048" step="64" value="512" oninput="document.getElementById('maxVal').textContent=this.value"><b id="maxVal" style="color:var(--text);font-family:var(--mono)">512</b></label>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span style="font-family:var(--mono);font-size:11px" id="status">Ready · OpenAI API /v1/chat/completions</span>
+        <button class="btn" style="height:28px;padding:0 10px;font-size:12px" onclick="clearChat()">New Chat</button>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<script>
+const chatEl = document.getElementById('chat');
+const scrollEl = document.getElementById('scroll');
+const inputEl = document.getElementById('input');
+const sendBtn = document.getElementById('sendBtn');
+const stopBtn = document.getElementById('stopBtn');
+const statusEl = document.getElementById('status');
+let history = [];
+let abortCtrl = null;
+
+function esc(s){ return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+function renderMarkdown(raw){
+  let thinkHtml = '';
+  let text = raw;
+  const tMatch = text.match(/^<think>([\s\S]*?)(?:<\/think>|$)/);
+  if (tMatch && tMatch[1].trim()) {
+    thinkHtml = `<details class="think" open><summary>Thinking trace</summary><div style="white-space:pre-wrap;margin-top:6px">${esc(tMatch[1].trim())}</div></details>`;
+    text = text.slice(tMatch[0].length);
+  }
+  const parts = text.split(/```(\w*)\n?([\s\S]*?)```/g);
+  let out = thinkHtml;
+  for (let i = 0; i < parts.length; i += 3) {
+    let seg = esc(parts[i] || '');
+    seg = seg.replace(/`([^`]+)`/g, '<code>$1</code>');
+    seg = seg.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+    seg = seg.replace(/^### (.+)$/gm, '<h4 style="margin:8px 0 4px">$1</h4>');
+    seg = seg.replace(/^## (.+)$/gm, '<h3 style="margin:10px 0 4px">$1</h3>');
+    seg = seg.replace(/^# (.+)$/gm, '<h2 style="margin:10px 0 6px">$1</h2>');
+    seg = seg.replace(/\n/g, '<br>');
+    if (seg) out += `<p>${seg}</p>`;
+    if (i + 2 < parts.length) {
+      const code = parts[i + 2];
+      const id = 'c' + Math.random().toString(36).slice(2, 8);
+      out += `<pre><button class="copy-btn" onclick="copyCode('${id}',this)">Copy</button><code id="${id}">${esc(code)}</code></pre>`;
+    }
+  }
+  return out || '<p style="color:var(--muted)">…</p>';
+}
+
+function copyCode(id, btn){
+  navigator.clipboard.writeText(document.getElementById(id).textContent);
+  btn.textContent = 'Copied!';
+  setTimeout(() => btn.textContent = 'Copy', 1200);
+}
+
+function addMsg(role, content){
+  const w = document.getElementById('welcome');
+  if (w) w.remove();
+  const wrap = document.createElement('div');
+  wrap.className = 'msg ' + role;
+  const bub = document.createElement('div');
+  bub.className = 'bubble';
+  bub.innerHTML = role === 'user' ? esc(content).replace(/\n/g,'<br>') : renderMarkdown(content);
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  wrap.appendChild(bub);
+  wrap.appendChild(meta);
+  chatEl.appendChild(wrap);
+  scrollEl.scrollTop = scrollEl.scrollHeight;
+  return { bub, meta };
+}
+
+function applyTelemetry(d){
+  if (!d) return;
+  if (d.model) document.getElementById('b-model').textContent = d.model;
+  if (d.cu_count) document.getElementById('b-gpu').textContent = `gfx1151 · ${d.cu_count} CU`;
+  const jko = document.getElementById('b-jko');
+  jko.className = 'badge ' + (d.is_jko ? 'on' : '');
+  jko.textContent = d.is_jko ? '.jko ACTIVE' : 'GGUF';
+  const df = document.getElementById('b-df');
+  df.className = 'badge ' + (d.dflash2 ? 'on' : '');
+  df.textContent = d.dflash2 ? 'DFlash2 ON' : 'M=1 Raw';
+  if (d.decode_tps > 0) document.getElementById('m-tps').textContent = d.decode_tps.toFixed(1) + ' tok/s';
+  if (d.gpu_ms > 0) document.getElementById('m-gpu').textContent = d.gpu_ms.toFixed(2) + ' ms';
+  if (d.eff_gbs > 0) {
+    const pct = Math.min(100, (d.eff_gbs / 220) * 100);
+    document.getElementById('m-bw').textContent = `${d.eff_gbs.toFixed(0)} GB/s (${pct.toFixed(0)}%)`;
+    document.getElementById('m-bwbar').style.width = pct.toFixed(1) + '%';
+  }
+  if (d.spec_al > 0) document.getElementById('m-al').textContent = d.spec_al.toFixed(2) + '×';
+  if (d.vram_gib > 0) document.getElementById('m-mem').textContent = `${d.vram_gib.toFixed(1)}G VRAM`;
+  if (d.watts > 0) document.getElementById('m-pwr').textContent = `${d.watts.toFixed(0)} W`;
+}
+
+async function pollTelemetry(){
+  try {
+    const r = await fetch('/api/telemetry');
+    if (r.ok) applyTelemetry(await r.json());
+  } catch(e){}
+}
+pollTelemetry();
+setInterval(pollTelemetry, 2500);
+
+function quick(text){ inputEl.value = text; send(); }
+function clearChat(){
+  if (abortCtrl) abortCtrl.abort();
+  history = [];
+  chatEl.innerHTML = '<div class="welcome" id="welcome"><h2>New Session Ready</h2><p>32 GiB VRAM resident · 0 B OS RAM stolen</p></div>';
+}
+function stopGen(){ if (abortCtrl) abortCtrl.abort(); }
+
+async function send(){
+  const txt = inputEl.value.trim();
+  if (!txt || abortCtrl) return;
+  inputEl.value = '';
+  inputEl.style.height = '46px';
+  addMsg('user', txt);
+  history.push({ role: 'user', content: txt });
+
+  const ui = addMsg('assistant', '');
+  sendBtn.disabled = true;
+  stopBtn.style.display = 'inline-block';
+  statusEl.textContent = 'Generating on gfx1151...';
+  abortCtrl = new AbortController();
+
+  let acc = '';
+  let toks = 0;
+  const t0 = performance.now();
+
+  try {
+    const resp = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: abortCtrl.signal,
+      body: JSON.stringify({
+        model: 'qwen4-35b-a3b',
+        messages: history,
+        max_tokens: parseInt(document.getElementById('maxTok').value, 10),
+        enable_thinking: document.getElementById('think').checked,
+        stream: true
+      })
+    });
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice(6).trim();
+        if (payload === '[DONE]') continue;
+        try {
+          const j = JSON.parse(payload);
+          const delta = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+          if (delta) {
+            acc += delta;
+            toks++;
+            ui.bub.innerHTML = renderMarkdown(acc);
+            const dt = (performance.now() - t0) / 1000;
+            if (dt > 0.05) document.getElementById('m-tps').textContent = (toks / dt).toFixed(1) + ' tok/s';
+            scrollEl.scrollTop = scrollEl.scrollHeight;
+          }
+          if (j.jaikooo_stats) {
+            applyTelemetry(j.jaikooo_stats);
+            const s = j.jaikooo_stats;
+            ui.meta.textContent = `${s.generated_tokens} toks · ${s.decode_tps.toFixed(1)} tok/s · GPU ${s.gpu_ms.toFixed(2)} ms/tok · AL ${s.spec_al.toFixed(2)}× · Prefill ${s.prefill_ms.toFixed(0)} ms`;
+          }
+        } catch(e){}
+      }
+    }
+    history.push({ role: 'assistant', content: acc });
+    statusEl.textContent = 'Ready · OpenAI API /v1/chat/completions';
+  } catch (e) {
+    if (e.name === 'AbortError') statusEl.textContent = 'Stopped';
+    else { ui.bub.innerHTML = `<p style="color:var(--accent)">Error: ${esc(String(e))}</p>`; statusEl.textContent = 'Error'; }
+  } finally {
+    abortCtrl = null;
+    sendBtn.disabled = false;
+    stopBtn.style.display = 'none';
+    pollTelemetry();
+  }
+}
+
+inputEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+inputEl.addEventListener('input', () => {
+  inputEl.style.height = '46px';
+  inputEl.style.height = Math.min(180, inputEl.scrollHeight) + 'px';
+});
+// Live Omarchy desktop theme sync (falls back cleanly on standard Linux)
+fetch('/api/theme').then(r=>r.ok?r.json():null).then(t=>{
+  if(!t||!t.omarchy)return;
+  const s=document.documentElement.style;
+  if(t.background)s.setProperty('--bg',t.background);
+  if(t.surface)s.setProperty('--panel',t.surface);
+  if(t.foreground)s.setProperty('--text',t.foreground);
+  if(t.accent){s.setProperty('--accent',t.accent);s.setProperty('--accent2',t.accent);}
+}).catch(()=>{});
+</script>
+</body>
+</html>

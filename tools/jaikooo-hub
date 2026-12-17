@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""
+jaikooo-hub — Separate Zero-Bloat Model Discovery & Download Utility (Ninmu Labs)
+
+Supports BOTH Hugging Face (huggingface.co) AND Pirate Face (pirateface.co — SHA-256
+verified BitTorrent swarm + BEP-19 web-seed mirror) without adding a single byte of
+HTTP/TLS/JSON code to the bare-metal `jaikooo` binary.
+
+Invoked directly (`jaikooo-hub ...`) or transparently via:
+  jaikooo search <query> [--source all|hf|pirateface] [--all] [--limit N] [--json]
+  jaikooo --search <query> [...]
+  jaikooo hub info <org/model> [--json]
+  jaikooo pull <org/model> [--file <substr>] [--source auto|pirateface|hf] [--dir <dir>] [--magnet]
+  jaikooo list                                       List installed local models in ~/models
+  jaikooo use <path|alias> [--draft <path|none>] [--restart]   Set default model (+ auto-match drafter)
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HF_API = "https://huggingface.co/api"
+HF_WEB = "https://huggingface.co"
+PF_API = "https://pirateface.co/api"
+UA     = "jaikooo-hub/2.9.0 (Ninmu Labs)"
+
+
+def http_get_json(url: str, timeout: float = 10.0):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token and url.startswith(HF_API):
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+def pf_lookup(repo_id: str, quant: str | None = None) -> dict | None:
+    params = {"repo": repo_id}
+    if quant:
+        params["quant"] = quant
+    url = f"{PF_API}/torrents?{urllib.parse.urlencode(params)}"
+    status, data = http_get_json(url, timeout=8.0)
+    if status == 200 and isinstance(data, dict) and data.get("repoId"):
+        return data
+    return None
+
+
+def classify_repo(repo_id: str, tags: list[str]) -> str:
+    low = (repo_id + " " + " ".join(tags or [])).lower()
+    if "deepseek-v4" in low or "deepseek_v4" in low:
+        return "jaikooo-braid:DS41"
+    if "dflash" in low:
+        return "jaikooo:DFlash2"
+    if "dspark" in low:
+        return "jaikooo:DSpark"
+    if "inkling-2" in low or "inkling2" in low or "inkling_2" in low:
+        return "jaikooo:Inkling2"
+    if "qwen4" in low or "qwen-4" in low:
+        return "jaikooo:Qwen4"
+    if "gguf" in low:
+        return "GGUF"
+    return "Other"
+
+
+def fmt_count(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n/1e6:.1f}M"
+    if n >= 1_000:
+        return f"{n/1e3:.1f}K"
+    return str(n)
+
+
+def fmt_size(b: int) -> str:
+    if b >= 1024**3:
+        return f"{b / (1024**3):.2f} GiB"
+    if b >= 1024**2:
+        return f"{b / (1024**2):.1f} MiB"
+    if b >= 1024:
+        return f"{b / 1024:.1f} KiB"
+    return f"{b} B"
+
+
+def cmd_search(args) -> int:
+    q = " ".join(args.query).strip()
+    if not q:
+        print("Usage: jaikooo search <query> [--source all|hf|pirateface] [--all] [--limit N] [--json]", file=sys.stderr)
+        return 1
+
+    # Fetch extra candidates when filtering for PirateFace so we still fill --limit
+    fetch_n = min(60, max(args.limit * (4 if args.source == "pirateface" else 2), 15))
+    params = {
+        "search": q,
+        "sort": "downloads",
+        "direction": "-1",
+        "limit": str(fetch_n),
+    }
+    if not args.all:
+        params["filter"] = "gguf"
+
+    url = f"{HF_API}/models?{urllib.parse.urlencode(params)}"
+    status, items = http_get_json(url, timeout=12.0)
+    if status != 200 or not isinstance(items, list):
+        print(f"[jaikooo-hub] HuggingFace search failed (HTTP {status}).", file=sys.stderr)
+        return 1
+
+    # If --gguf filter returned nothing, automatically retry unfiltered
+    if not items and not args.all:
+        params.pop("filter", None)
+        status, items = http_get_json(f"{HF_API}/models?{urllib.parse.urlencode(params)}", timeout=12.0)
+        items = items if (status == 200 and isinstance(items, list)) else []
+
+    # Check PirateFace availability in parallel (unless --source hf)
+    pf_map: dict[str, dict | None] = {}
+    if args.source in ("all", "pirateface") and items:
+        repo_ids = [it.get("id", "") for it in items if it.get("id")]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(pf_lookup, rid): rid for rid in repo_ids}
+            for fut in concurrent.futures.as_completed(futs):
+                rid = futs[fut]
+                try:
+                    pf_map[rid] = fut.result()
+                except Exception:
+                    pf_map[rid] = None
+
+    rows = []
+    for it in items:
+        rid = it.get("id", "")
+        if not rid:
+            continue
+        pf = pf_map.get(rid)
+        if args.source == "pirateface" and pf is None:
+            continue
+        compat = classify_repo(rid, it.get("tags", []))
+        rows.append({
+            "repo": rid,
+            "compat": compat,
+            "downloads": it.get("downloads", 0),
+            "likes": it.get("likes", 0),
+            "pirateface": {
+                "listed": pf is not None,
+                "seeders": pf.get("seeders", 0) if pf else 0,
+                "leechers": pf.get("leechers", 0) if pf else 0,
+                "infohash": pf.get("infohash", "") if pf else "",
+                "magnet": pf.get("magnet", "") if pf else "",
+                "files": len(pf.get("files", [])) if pf else 0,
+            },
+        })
+        if len(rows) >= args.limit:
+            break
+
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    src_lbl = {"all": "HuggingFace + PirateFace", "hf": "HuggingFace", "pirateface": "PirateFace (Verified Swarm)"}[args.source]
+    print(f"====================================================================================================")
+    print(f"  jaikooo-hub search: {q!r} | Source: {src_lbl} | Results: {len(rows)}")
+    print(f"====================================================================================================")
+    if not rows:
+        print("  No matching models found. Try --all (include non-GGUF) or --source all.")
+        return 0
+
+    print(f"  {'REPO':<46s} {'COMPAT':<16s} {'DL':>6s} {'LIKE':>5s}  {'PIRATEFACE SWARM'}")
+    print(f"  {'-'*46} {'-'*16} {'-'*6} {'-'*5}  {'-'*20}")
+    for r in rows:
+        pf = r["pirateface"]
+        if args.source == "hf":
+            pf_s = "(skipped)"
+        elif pf["listed"]:
+            pf_s = f"LISTED ({pf['seeders']}S/{pf['leechers']}L, {pf['files']}f)"
+        else:
+            pf_s = "HF only"
+        print(f"  {r['repo']:<46s} {r['compat']:<16s} {fmt_count(r['downloads']):>6s} {fmt_count(r['likes']):>5s}  {pf_s}")
+    print(f"----------------------------------------------------------------------------------------------------")
+    print(f"  Inspect files & magnet : jaikooo hub info <org/model>")
+    print(f"  Download (PF or HF)    : jaikooo pull <org/model> [--source pirateface|hf|auto] [--file Q4_K_XL]")
+    return 0
+
+
+def hf_list_files(repo_id: str) -> list[dict]:
+    out = []
+    def walk(subpath: str = ""):
+        url = f"{HF_API}/models/{repo_id}/tree/main" + (f"/{urllib.parse.quote(subpath)}" if subpath else "")
+        st, entries = http_get_json(url, timeout=10.0)
+        if st != 200 or not isinstance(entries, list):
+            return
+        for e in entries:
+            et = e.get("type")
+            p = e.get("path", "")
+            if et == "file":
+                out.append({"path": p, "size": e.get("size", 0)})
+            elif et == "directory" and not subpath:
+                walk(p)
+    walk()
+    return out
+
+
+def cmd_info(args) -> int:
+    repo = args.repo.strip()
+    st, meta = http_get_json(f"{HF_API}/models/{repo}", timeout=10.0)
+    pf = pf_lookup(repo)
+    files = hf_list_files(repo) if st == 200 else []
+    ggufs = [f for f in files if f["path"].endswith((".gguf", ".jko"))]
+
+    if args.json:
+        print(json.dumps({"repo": repo, "hf_ok": st == 200, "gguf_files": ggufs, "pirateface": pf}, indent=2))
+        return 0
+
+    print(f"========================================================================")
+    print(f"  jaikooo-hub info: {repo}")
+    print(f"========================================================================")
+    if st == 200 and isinstance(meta, dict):
+        print(f"  HuggingFace  : {HF_WEB}/{repo} | DL={fmt_count(meta.get('downloads',0))} | Likes={fmt_count(meta.get('likes',0))}")
+        print(f"  Compatibility: {classify_repo(repo, meta.get('tags', []))}")
+    else:
+        print(f"  HuggingFace  : unavailable (HTTP {st})")
+
+    if pf:
+        print(f"  PirateFace   : LISTED ({pf.get('status','ok')}) | Seeders={pf.get('seeders',0)} Leechers={pf.get('leechers',0)} | {len(pf.get('files',[]))} SHA-256 verified files")
+        print(f"  Infohash     : {pf.get('infohash','')}")
+        print(f"  Torrent URL  : https://pirateface.co{pf.get('torrent','')}")
+        print(f"  Magnet       : {pf.get('magnet','')}")
+    else:
+        print(f"  PirateFace   : not currently mirrored (downloads will use HuggingFace HTTPS)")
+
+    if ggufs:
+        print(f"\n  GGUF / .jko Weight Files ({len(ggufs)}):")
+        for f in sorted(ggufs, key=lambda x: x["path"]):
+            sz = f["size"]
+            fit = " [fits 32 GiB VRAM]" if sz > 0 and sz <= 26 * 1024**3 else ""
+            print(f"    {fmt_size(sz):>10s}  {f['path']}{fit}")
+    return 0
+
+
+def find_pf_cmd() -> list[str] | None:
+    if shutil.which("pf"):
+        return ["pf"]
+    if shutil.which("uvx"):
+        return ["uvx", "-p", "3.13", "--from", "pirateface", "pf"]
+    return None
+
+
+def verify_sha256(path: str, expected: str) -> bool:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    got = h.hexdigest()
+    return got.lower() == expected.lower()
+
+
+def cmd_pull(args) -> int:
+    repo = args.repo.strip()
+    pf = pf_lookup(repo)
+
+    if args.magnet:
+        if not pf or not pf.get("magnet"):
+            print(f"[jaikooo-hub] {repo} is not currently listed on PirateFace.", file=sys.stderr)
+            return 1
+        print(pf["magnet"])
+        return 0
+
+    slug = repo.split("/")[-1].lower()
+    dest_dir = os.path.expanduser(args.dir) if args.dir else os.path.expanduser(f"~/models/{slug}")
+    os.makedirs(dest_dir, exist_ok=True)
+
+    # Decide source: pirateface vs hf
+    use_pf = False
+    if args.source == "pirateface":
+        if not pf:
+            print(f"[jaikooo-hub] {repo} is not listed on PirateFace (use --source hf or --source auto).", file=sys.stderr)
+            return 1
+        use_pf = True
+    elif args.source == "auto" and pf is not None:
+        use_pf = True
+
+    if use_pf:
+        pf_cmd = find_pf_cmd()
+        if pf_cmd:
+            cmd = pf_cmd + ["download", repo, "--local-dir", dest_dir]
+            if args.file:
+                # Match specific files from PirateFace's file manifest
+                matched = [f["path"] for f in pf.get("files", []) if args.file.lower() in f["path"].lower()]
+                if not matched:
+                    print(f"[jaikooo-hub] No files in PirateFace listing matched --file {args.file!r}.", file=sys.stderr)
+                    return 1
+                for m in matched:
+                    cmd += ["--file", m]
+            print(f"[jaikooo-hub] Pulling via PirateFace BitTorrent swarm + web-seeds -> {dest_dir}")
+            print(f"  Command: {' '.join(cmd)}")
+            return subprocess.call(cmd)
+        elif args.source == "pirateface":
+            print("[jaikooo-hub] Neither 'pf' nor 'uvx' is installed. Install via: uv tool install pirateface", file=sys.stderr)
+            print(f"  Verified magnet link: {pf.get('magnet','')}", file=sys.stderr)
+            return 1
+        else:
+            print("[jaikooo-hub] 'pf'/'uvx' not found — falling back to HuggingFace HTTPS (with PirateFace SHA-256 check!).")
+
+    # HuggingFace resumable HTTPS download (with optional PirateFace SHA-256 verification!)
+    files = hf_list_files(repo)
+    if args.file:
+        targets = [f for f in files if args.file.lower() in f["path"].lower()]
+    else:
+        targets = [f for f in files if f["path"].endswith((".gguf", ".jko"))]
+
+    if not targets:
+        print(f"[jaikooo-hub] No matching files found in {repo}. Run: jaikooo hub info {repo}", file=sys.stderr)
+        return 1
+
+    if len(targets) > 4 and not args.file and not args.yes:
+        print(f"[jaikooo-hub] {repo} contains {len(targets)} GGUF files. Narrow with --file (e.g. --file Q4_K_XL):")
+        for t in targets[:20]:
+            print(f"  {fmt_size(t['size']):>10s}  {t['path']}")
+        return 1
+
+    pf_hashes = {f["path"]: f["sha256"] for f in (pf.get("files", []) if pf else []) if f.get("sha256")}
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+
+    for t in targets:
+        rel = t["path"]
+        out_path = os.path.join(dest_dir, os.path.basename(rel))
+        url = f"{HF_WEB}/{repo}/resolve/main/{urllib.parse.quote(rel)}"
+        print(f"[jaikooo-hub] Downloading {rel} ({fmt_size(t['size'])}) -> {out_path}")
+        curl = ["curl", "-fL", "-C", "-", "--retry", "3", "-o", out_path]
+        if token:
+            curl += ["-H", f"Authorization: Bearer {token}"]
+        curl.append(url)
+        rc = subprocess.call(curl)
+        if rc != 0:
+            print(f"[jaikooo-hub] Download failed for {rel} (exit {rc})", file=sys.stderr)
+            return rc
+        if rel in pf_hashes:
+            print(f"  [sha256] Verifying against PirateFace checksum...", end=" ", flush=True)
+            if verify_sha256(out_path, pf_hashes[rel]):
+                print("OK (exact match!)")
+            else:
+                print("MISMATCH!", file=sys.stderr)
+                return 2
+
+    print(f"\n[jaikooo-hub] Saved {len(targets)} file(s) to {dest_dir}")
+    first_path = os.path.join(dest_dir, os.path.basename(targets[0]["path"]))
+    print(f"  Set default : jaikooo use {first_path}")
+    print(f"  Or run now  : jaikooo serve -m {first_path}")
+    return 0
+
+
+ENV_PATH = os.path.expanduser("~/.config/jaikooo/env")
+MODELS_ROOT = os.path.expanduser("~/models")
+
+
+def read_env_map() -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not os.path.isfile(ENV_PATH):
+        return out
+    with open(ENV_PATH, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def scan_local_models() -> tuple[list[dict], list[str]]:
+    models, drafts = [], []
+    if not os.path.isdir(MODELS_ROOT):
+        return models, drafts
+    for root, _, files in os.walk(MODELS_ROOT):
+        for fn in sorted(files):
+            if not fn.endswith((".jko", ".gguf")):
+                continue
+            full = os.path.join(root, fn)
+            low = fn.lower()
+            if "dflash" in low or "dspark" in low:
+                drafts.append(full)
+                continue
+            if "ple-embd" in low or "mmproj" in low or "engram" in low:
+                continue
+            if any(f"-0000{n}-of-" in low for n in range(2, 10)):
+                continue
+            sz = os.path.getsize(full)
+            if "deepseek-v4" in low or "deepseek_v4" in low:
+                kind = "Braid-DS41"
+                # Sum all shard sizes in directory for honest display
+                d = os.path.dirname(full)
+                sz = sum(os.path.getsize(os.path.join(d, x)) for x in os.listdir(d)
+                         if x.endswith(".gguf") and "dspark" not in x.lower() and "mmproj" not in x.lower())
+            elif "inkling" in low:
+                kind = "Inkling2"
+            elif "swift" in low:
+                kind = "Swift-Qwen4"
+            else:
+                kind = "Qwen4"
+            models.append({"path": full, "name": fn, "size": sz, "kind": kind})
+    models.sort(key=lambda m: (0 if m["path"].endswith(".jko") else 1, m["name"].lower()))
+    return models, drafts
+
+
+def cmd_list(args) -> int:
+    env = read_env_map()
+    cur = env.get("JAIKOOO_MODEL", "")
+    cur_draft = env.get("JAIKOOO_DRAFT", "")
+    models, drafts = scan_local_models()
+    if args.json:
+        print(json.dumps({"active_model": cur, "active_draft": cur_draft, "models": models, "drafts": drafts}, indent=2))
+        return 0
+    print("============================================================================================")
+    print(f"  jaikooo-hub local models ({MODELS_ROOT})")
+    print("============================================================================================")
+    if not models:
+        print("  No local .jko or .gguf models found. Pull one with: jaikooo search qwen4")
+        return 0
+    for m in models:
+        mark = "*" if os.path.realpath(m["path"]) == os.path.realpath(cur) else " "
+        print(f"  {mark} [{m['kind']:<11s}] {fmt_size(m['size']):>10s}  {m['path']}")
+    if drafts:
+        print("\n  Speculative Drafters:")
+        for d in drafts:
+            mark = "*" if cur_draft and os.path.realpath(d) == os.path.realpath(cur_draft) else " "
+            print(f"  {mark} {fmt_size(os.path.getsize(d)):>10s}  {d}")
+    print("--------------------------------------------------------------------------------------------")
+    print(f"  Active default : {cur or '(auto: Swift-Qwen4 if present)'}")
+    print(f"  Active drafter : {cur_draft or '(none)'}")
+    print("  Switch model   : jaikooo use <path | swift | qwen4 | inkling> [--restart]")
+    return 0
+
+
+def cmd_use(args) -> int:
+    target = os.path.expanduser(args.model.strip())
+    models, drafts = scan_local_models()
+    chosen = ""
+    if os.path.isfile(target):
+        chosen = os.path.abspath(target)
+    else:
+        q = target.lower()
+        # Friendly aliases & substring matching
+        if q in ("swift", "swift-qwen4"):
+            cands = [m["path"] for m in models if "swift" in m["name"].lower() and m["path"].endswith(".jko")]
+        elif q in ("inkling", "inkling2", "inkling-2-mini"):
+            cands = [m["path"] for m in models if "inkling" in m["name"].lower()]
+        elif q in ("qwen4", "base", "qwen4-base"):
+            cands = [m["path"] for m in models if "qwen4" in m["name"].lower() and "swift" not in m["name"].lower() and "lossless" in m["name"].lower()]
+        elif q in ("ds41", "deepseek", "deepseek-v4.1", "braid", "flash", "ds41-1214", "1214"):
+            cands = sorted(
+                [m["path"] for m in models if m["kind"] == "Braid-DS41"],
+                key=lambda p: ("1214" not in os.path.basename(p).lower(), p),
+            )
+        else:
+            cands = [m["path"] for m in models if q in m["path"].lower()]
+        if not cands:
+            print(f"[jaikooo-hub] No installed model matched {args.model!r}. Run 'jaikooo list' to see installed models.", file=sys.stderr)
+            return 1
+        chosen = cands[0]
+
+    # Auto-detect matching drafter unless overridden
+    is_braid = "deepseek-v4" in os.path.basename(chosen).lower() or "deepseek_v4" in os.path.basename(chosen).lower()
+    draft_path = ""
+    if args.draft:
+        if args.draft.lower() != "none":
+            draft_path = os.path.abspath(os.path.expanduser(args.draft))
+    else:
+        want = "dspark" if (is_braid or "inkling" in os.path.basename(chosen).lower()) else "dflash"
+        chosen_dir = os.path.dirname(chosen)
+        # Prefer drafter in the exact same directory first, favoring Q2K-Q4K (faster + higher target residency!)
+        same_dir = [d for d in drafts if want in os.path.basename(d).lower() and os.path.dirname(d) == chosen_dir]
+        same_dir.sort(key=lambda p: ("q2k" not in os.path.basename(p).lower(), p))
+        if same_dir:
+            draft_path = same_dir[0]
+        if not draft_path and not is_braid:
+            for d in drafts:
+                if want in os.path.basename(d).lower():
+                    draft_path = d
+                    break
+
+    env = read_env_map()
+    bind = env.get("JAIKOOO_BIND", "127.0.0.1")
+    port = env.get("JAIKOOO_PORT", "11434")
+    os.makedirs(os.path.dirname(ENV_PATH), exist_ok=True)
+    with open(ENV_PATH, "w", encoding="utf-8") as f:
+        f.write("# jaikooo default model configuration (managed by jaikooo-hub)\n")
+        f.write(f"JAIKOOO_ENGINE={'braid' if is_braid else 'core'}\n")
+        f.write(f"JAIKOOO_MODEL={chosen}\n")
+        if draft_path:
+            f.write(f"JAIKOOO_DRAFT={draft_path}\n")
+        f.write(f"JAIKOOO_BIND={bind}\n")
+        f.write(f"JAIKOOO_PORT={port}\n")
+
+    print(f"[+] Default model set  -> {chosen}")
+    print(f"[+] Matched drafter    -> {draft_path or '(none)'}")
+    print(f"[+] Saved config       -> {ENV_PATH}")
+    if args.restart:
+        rc = subprocess.call(["systemctl", "--user", "restart", "jaikooo"])
+        if rc == 0:
+            print("[+] Restarted systemd user service: jaikooo.service")
+        else:
+            print("[!] Could not restart jaikooo.service (not active? Start with: systemctl --user enable --now jaikooo)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="jaikooo-hub",
+        description="Search & pull models from HuggingFace and PirateFace (BitTorrent swarm) for jaikooo.",
+    )
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_s = sub.add_parser("search", help="Search HuggingFace & PirateFace models")
+    p_s.add_argument("query", nargs="+", help="Search query (e.g. qwen4, swift-qwen4, inkling)")
+    p_s.add_argument("--source", choices=["all", "hf", "pirateface"], default="all",
+                     help="Filter source: all (default, HF + PirateFace swarm info), hf, or pirateface")
+    p_s.add_argument("--all", action="store_true", help="Include non-GGUF repositories")
+    p_s.add_argument("--limit", type=int, default=12, help="Max results to display (default: 12)")
+    p_s.add_argument("--json", action="store_true", help="Output JSON")
+    p_s.set_defaults(func=cmd_search)
+
+    p_i = sub.add_parser("info", help="Inspect model files, sizes & PirateFace magnet/seeders")
+    p_i.add_argument("repo", help="Model repository ID (e.g. ukisai/Swift-Qwen4-35B-A3B-GGUF)")
+    p_i.add_argument("--json", action="store_true", help="Output JSON")
+    p_i.set_defaults(func=cmd_info)
+
+    p_p = sub.add_parser("pull", help="Download model via PirateFace swarm or HuggingFace HTTPS")
+    p_p.add_argument("repo", help="Model repository ID (e.g. ukisai/Swift-Qwen4-35B-A3B-GGUF)")
+    p_p.add_argument("--file", default="", help="Substring filter for files to pull (e.g. Q4_K_XL)")
+    p_p.add_argument("--source", choices=["auto", "pirateface", "hf"], default="auto",
+                     help="auto (PirateFace swarm when listed, else HF), pirateface, or hf")
+    p_p.add_argument("--dir", default="", help="Destination directory (default: ~/models/<repo-name>)")
+    p_p.add_argument("--magnet", action="store_true", help="Print PirateFace magnet URI and exit")
+    p_p.add_argument("-y", "--yes", action="store_true", help="Download all matched files without confirmation")
+    p_p.set_defaults(func=cmd_pull)
+
+    p_l = sub.add_parser("list", help="List locally installed .jko/.gguf models & drafters")
+    p_l.add_argument("--json", action="store_true", help="Output JSON")
+    p_l.set_defaults(func=cmd_list)
+
+    p_u = sub.add_parser("use", help="Set active default model (and auto-match drafter) in ~/.config/jaikooo/env")
+    p_u.add_argument("model", help="Model path or alias (e.g. swift, qwen4, inkling, or /path/to/model.jko)")
+    p_u.add_argument("--draft", default="", help="Override speculative drafter path, or 'none' to disable")
+    p_u.add_argument("--restart", action="store_true", help="Restart jaikooo.service after switching")
+    p_u.set_defaults(func=cmd_use)
+
+    args = ap.parse_args()
+    if not hasattr(args, "func"):
+        ap.print_help()
+        return 0
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

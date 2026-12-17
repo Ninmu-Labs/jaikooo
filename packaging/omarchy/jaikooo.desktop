@@ -1,0 +1,26 @@
+[Desktop Entry]
+Type=Application
+Name=Jaikooo Chat
+Name[da]=Jaikooo Chat
+GenericName=Local AI Chat
+Comment=Chat with local Jaikooo models and check inference
+Comment[da]=Chat med lokale Jaikooo-modeller og test inferens
+Exec=jaikooo-chat
+TryExec=jaikooo-chat
+Icon=jaikooo
+Terminal=false
+Categories=Science;ArtificialIntelligence;
+Keywords=llm;ai;qwen;inkling;deepseek;braid;ninmu;
+Actions=SearchModels;ListModels;TerminalChat;
+
+[Desktop Action SearchModels]
+Name=Search and Pull Models
+Exec=omarchy-launch-tui jaikooo-models search
+
+[Desktop Action ListModels]
+Name=List and Switch Models
+Exec=omarchy-launch-tui jaikooo-models list
+
+[Desktop Action TerminalChat]
+Name=Terminal Chat (Core)
+Exec=omarchy-launch-tui jaikooo chat

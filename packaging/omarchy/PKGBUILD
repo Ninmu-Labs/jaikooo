@@ -1,0 +1,49 @@
+# Maintainer: Ninmu Labs (London, UK) <sovereign.ai@jaik.ooo>
+# Local split build. Run makepkg from packaging/omarchy in the source checkout.
+pkgbase=jaikooo
+pkgname=(jaikooo jaikooo-omarchy)
+pkgver=2.11.0
+pkgrel=1
+pkgdesc="Local AMD Strix Halo inference and optional Omarchy desktop integration"
+arch=(x86_64)
+url="https://jaik.ooo"
+license=(MIT)
+makedepends=(gcc make python llvm-libs hsa-rocr zstd cmake qt6-base qt6-declarative qt6-svg)
+checkdepends=(desktop-file-utils noto-fonts)
+options=(staticlibs '!debug' '!strip' '!lto')
+
+prepare() {
+    # Keep makepkg's build flags and generated files out of the developer build.
+    mkdir -p "$srcdir/$pkgbase"
+    cd "$startdir/../.."
+    tar --exclude=packaging/omarchy/chat/build --exclude=__pycache__ --exclude=packaging/omarchy/src \
+        --exclude=packaging/omarchy/pkg --exclude='*.pkg.tar.*' \
+        -cf - Makefile LICENSE src include tools tests bindings/python packaging/omarchy |
+        tar -xf - -C "$srcdir/$pkgbase"
+}
+
+build() {
+    cd "$srcdir/$pkgbase"
+    make all lib braid omarchy PREFIX=/usr
+}
+
+check() {
+    cd "$srcdir/$pkgbase"
+    make verify verify-omarchy PREFIX=/usr
+}
+
+package_jaikooo() {
+    pkgdesc="Jaikooo and braid inference engines, C library and user service for AMD Strix Halo"
+    depends=(glibc hsa-rocr zstd python curl bash)
+    optdepends=('jaikooo-omarchy: Qt Quick chat, sanity checks and Omarchy bar widget')
+    cd "$srcdir/$pkgbase"
+    make install PREFIX=/usr DESTDIR="$pkgdir"
+}
+
+package_jaikooo-omarchy() {
+    pkgdesc="Jaikooo Chat, sanity checks and Quickshell integration for Omarchy"
+    depends=("jaikooo=$pkgver" qt6-base qt6-declarative qt6-svg qt6-wayland wl-clipboard)
+    optdepends=('omarchy: Bar widget and terminal launchers')
+    cd "$srcdir/$pkgbase"
+    make install-omarchy PREFIX=/usr DESTDIR="$pkgdir"
+}

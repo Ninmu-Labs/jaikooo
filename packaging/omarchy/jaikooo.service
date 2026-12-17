@@ -1,0 +1,17 @@
+[Unit]
+Description=Jaikooo local inference (Ninmu Labs)
+Documentation=https://jaik.ooo
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+EnvironmentFile=-%h/.config/jaikooo/env
+EnvironmentFile=-%h/.config/jaikooo/serve.env
+ExecStart=/usr/lib/jaikooo/jaikooo-serve
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5
+
+[Install]
+WantedBy=default.target
