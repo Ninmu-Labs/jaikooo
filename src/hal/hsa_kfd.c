@@ -449,7 +449,9 @@ int jko_gpu_flush_sync(jko_gpu_t *gpu, uint64_t *out_elapsed_ns) {
     uint64_t mask    = gpu->queue->size - 1;
     hsa_barrier_and_packet_t *bp =
         (hsa_barrier_and_packet_t *)gpu->queue->base_address + (pkt_idx & mask);
-    memset(bp, 0, sizeof(*bp));
+    // Preserve bp->header (HSA_PACKET_TYPE_INVALID=1) until atomic release store; zeroing byte 0
+    // would transiently expose HSA_PACKET_TYPE_VENDOR_SPECIFIC=0 to an active early-doorbell CPC!
+    memset((uint8_t *)bp + sizeof(bp->header), 0, sizeof(*bp) - sizeof(bp->header));
     bp->completion_signal = gpu->sync_sig;
 
     uint16_t header = (HSA_PACKET_TYPE_BARRIER_AND << HSA_PACKET_HEADER_TYPE) |
