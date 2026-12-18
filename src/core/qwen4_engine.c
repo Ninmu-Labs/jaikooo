@@ -3498,7 +3498,7 @@ int jko_engine_generate_session(
     uint8_t  plu_cooldown = 0;
     const bool plu_on     = !e->js_active && !e->stochastic_active;
 
-    while (!stopped && n_gen < max_tokens && e->pos + Q4_MAX_B < e->max_ctx) {
+    while (!stopped && n_gen < max_tokens && e->pos + Q4_PLU_MAX_B < e->max_ctx) {
         int rem = max_tokens - n_gen;
         if (use_spec && rem >= 2 && (!adaptive_on || m1_cooldown == 0)) {
             const float *inj_ptr = NULL;
@@ -3690,7 +3690,7 @@ int jko_engine_generate_session(
     st.prompt_tokens      = n_prompt;
     st.generated_tokens   = n_gen;
     st.context_pos        = e->pos;
-    st.context_exhausted  = !stopped && e->pos + Q4_MAX_B >= e->max_ctx;
+    st.context_exhausted  = !stopped && e->pos + Q4_PLU_MAX_B >= e->max_ctx;
     st.prefix_cached_toks = cached_prefix;
     st.prefill_ms         = pre_ms;
     st.ttft_ms            = pre_ms;
@@ -4085,7 +4085,8 @@ static void *cbatch_worker(void *arg) {
             }
             s->last_used_seq = ++e->session_seq;
 
-            // Track C10: Detect page-aligned system-prompt boundary (>=64 toks) to capture CoW donor checkpoint!
+            // Track C10: Detect page-aligned system-prompt boundary (>=64 toks) to capture CoW donor checkpoint,
+            // and advance page-aligned rolling checkpoint on multi-turn same-session continuations!
             uint32_t sys_ckpt = 0;
             if (cached == 0 && r->n_prompt > 68) {
                 for (int pi = 64; pi < r->n_prompt - 4; pi++) {
@@ -4094,6 +4095,9 @@ static void *cbatch_worker(void *arg) {
                         break;
                     }
                 }
+            } else if (same_sid && cached > 0 && r->n_prompt > (int)s->ckpt_pos + 256) {
+                uint32_t roll = ((uint32_t)(r->n_prompt - 1) / Q4_KV_PAGE_SIZE) * Q4_KV_PAGE_SIZE;
+                if (roll > s->ckpt_pos && roll > cached) sys_ckpt = roll;
             }
 
             cb_slot_t *sl = &slots[sid];

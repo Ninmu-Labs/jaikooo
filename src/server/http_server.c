@@ -303,116 +303,102 @@ static bool read_message_content(const char *p, char *out, size_t cap) {
     return used > 0 || has_media;
 }
 
-// Extract OpenAI <tool_call>{"name":...,"arguments":...}</tool_call> blocks into OpenAI tool_calls JSON array.
-// Returns number of tool calls extracted (0 if none).
-static int extract_tool_calls_json(const char *text, char *out, size_t out_sz) {
-    if (!text || !out || out_sz < 64) return 0;
-    const char *p = text;
+static _Atomic uint64_t g_tc_seq = 0;
+
+static char *extract_tool_calls_json(const char *text, int *out_n_calls) {
+    *out_n_calls = 0;
+    if (!text || !strstr(text, "<tool_call>")) return NULL;
+    size_t cap = strlen(text) * 2 + 2048;
+    char *out = malloc(cap);
+    if (!out) return NULL;
     size_t pos = 0;
     int n_calls = 0;
-    pos += (size_t)snprintf(out + pos, out_sz - pos, "[");
-    while ((p = strstr(p, "<tool_call>")) != NULL && n_calls < 8) {
+    out[pos++] = '[';
+    const char *p = text;
+    while ((p = strstr(p, "<tool_call>")) != NULL && n_calls < 16) {
         p += 11;
-        while (strncmp(p, "<tool_call>", 11) == 0) p += 11;
+        while (!strncmp(p, "<tool_call>", 11)) p += 11;
         const char *end_tag = strstr(p, "</tool_call>");
         const char *lim = end_tag ? end_tag : (p + strlen(p));
-        char fname[128] = {0};
-        char args_raw[4096] = "{}";
+        size_t acap = (size_t)(lim - p) * 2 + 256;
+        char fname[128] = {0}, *args_raw = malloc(acap);
+        if (!args_raw) break;
+        memcpy(args_raw, "{}", 3);
 
-        const char *fn_xml = strstr(p, "<function=");
-        const char *obj_s  = strchr(p, '{');
+        const char *fn_xml = strstr(p, "<function="), *obj_s = strchr(p, '{');
         if (fn_xml && fn_xml < lim && (!obj_s || fn_xml < obj_s)) {
-            // Qwen3.5 / Qwen4 native XML tool call: <function=name><parameter=k>v</parameter></function>
-            const char *ns = fn_xml + 10;
-            const char *ne = strchr(ns, '>');
+            const char *ns = fn_xml + 10, *ne = strchr(ns, '>');
             if (ne && ne < lim) {
                 size_t nl = (size_t)(ne - ns);
                 if (nl >= sizeof(fname)) nl = sizeof(fname) - 1;
-                memcpy(fname, ns, nl); fname[nl] = '\0';
+                memcpy(fname, ns, nl);
                 size_t ap = 0;
-                ap += (size_t)snprintf(args_raw + ap, sizeof(args_raw) - ap, "{");
+                args_raw[ap++] = '{';
                 const char *pp = ne + 1;
                 int np = 0;
                 while ((pp = strstr(pp, "<parameter=")) != NULL && pp < lim) {
-                    const char *ks = pp + 11;
-                    const char *ke = strchr(ks, '>');
+                    const char *ks = pp + 11, *ke = strchr(ks, '>');
                     if (!ke || ke >= lim) break;
-                    const char *vs = ke + 1;
-                    const char *ve = strstr(vs, "</parameter>");
+                    const char *vs = ke + 1, *ve = strstr(vs, "</parameter>");
                     if (!ve || ve > lim) break;
-                    while (vs < ve && (*vs == '\n' || *vs == '\r' || *vs == ' ' || *vs == '\t')) vs++;
+                    while (vs < ve && strchr(" \t\r\n", *vs)) vs++;
                     const char *ve2 = ve;
-                    while (ve2 > vs && (ve2[-1] == '\n' || ve2[-1] == '\r' || ve2[-1] == ' ' || ve2[-1] == '\t')) ve2--;
-                    char kbuf[128] = {0}, vbuf[1024] = {0}, ek[256], ev[2048];
+                    while (ve2 > vs && strchr(" \t\r\n", ve2[-1])) ve2--;
+                    char kbuf[128] = {0}, ek[256];
                     size_t kl = (size_t)(ke - ks); if (kl >= sizeof(kbuf)) kl = sizeof(kbuf) - 1;
-                    size_t vl = (size_t)(ve2 - vs); if (vl >= sizeof(vbuf)) vl = sizeof(vbuf) - 1;
-                    memcpy(kbuf, ks, kl); memcpy(vbuf, vs, vl);
+                    memcpy(kbuf, ks, kl);
                     json_escape(ek, sizeof(ek), kbuf);
-                    json_escape(ev, sizeof(ev), vbuf);
-                    bool raw_json = (vl > 0 && (vbuf[0] == '{' || vbuf[0] == '[' ||
-                                     strcmp(vbuf, "true") == 0 || strcmp(vbuf, "false") == 0 ||
-                                     strcmp(vbuf, "null") == 0));
-                    if (raw_json)
-                        ap += (size_t)snprintf(args_raw + ap, sizeof(args_raw) - ap, "%s\"%s\":%s", np > 0 ? "," : "", ek, vbuf);
-                    else
-                        ap += (size_t)snprintf(args_raw + ap, sizeof(args_raw) - ap, "%s\"%s\":\"%s\"", np > 0 ? "," : "", ek, ev);
-                    np++;
+                    size_t vl = (size_t)(ve2 - vs);
+                    char *vbuf = malloc(vl + 1), *ev = malloc(vl * 2 + 16);
+                    if (vbuf && ev) {
+                        memcpy(vbuf, vs, vl); vbuf[vl] = '\0';
+                        json_escape(ev, vl * 2 + 16, vbuf);
+                        bool raw = vl && (vbuf[0] == '{' || vbuf[0] == '[' || !strcmp(vbuf, "true") || !strcmp(vbuf, "false") || !strcmp(vbuf, "null"));
+                        int w = snprintf(args_raw + ap, acap - ap, raw ? "%s\"%s\":%s" : "%s\"%s\":\"%s\"",
+                                         np ? "," : "", ek, raw ? vbuf : ev);
+                        if (w > 0 && (size_t)w < acap - ap) { ap += (size_t)w; np++; }
+                    }
+                    free(vbuf); free(ev);
                     pp = ve + 12;
                 }
-                ap += (size_t)snprintf(args_raw + ap, sizeof(args_raw) - ap, "}");
+                if (ap + 1 < acap) { args_raw[ap++] = '}'; args_raw[ap] = '\0'; }
             }
         } else if (obj_s && obj_s < lim) {
-            // Hermes / OpenAI JSON tool call: {"name": "...", "arguments": {...}}
-            const char *obj_e = find_json_balanced(obj_s, '{', '}');
-            if (obj_e) {
-                size_t olen = (size_t)(obj_e - obj_s);
-                char *obj = malloc(olen + 1);
-                if (obj) {
-                    memcpy(obj, obj_s, olen); obj[olen] = '\0';
-                    const char *np = strstr(obj, "\"name\"");
-                    if (np) { const char *nq = strchr(np + 6, '"'); if (nq) parse_json_str(nq, fname, sizeof(fname)); }
-                    const char *ap = strstr(obj, "\"arguments\"");
-                    if (ap) {
-                        const char *ac = strchr(ap + 11, ':');
-                        if (ac) {
-                            ac++;
-                            while (*ac == ' ' || *ac == '\t' || *ac == '\n' || *ac == '\r') ac++;
-                            if (*ac == '{') {
-                                const char *ae = find_json_balanced(ac, '{', '}');
-                                if (ae && (size_t)(ae - ac) < sizeof(args_raw)) {
-                                    memcpy(args_raw, ac, (size_t)(ae - ac)); args_raw[ae - ac] = '\0';
-                                }
-                            } else if (*ac == '"') {
-                                parse_json_str(ac, args_raw, sizeof(args_raw));
-                            }
-                        }
-                    }
-                    free(obj);
-                }
+            parse_json_str(json_member(obj_s, "name"), fname, sizeof(fname));
+            const char *ap = json_member(obj_s, "arguments"), *ae = ap ? json_value_end(ap) : NULL;
+            if (ap && ae && ae <= lim && (size_t)(ae - ap) < acap) {
+                if (*ap == '{') { memcpy(args_raw, ap, (size_t)(ae - ap)); args_raw[ae - ap] = '\0'; }
+                else parse_json_str(ap, args_raw, acap);
             }
         }
         if (fname[0]) {
-            char esc_name[256], esc_args[8192];
-            json_escape(esc_name, sizeof(esc_name), fname);
-            json_escape(esc_args, sizeof(esc_args), args_raw);
-            if (pos + 2 >= out_sz) break;
-            int w = snprintf(out + pos, out_sz - pos - 1,
-                "%s{\"id\":\"call_jko_%d\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}",
-                n_calls > 0 ? "," : "", n_calls, esc_name, esc_args);
-            if (w < 0 || (size_t)w >= out_sz - pos - 1) {
-                out[pos] = '\0';
-                break;
+            char esc_name[256], *esc_args = malloc(strlen(args_raw) * 2 + 32);
+            if (esc_args) {
+                json_escape(esc_name, sizeof(esc_name), fname);
+                json_escape(esc_args, strlen(args_raw) * 2 + 32, args_raw);
+                size_t need = strlen(esc_name) + strlen(esc_args) + 160;
+                if (pos + need >= cap) {
+                    size_t ncap = (cap + need) * 2;
+                    char *nout = realloc(out, ncap);
+                    if (nout) { out = nout; cap = ncap; }
+                }
+                if (pos + need < cap) {
+                    int w = snprintf(out + pos, cap - pos - 1,
+                        "%s{\"index\":%d,\"id\":\"call_jko_%llu\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}",
+                        n_calls ? "," : "", n_calls, (unsigned long long)atomic_fetch_add(&g_tc_seq, 1), esc_name, esc_args);
+                    if (w > 0 && (size_t)w < cap - pos - 1) { pos += (size_t)w; n_calls++; }
+                }
+                free(esc_args);
             }
-            pos += (size_t)w;
-            n_calls++;
         }
+        free(args_raw);
         p = end_tag ? (end_tag + 12) : lim;
     }
-    if (pos + 1 < out_sz) {
-        out[pos++] = ']';
-        out[pos] = '\0';
-    }
-    return n_calls;
+    if (!n_calls) { free(out); return NULL; }
+    out[pos++] = ']';
+    out[pos] = '\0';
+    *out_n_calls = n_calls;
+    return out;
 }
 
 static bool append_tool_calls(const char *arr, char *content, size_t cap) {
@@ -863,7 +849,7 @@ static void *handle_client(void *arg) {
 
         jko_gen_stats_t st_init;
         jko_engine_get_stats(ctx->eng, &st_init);
-        bool has_tools = (strstr(body, "\"tools\"") != NULL && strstr(body, "\"tool_choice\":\"none\"") == NULL);
+        bool has_tools = (json_member(body, "tools") != NULL && strstr(body, "\"tool_choice\":\"none\"") == NULL);
         char *schema_str = NULL;
         const char *rf_js = strstr(body, "\"json_schema\"");
         if (rf_js && !has_tools) {
@@ -986,10 +972,10 @@ static void *handle_client(void *arg) {
                 send_sse_content(fd, st.model_name, esc_rem);
                 cb.utf8_len = 0;
             }
-            char tc_json[16384];
-            int n_tc = (has_tools && cb.accum) ? extract_tool_calls_json(cb.accum, tc_json, sizeof(tc_json)) : 0;
+            int n_tc = 0;
+            char *tc_json = (has_tools && cb.accum) ? extract_tool_calls_json(cb.accum, &n_tc) : NULL;
             if (has_tools && cb.accum) {
-                if (n_tc > 0) {
+                if (n_tc > 0 && tc_json) {
                     size_t csz = strlen(tc_json) + 512;
                     char *tchunk = malloc(csz);
                     if (tchunk) {
@@ -1009,6 +995,7 @@ static void *handle_client(void *arg) {
                     }
                 }
             }
+            free(tc_json);
             char fin[2048];
             int n = snprintf(fin, sizeof(fin),
                              "%s%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
@@ -1035,8 +1022,8 @@ static void *handle_client(void *arg) {
             send_all(fd, "data: [DONE]\n\n", sizeof("data: [DONE]\n\n") - 1);
         } else {
             const char *ans = cb.accum ? cb.accum : "";
-            char tc_json[16384];
-            int n_tc = has_tools ? extract_tool_calls_json(ans, tc_json, sizeof(tc_json)) : 0;
+            int n_tc = 0;
+            char *tc_json = has_tools ? extract_tool_calls_json(ans, &n_tc) : NULL;
             // In json_object mode, strip accidental markdown ```json ... ``` fences cleanly
             char *trimmed = NULL;
             if (json_mode && n_tc == 0) {
@@ -1051,7 +1038,7 @@ static void *handle_client(void *arg) {
             size_t esc_cap = (strlen(ans) * 2) + 64;
             char *esc_ans = malloc(esc_cap);
             json_escape(esc_ans, esc_cap, ans);
-            size_t resp_cap = strlen(esc_ans) + (n_tc > 0 ? strlen(tc_json) : 0) + 1280;
+            size_t resp_cap = strlen(esc_ans) + (tc_json ? strlen(tc_json) : 0) + 1280;
             char *resp = malloc(resp_cap);
             int n = snprintf(resp, resp_cap,
                              "{\"id\":\"chatcmpl-jko\",\"object\":\"chat.completion\",\"model\":\"%s\","
@@ -1061,14 +1048,15 @@ static void *handle_client(void *arg) {
                              "\"jaikooo_stats\":{\"prefill_ms\":%.1f,\"decode_tps\":%.2f,\"gpu_ms\":%.2f,"
                              "\"eff_gbs\":%.1f,\"spec_al\":%.2f,\"dflash_draft_ms\":%.2f,\"dflash_inject_ms\":%.2f,"
                              "\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"watts\":%.1f}}",
-                             st.model_name, n_tc ? "null,\"tool_calls\":" : "\"",
-                             n_tc ? tc_json : esc_ans, n_tc ? "" : "\"",
-                             n_tc ? "tool_calls" : reason, usage,
+                             st.model_name, (n_tc && tc_json) ? "null,\"tool_calls\":" : "\"",
+                             (n_tc && tc_json) ? tc_json : esc_ans, (n_tc && tc_json) ? "" : "\"",
+                             (n_tc && tc_json) ? "tool_calls" : reason, usage,
                              st.prefill_ms, st.decode_tps, st.gpu_ms_per_tok, st.eff_gbs, st.spec_accept_len,
                              st.dflash_draft_ms, st.dflash_inject_ms, st.vram_gib, st.rss_mib, watts);
             send_http_response(fd, "200 OK", "application/json", resp, (size_t)n);
             free(resp);
             free(esc_ans);
+            free(tc_json);
             free(trimmed);
         }
         free(cb.accum);
@@ -1119,16 +1107,9 @@ int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const cha
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    printf("========================================================================\n");
-    printf("  jaikooo Linux Daemon LIVE on http://%s:%d\n", bind_addr ? bind_addr : "127.0.0.1", port);
-    printf("  Web UI        : http://%s:%d/  (%.1f KB embedded vanilla HTML/CSS/JS)\n",
-           bind_addr ? bind_addr : "127.0.0.1", port, (double)web_html_len / 1024.0);
-    printf("  OpenAI API    : POST http://%s:%d/v1/chat/completions (SSE + JSON)\n",
-           bind_addr ? bind_addr : "127.0.0.1", port);
-    printf("  Telemetry API : GET  http://%s:%d/api/telemetry\n",
-           bind_addr ? bind_addr : "127.0.0.1", port);
-    printf("  Press Ctrl+C to stop cleanly.\n");
-    printf("========================================================================\n");
+    const char *ba = bind_addr ? bind_addr : "127.0.0.1";
+    printf("[jaikooo] HTTP daemon LIVE on http://%s:%d (UI %.1f KB, /v1/chat/completions, /api/telemetry)\n",
+           ba, port, (double)web_html_len / 1024.0);
     fflush(stdout);
 
     while (!g_stop_server) {
