@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ninmu.jaikooo",
   "name": "Jaikooo LLM",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "author": "Ninmu Labs",
   "description": "Local chat, model management and optional core or braid telemetry",
   "kinds": ["bar-widget"],
