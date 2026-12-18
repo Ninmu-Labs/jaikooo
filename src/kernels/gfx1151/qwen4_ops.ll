@@ -8315,11 +8315,11 @@ exit:
   ret void
 }
 
-; Tiny 32-WG post-conv state commit (B >= 3): writes last 3 tokens of qkv_in -> conv_state_out!
+; Tiny 32-WG post-conv state commit (ALL B >= 1): writes last 3 tokens (shifting conv_state_out if B < 3)!
 ; Grid: 8192, WG: 256
 define amdgpu_kernel void @gdn_conv_save_w32(
     ptr addrspace(1) noalias readonly %qkv_in,
-    ptr addrspace(1) noalias writeonly %conv_state_out,
+    ptr addrspace(1) noalias %conv_state_out,
     i32 %B) #2 {
 entry:
   %tid   = call i32 @llvm.amdgcn.workitem.id.x()
@@ -8328,6 +8328,15 @@ entry:
   %ch    = add i32 %g256, %tid
   %ch64  = zext i32 %ch to i64
 
+  %st_off = mul i64 %ch64, 3
+  %po0   = getelementptr inbounds float, ptr addrspace(1) %conv_state_out, i64 %st_off
+  %po1   = getelementptr inbounds float, ptr addrspace(1) %po0, i64 1
+  %po2   = getelementptr inbounds float, ptr addrspace(1) %po0, i64 2
+
+  %ge3   = icmp uge i32 %B, 3
+  br i1 %ge3, label %fast_ge3, label %short_b
+
+fast_ge3:
   %bm3   = sub i32 %B, 3
   %bm2   = sub i32 %B, 2
   %bm1   = sub i32 %B, 1
@@ -8346,14 +8355,42 @@ entry:
   %v0    = load float, ptr addrspace(1) %pi0, align 4
   %v1    = load float, ptr addrspace(1) %pi1, align 4
   %v2    = load float, ptr addrspace(1) %pi2, align 4
+  br label %commit
 
-  %st_off = mul i64 %ch64, 3
-  %po0   = getelementptr inbounds float, ptr addrspace(1) %conv_state_out, i64 %st_off
-  %po1   = getelementptr inbounds float, ptr addrspace(1) %po0, i64 1
-  %po2   = getelementptr inbounds float, ptr addrspace(1) %po0, i64 2
-  store float %v0, ptr addrspace(1) %po0, align 4
-  store float %v1, ptr addrspace(1) %po1, align 4
-  store float %v2, ptr addrspace(1) %po2, align 4
+short_b:
+  %is_b2 = icmp eq i32 %B, 2
+  br i1 %is_b2, label %b_eq2, label %b_lt2
+
+b_eq2:
+  %s2_2  = load float, ptr addrspace(1) %po2, align 4
+  %pq0_2 = getelementptr inbounds float, ptr addrspace(1) %qkv_in, i64 %ch64
+  %o1_2  = add i64 %ch64, 12288
+  %pq1_2 = getelementptr inbounds float, ptr addrspace(1) %qkv_in, i64 %o1_2
+  %q0_2  = load float, ptr addrspace(1) %pq0_2, align 4
+  %q1_2  = load float, ptr addrspace(1) %pq1_2, align 4
+  br label %commit
+
+b_lt2:
+  %is_b1 = icmp eq i32 %B, 1
+  br i1 %is_b1, label %b_eq1, label %exit
+
+b_eq1:
+  %s1_1  = load float, ptr addrspace(1) %po1, align 4
+  %s2_1  = load float, ptr addrspace(1) %po2, align 4
+  %pq0_1 = getelementptr inbounds float, ptr addrspace(1) %qkv_in, i64 %ch64
+  %q0_1  = load float, ptr addrspace(1) %pq0_1, align 4
+  br label %commit
+
+commit:
+  %out0  = phi float [ %v0, %fast_ge3 ], [ %s2_2, %b_eq2 ], [ %s1_1, %b_eq1 ]
+  %out1  = phi float [ %v1, %fast_ge3 ], [ %q0_2, %b_eq2 ], [ %s2_1, %b_eq1 ]
+  %out2  = phi float [ %v2, %fast_ge3 ], [ %q1_2, %b_eq2 ], [ %q0_1, %b_eq1 ]
+  store float %out0, ptr addrspace(1) %po0, align 4
+  store float %out1, ptr addrspace(1) %po1, align 4
+  store float %out2, ptr addrspace(1) %po2, align 4
+  br label %exit
+
+exit:
   ret void
 }
 
