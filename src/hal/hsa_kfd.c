@@ -33,7 +33,16 @@ struct jko_gpu {
     uint64_t             last_pkt_idx;
     uint64_t             chain_t0_ns;
     hsa_signal_t         sync_sig;
+    bool                 need_sys_acq;
 };
+
+static inline void jko_wc_sfence(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_sfence();
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
 
 static hsa_status_t find_agents_cb(hsa_agent_t agent, void *data) {
     jko_gpu_t *g = (jko_gpu_t *)data;
@@ -238,14 +247,14 @@ void *jko_gpu_alloc_vram(jko_gpu_t *gpu, size_t bytes) {
     return ptr;
 }
 
-int jko_gpu_copy_h2d(jko_gpu_t *gpu, void *dst_vram, const void *src_uma, size_t bytes) {
-    // Direct hardware SDMA copy from UMA fine_pool -> 32 GiB VRAM coarse_pool (zero extra memcpy!)
+static int jko_gpu_copy_impl(
+    jko_gpu_t *gpu, void *dst, hsa_agent_t dst_ag,
+    const void *src, hsa_agent_t src_ag, size_t bytes) {
+    // Drain any in-flight AQL compute packets before issuing SDMA copy so SDMA never races compute!
+    if (gpu->pending_pkts > 0) jko_gpu_flush_sync(gpu, NULL);
     hsa_signal_t sig;
     if (hsa_signal_create(1, 0, NULL, &sig) != HSA_STATUS_SUCCESS) return -1;
-    hsa_status_t st = hsa_amd_memory_async_copy(
-        dst_vram, gpu->gpu_agent,
-        src_uma, gpu->cpu_agent,
-        bytes, 0, NULL, sig);
+    hsa_status_t st = hsa_amd_memory_async_copy(dst, dst_ag, src, src_ag, bytes, 0, NULL, sig);
     if (st != HSA_STATUS_SUCCESS) {
         hsa_signal_destroy(sig);
         return -1;
@@ -253,41 +262,20 @@ int jko_gpu_copy_h2d(jko_gpu_t *gpu, void *dst_vram, const void *src_uma, size_t
     while (hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE) != 0) {
     }
     hsa_signal_destroy(sig);
+    gpu->need_sys_acq = true;
     return 0;
+}
+
+int jko_gpu_copy_h2d(jko_gpu_t *gpu, void *dst_vram, const void *src_uma, size_t bytes) {
+    return jko_gpu_copy_impl(gpu, dst_vram, gpu->gpu_agent, src_uma, gpu->cpu_agent, bytes);
 }
 
 int jko_gpu_copy_d2h(jko_gpu_t *gpu, void *dst_uma, const void *src_vram, size_t bytes) {
-    hsa_signal_t sig;
-    if (hsa_signal_create(1, 0, NULL, &sig) != HSA_STATUS_SUCCESS) return -1;
-    hsa_status_t st = hsa_amd_memory_async_copy(
-        dst_uma, gpu->cpu_agent,
-        src_vram, gpu->gpu_agent,
-        bytes, 0, NULL, sig);
-    if (st != HSA_STATUS_SUCCESS) {
-        hsa_signal_destroy(sig);
-        return -1;
-    }
-    while (hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE) != 0) {
-    }
-    hsa_signal_destroy(sig);
-    return 0;
+    return jko_gpu_copy_impl(gpu, dst_uma, gpu->cpu_agent, src_vram, gpu->gpu_agent, bytes);
 }
 
 int jko_gpu_copy_d2d(jko_gpu_t *gpu, void *dst_vram, const void *src_vram, size_t bytes) {
-    hsa_signal_t sig;
-    if (hsa_signal_create(1, 0, NULL, &sig) != HSA_STATUS_SUCCESS) return -1;
-    hsa_status_t st = hsa_amd_memory_async_copy(
-        dst_vram, gpu->gpu_agent,
-        src_vram, gpu->gpu_agent,
-        bytes, 0, NULL, sig);
-    if (st != HSA_STATUS_SUCCESS) {
-        hsa_signal_destroy(sig);
-        return -1;
-    }
-    while (hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE) != 0) {
-    }
-    hsa_signal_destroy(sig);
-    return 0;
+    return jko_gpu_copy_impl(gpu, dst_vram, gpu->gpu_agent, src_vram, gpu->gpu_agent, bytes);
 }
 
 void *jko_gpu_alloc_kernarg(jko_gpu_t *gpu, size_t bytes) {
@@ -335,7 +323,6 @@ int jko_gpu_dispatch_sync(
     hsa_kernel_dispatch_packet_t *pkt =
         (hsa_kernel_dispatch_packet_t *)gpu->queue->base_address + (pkt_idx & mask);
 
-    pkt->setup                = 1; // 1D grid
     pkt->workgroup_size_x     = (uint16_t)workgroup_x;
     pkt->workgroup_size_y     = 1;
     pkt->workgroup_size_z     = 1;
@@ -356,7 +343,8 @@ int jko_gpu_dispatch_sync(
                       (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_RELEASE_FENCE_SCOPE);
 
     uint64_t t0 = jko_now_ns();
-    __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
+    jko_wc_sfence();
+    __atomic_store_n((uint32_t *)pkt, (uint32_t)header | (1u << 16), __ATOMIC_RELEASE);
     hsa_signal_store_screlease(gpu->queue->doorbell_signal, (hsa_signal_value_t)pkt_idx);
 
     while (hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_ACTIVE) != 0) {
@@ -393,7 +381,6 @@ void jko_gpu_enqueue_ex(
     hsa_kernel_dispatch_packet_t *pkt =
         (hsa_kernel_dispatch_packet_t *)gpu->queue->base_address + (pkt_idx & mask);
 
-    pkt->setup                = 1;
     pkt->workgroup_size_x     = (uint16_t)workgroup_x;
     pkt->workgroup_size_y     = 1;
     pkt->workgroup_size_z     = 1;
@@ -408,17 +395,22 @@ void jko_gpu_enqueue_ex(
     pkt->reserved2            = 0;
     pkt->completion_signal.handle = 0;
 
-    // First packet of a batch MUST use SYSTEM acquire fence so gfx1151 invalidates GL2 for
-    // prior CPU UMA writes (e.g. paged KV page_table) and SDMA H2D/D2D copies (session switches)!
-    uint16_t acq_scope = (gpu->pending_pkts == 0)
+    // First packet of a batch (or after CPU UMA / SDMA writes) MUST use SYSTEM acquire fence so
+    // gfx1151 invalidates GL2 for paged KV page_table, res_hc_uma, ple_emb, and SDMA copies!
+    bool sys_acq = (gpu->pending_pkts == 0 || gpu->need_sys_acq);
+    uint16_t acq_scope = sys_acq
                        ? HSA_FENCE_SCOPE_SYSTEM
                        : (barrier ? HSA_FENCE_SCOPE_AGENT : HSA_FENCE_SCOPE_NONE);
     uint16_t header = (HSA_PACKET_TYPE_KERNEL_DISPATCH << HSA_PACKET_HEADER_TYPE) |
-                      (((barrier || gpu->pending_pkts == 0) ? 1 : 0) << HSA_PACKET_HEADER_BARRIER) |
+                      (((barrier || sys_acq) ? 1 : 0) << HSA_PACKET_HEADER_BARRIER) |
                       (acq_scope << HSA_PACKET_HEADER_ACQUIRE_FENCE_SCOPE) |
                       (HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_RELEASE_FENCE_SCOPE);
     if (gpu->pending_pkts == 0) gpu->chain_t0_ns = jko_now_ns();
-    __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
+    gpu->need_sys_acq = false;
+    // Drain x86-64 USWC Write-Combining Buffers for ka_slot BEFORE publishing pkt->header+setup
+    // atomically to WB AQL ring (critical under early doorbell when CPC polls live packets)!
+    jko_wc_sfence();
+    __atomic_store_n((uint32_t *)pkt, (uint32_t)header | (1u << 16), __ATOMIC_RELEASE);
 
     gpu->last_pkt_idx = pkt_idx;
     gpu->pending_pkts++;
@@ -434,6 +426,10 @@ void jko_gpu_kick(jko_gpu_t *gpu) {
     if (gpu && gpu->pending_pkts > 0) {
         hsa_signal_store_screlease(gpu->queue->doorbell_signal, (hsa_signal_value_t)gpu->last_pkt_idx);
     }
+}
+
+void jko_gpu_invalidate_gl2(jko_gpu_t *gpu) {
+    if (gpu) gpu->need_sys_acq = true;
 }
 
 int jko_gpu_flush_sync(jko_gpu_t *gpu, uint64_t *out_elapsed_ns) {
@@ -459,6 +455,7 @@ int jko_gpu_flush_sync(jko_gpu_t *gpu, uint64_t *out_elapsed_ns) {
                       (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_ACQUIRE_FENCE_SCOPE) |
                       (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_RELEASE_FENCE_SCOPE);
 
+    jko_wc_sfence();
     __atomic_store_n(&bp->header, header, __ATOMIC_RELEASE);
     hsa_signal_store_screlease(gpu->queue->doorbell_signal, (hsa_signal_value_t)pkt_idx);
 
@@ -468,6 +465,7 @@ int jko_gpu_flush_sync(jko_gpu_t *gpu, uint64_t *out_elapsed_ns) {
 
     gpu->pending_pkts = 0;
     gpu->ka_cursor    = 0;
+    gpu->need_sys_acq = false;
     if (out_elapsed_ns) *out_elapsed_ns = (t1 - gpu->chain_t0_ns);
     return 0;
 }

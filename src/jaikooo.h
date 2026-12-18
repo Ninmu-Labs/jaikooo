@@ -96,6 +96,7 @@ static inline void jko_gpu_enqueue(
     jko_gpu_enqueue_ex(gpu, kernel, kernarg_src, kernarg_bytes, grid_x, workgroup_x, true);
 }
 void jko_gpu_kick(jko_gpu_t *gpu);
+void jko_gpu_invalidate_gl2(jko_gpu_t *gpu);
 int  jko_gpu_flush_sync(jko_gpu_t *gpu, uint64_t *out_elapsed_ns);
 
 // Run Phase 0 GPU verification + LPDDR5X bandwidth saturation benchmark

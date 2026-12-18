@@ -1113,7 +1113,7 @@ static void enq_layer_batch(jko_engine_t *e, uint32_t il, uint32_t base_pos, uin
                 };
                 jko_gpu_enqueue_ex(e->gpu, &e->k_qsa_reduce_batch, &ka_rdb, sizeof(ka_rdb), cb * 16u * 32u, 32, true);
             }
-        } else if ((B > 8 && inplace_ring) || base_pos + B < 128) {
+        } else if (B > 8 || base_pos + B < 128) {
             // Unified 8-head GQA shared-FP16-LDS Paged Attention (8x less KV BW!)
             struct { void *q; void *g; void *kc; void *vc; void *ks; void *vs; void *pt; void *o; void *cm; uint32_t seq_len; uint32_t bs; } ka_att = {
                 e->qsa_q, e->qsa_gate, e->kv_pool.k_pool[il], e->kv_pool.v_pool[il],
@@ -1743,13 +1743,15 @@ static void q4_forward_batch(
     }
     e->skip_ple_embed = false;
 
+    if (B > 8) {
+        jko_gpu_copy_h2d(e->gpu, e->ple_emb_vram, e->ple_emb, (size_t)B * Q4_D_MODEL * sizeof(float));
+    }
+    // Always invalidate GL2 on first packet of forward pass (CPU just wrote page_table / res_hc_uma / ple_emb / cb_meta!)
+    jko_gpu_invalidate_gl2(e->gpu);
     // Broadcast 1x tok_embd [B, 2048] from UMA -> 4x VRAM res_hc [B, 4, 2048] directly on GPU (-192 MiB UMA + 0 H2D!)
     {
         struct { void *r; void *c; void *li; uint32_t dn; } ka_bc = { e->res_hc, e->res_hc_uma, NULL, 0u };
         jko_gpu_enqueue_ex(e->gpu, &e->k_hc_comb_batch, &ka_bc, sizeof(ka_bc), B * Q4_D_MODEL, 256, true);
-    }
-    if (B > 8) {
-        jko_gpu_copy_h2d(e->gpu, e->ple_emb_vram, e->ple_emb, (size_t)B * Q4_D_MODEL * sizeof(float));
     }
 
     // 2. Layer 0 + blk.1 PLE 100%-GPU (Track A1 + Wave Q6a/b: VRAM ple_emb + MALL-hot sub-sliced PLE!)
