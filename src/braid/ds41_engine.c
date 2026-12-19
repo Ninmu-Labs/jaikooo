@@ -3112,6 +3112,7 @@ int32_t ds41_step(ds41_engine_t *e, int32_t token_id, uint32_t pos, float *out_l
     uint32_t tid_cl = (token_id >= 0 && (uint32_t)token_id < e->n_vocab) ? (uint32_t)token_id : 0;
     dequant_q5k_row((const uint8_t *)e->tok_embd.ptr + (size_t)tid_cl * emb_row_b, e->s_cur, e->n_embd);
     for (int s = 0; s < 4; s++) memcpy(e->s_inpL + (size_t)s * e->n_embd, e->s_cur, e->n_embd * 4);
+    jko_gpu_invalidate_gl2(e->gpu);
 
     bool has_pre_prev = false;
 
@@ -3248,6 +3249,7 @@ int32_t ds41_step(ds41_engine_t *e, int32_t token_id, uint32_t pos, float *out_l
                     // All compressed entries fit in top-512 -> skip indexer & GPU flush (100% mathematically identical!)
                     for (uint32_t c = 0; c < n_comp; c++) e->s_topk[il][c] = (int32_t)c;
                     e->s_topk_cnt[il] = n_comp;
+                    jko_gpu_invalidate_gl2(e->gpu);
                 } else {
                     dispatch_gemv(e, &L->indexer_attn_q_b, e->s_qr, e->s_iq, e->idx_heads * e->idx_dim, e->q_lora, 1.0f, 0, true);
                     float iw_sc = 1.0f / sqrtf((float)(e->idx_heads * e->idx_dim));
@@ -3400,9 +3402,6 @@ int32_t ds41_step(ds41_engine_t *e, int32_t token_id, uint32_t pos, float *out_l
         };
 
         // Parallel Phase A: FFN hc_mix + Shared Expert (224 GB/s Q5_K v2 at B=1) + Fused fdot2 Multi-Expert Gate+Up+SwiGLU!
-        ka_hc_mix_t km_ffn = { (uint64_t)(uintptr_t)e->s_inpL, (uint64_t)(uintptr_t)L->hc_ffn_fn.ptr,
-                               (uint64_t)(uintptr_t)e->s_hc_mixes, 4U * e->n_embd, e->norm_eps };
-        jko_gpu_enqueue_ex(e->gpu, &e->k_hc_mix, &km_ffn, sizeof(km_ffn), 24U * 256U, 256U, false);
         bool sh_q5k_fused = false; /* Separate Q5_K v2 hits 224.3 GB/s at B=1 vs 198.5 GB/s fused */
         uint32_t hit_k[16], n_hit = 0;
         bool can_fuse_moe = true;
@@ -3421,13 +3420,6 @@ int32_t ds41_step(ds41_engine_t *e, int32_t token_id, uint32_t pos, float *out_l
             fuse_gu_qi = gqi; fuse_dn_qi = dqi;
         }
         if (can_fuse_moe && n_hit > 0 && n_hit <= 8U && e->s_moe_ptrs) {
-            if (sh_q5k_fused) {
-                dispatch_q5k_gu_swiglu_b5(e, L->ffn_gate_shexp.ptr, L->ffn_up_shexp.ptr, e->s_norm, e->s_mid,
-                                          e->local_sh_dff, e->n_embd, 1U, clim_sh, false);
-            } else {
-                dispatch_gemv(e, &L->ffn_gate_shexp, e->s_norm, e->s_gate, e->local_sh_dff, e->n_embd, 1.0f, 0, false);
-                dispatch_gemv(e, &L->ffn_up_shexp,   e->s_norm, e->s_up,   e->local_sh_dff, e->n_embd, 1.0f, 0, false);
-            }
             ds41_moe_ptrs_t *mp = &e->s_moe_ptrs[il];
             for (uint32_t hi = 0; hi < n_hit; hi++) {
                 uint32_t k = hit_k[hi];
@@ -3437,6 +3429,20 @@ int32_t ds41_step(ds41_engine_t *e, int32_t token_id, uint32_t pos, float *out_l
                 mp->down_p[hi] = (uint64_t)(uintptr_t)el->down_gpu;
                 mp->w[hi]      = top_w[k];
             }
+            jko_gpu_invalidate_gl2(e->gpu);
+        }
+        ka_hc_mix_t km_ffn = { (uint64_t)(uintptr_t)e->s_inpL, (uint64_t)(uintptr_t)L->hc_ffn_fn.ptr,
+                               (uint64_t)(uintptr_t)e->s_hc_mixes, 4U * e->n_embd, e->norm_eps };
+        jko_gpu_enqueue_ex(e->gpu, &e->k_hc_mix, &km_ffn, sizeof(km_ffn), 24U * 256U, 256U, false);
+        if (can_fuse_moe && n_hit > 0 && n_hit <= 8U && e->s_moe_ptrs) {
+            if (sh_q5k_fused) {
+                dispatch_q5k_gu_swiglu_b5(e, L->ffn_gate_shexp.ptr, L->ffn_up_shexp.ptr, e->s_norm, e->s_mid,
+                                          e->local_sh_dff, e->n_embd, 1U, clim_sh, false);
+            } else {
+                dispatch_gemv(e, &L->ffn_gate_shexp, e->s_norm, e->s_gate, e->local_sh_dff, e->n_embd, 1.0f, 0, false);
+                dispatch_gemv(e, &L->ffn_up_shexp,   e->s_norm, e->s_up,   e->local_sh_dff, e->n_embd, 1.0f, 0, false);
+            }
+            ds41_moe_ptrs_t *mp = &e->s_moe_ptrs[il];
             struct __attribute__((packed)) { uint64_t pt, x, mid, l; uint32_t M, K, ne; float lim; } kgu = {
                 (uint64_t)(uintptr_t)mp, (uint64_t)(uintptr_t)e->s_norm_f16_b,
                 (uint64_t)(uintptr_t)e->s_mid_f16_b, (uint64_t)(uintptr_t)e->d_luts,
@@ -3523,6 +3529,7 @@ int32_t ds41_step(ds41_engine_t *e, int32_t token_id, uint32_t pos, float *out_l
                 if (shard_touched[si] && e->shards[si].uring) braid_uring_wait(e->shards[si].uring, 0);
             }
             e->stats.nvme_wait_ms += (double)(jko_now_ns() - tw0) * 1e-6;
+            jko_gpu_invalidate_gl2(e->gpu);
             for (uint32_t mi = 0; mi < n_miss; mi++) {
                 uint32_t k = miss_k[mi];
                 ds41_expert_loc_t *el = &L->experts[top_eids[k]];
@@ -4422,6 +4429,7 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
             memcpy(e->s_inpL_b + (size_t)b * D4 + (size_t)s * D, e->s_cur_b + (size_t)b * D, D * 4);
         }
     }
+    jko_gpu_invalidate_gl2(e->gpu);
 
     bool has_pre_prev = false;
     uint32_t comp_len_at_b[DS41_MAX_LAYERS][DS41_BATCH_MAX] = {{0}};
@@ -4655,6 +4663,7 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
                 int32_t *tkb = e->s_topk_b + (size_t)il * DS41_TOPK_COMP;
                 for (uint32_t c = 0; c < len0; c++) tkb[c] = (int32_t)c;
                 for (uint32_t j = 0; j < e->rb_tree_b_cnt[il][1]; j++) tkb[len0 + j] = (int32_t)(len0 + 2U + j);
+                jko_gpu_invalidate_gl2(e->gpu);
             }
             // All 5 tree queries run IN PARALLEL via ds41_mla_tree_w32!
             for (uint32_t b = 0; b < 5U; b++) {
@@ -4764,6 +4773,7 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
                     for (uint32_t c = 0; c < max_nc; c++) e->s_topk[il][c] = (int32_t)c;
                     for (uint32_t b = 0; b < B; b++) topk_cnt_at_b[il][b] = comp_len_at_b[ksrc][b];
                     e->s_topk_cnt[il] = max_nc;
+                    jko_gpu_invalidate_gl2(e->gpu);
                 } else if (max_nc > e->idx_topk) {
                     size_t need_sc = (size_t)B * max_nc;
                     if (need_sc > e->p_idx_scores_cap) {
@@ -4934,6 +4944,7 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
                     if (n_comp <= e->idx_topk) {
                         for (uint32_t c = 0; c < n_comp; c++) e->s_topk[il][c] = (int32_t)c;
                         topk_cnt_at_b[il][b] = n_comp;
+                        jko_gpu_invalidate_gl2(e->gpu);
                     } else {
                         dispatch_gemv(e, &L->indexer_attn_q_b, e->s_qr_b + (size_t)b * e->q_lora, e->s_iq, e->idx_heads * e->idx_dim, e->q_lora, 1.0f, 0, true);
                         float iw_sc = 1.0f / sqrtf((float)(e->idx_heads * e->idx_dim));
@@ -5123,6 +5134,52 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
             }
         }
 
+        // Partition resident hit experts & populate s_moe_ptrs BEFORE enqueuing FFN hc_mix/shexp so
+        // the batch's initial SYSTEM acquire fence covers s_moe_ptrs with zero extra barrier!
+        static const float ones5[DS41_BATCH_MAX] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+        uint32_t sb_list[DS41_BATCH_MAX][8];
+        uint32_t sb_cnt[DS41_BATCH_MAX] = {0};
+        int      sb_gu_qi[DS41_BATCH_MAX];
+        int      sb_dn_qi[DS41_BATCH_MAX];
+        for (uint32_t b = 0; b < DS41_BATCH_MAX; b++) { sb_gu_qi[b] = -1; sb_dn_qi[b] = -1; }
+        uint32_t mhit_f16[DS41_BATCH_MAX * 8], n_mhit_f16 = 0;
+        uint32_t mhit_fb[DS41_BATCH_MAX * 8],  n_mhit_fb  = 0;
+
+        for (uint32_t ui = 0; ui < n_uex; ui++) {
+            ds41_expert_loc_t *el = &L->experts[uex[ui].eid];
+            if (el->tier == 0) continue;
+            uint32_t m = uex[ui].mask;
+            int gqi = (el->gate_qt == GGML_T_IQ1_M) ? 0 : (el->gate_qt == GGML_T_IQ2_XXS) ? 1 : (el->gate_qt == GGML_T_IQ2_XS) ? 2 : -1;
+            int uqi = (el->up_qt   == GGML_T_IQ1_M) ? 0 : (el->up_qt   == GGML_T_IQ2_XXS) ? 1 : (el->up_qt   == GGML_T_IQ2_XS) ? 2 : -1;
+            int dqi = (el->down_qt == GGML_T_IQ1_M) ? 0 : (el->down_qt == GGML_T_IQ2_XXS) ? 1 : (el->down_qt == GGML_T_IQ2_XS) ? 2 : -1;
+            if (m != 0U && (m & (m - 1U)) == 0U && e->s_moe_ptrs && gqi >= 0 && gqi == uqi && dqi >= 0) {
+                uint32_t b = (uint32_t)__builtin_ctz(m);
+                if (sb_cnt[b] < 8U && (sb_gu_qi[b] < 0 || sb_gu_qi[b] == gqi) && (sb_dn_qi[b] < 0 || sb_dn_qi[b] == dqi)) {
+                    sb_gu_qi[b] = gqi; sb_dn_qi[b] = dqi;
+                    sb_list[b][sb_cnt[b]++] = ui;
+                    continue;
+                }
+            }
+            if (gqi >= 0 && gqi == uqi && dqi >= 0) {
+                mhit_f16[n_mhit_f16++] = ui;
+            } else {
+                mhit_fb[n_mhit_fb++] = ui;
+            }
+        }
+        for (uint32_t b = 0; b < B; b++) {
+            if (sb_cnt[b] == 0) continue;
+            ds41_moe_ptrs_t *mp = &e->s_moe_ptrs[il * 32U + b];
+            for (uint32_t s = 0; s < sb_cnt[b]; s++) {
+                uint32_t ui = sb_list[b][s];
+                ds41_expert_loc_t *el = &L->experts[uex[ui].eid];
+                mp->gate_p[s] = (uint64_t)(uintptr_t)el->gate_gpu;
+                mp->up_p[s]   = (uint64_t)(uintptr_t)el->up_gpu;
+                mp->down_p[s] = (uint64_t)(uintptr_t)el->down_gpu;
+                mp->w[s]      = uex[ui].w[b];
+            }
+        }
+        jko_gpu_invalidate_gl2(e->gpu);
+
         // Wave 7 Two-Wave MoE: Fused (FFN hc_mix || Q5_K shexp GU+SwiGLU || fdot2 hit1 GU+SwiGLU || fdot2 hitm GU+SwiGLU)
         // -> Single Barrier -> One-Wave Parallel Down (FFN Sinkhorn || shexp_dn || fdot2 hit1_dn || fdot2 hitm_dn) -> 10 us Reduce!
         dispatch_hc_mix_batch(e, e->s_inpL_b, L->hc_ffn_fn.ptr, e->s_hc_mixes, 4U * (uint32_t)D, B, e->norm_eps, false);
@@ -5157,51 +5214,11 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
             dispatch_gemm_b5(e, &L->ffn_up_shexp,   e->s_norm_b, e->s_up_b,   e->local_sh_dff, (uint32_t)D, B, 1.0f, 0, false);
         }
 
-        // Partition resident hit experts: fused fdot2 single-token hits, fused fdot2 multi-token hits, or FP32 fallback
-        static const float ones5[DS41_BATCH_MAX] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
-        uint32_t sb_list[DS41_BATCH_MAX][8];
-        uint32_t sb_cnt[DS41_BATCH_MAX] = {0};
-        int      sb_gu_qi[DS41_BATCH_MAX];
-        int      sb_dn_qi[DS41_BATCH_MAX];
-        for (uint32_t b = 0; b < DS41_BATCH_MAX; b++) { sb_gu_qi[b] = -1; sb_dn_qi[b] = -1; }
-        uint32_t mhit_f16[DS41_BATCH_MAX * 8], n_mhit_f16 = 0;
-        uint32_t mhit_fb[DS41_BATCH_MAX * 8],  n_mhit_fb  = 0;
-
-        for (uint32_t ui = 0; ui < n_uex; ui++) {
-            ds41_expert_loc_t *el = &L->experts[uex[ui].eid];
-            if (el->tier == 0) continue;
-            uint32_t m = uex[ui].mask;
-            int gqi = (el->gate_qt == GGML_T_IQ1_M) ? 0 : (el->gate_qt == GGML_T_IQ2_XXS) ? 1 : (el->gate_qt == GGML_T_IQ2_XS) ? 2 : -1;
-            int uqi = (el->up_qt   == GGML_T_IQ1_M) ? 0 : (el->up_qt   == GGML_T_IQ2_XXS) ? 1 : (el->up_qt   == GGML_T_IQ2_XS) ? 2 : -1;
-            int dqi = (el->down_qt == GGML_T_IQ1_M) ? 0 : (el->down_qt == GGML_T_IQ2_XXS) ? 1 : (el->down_qt == GGML_T_IQ2_XS) ? 2 : -1;
-            if (m != 0U && (m & (m - 1U)) == 0U && e->s_moe_ptrs && gqi >= 0 && gqi == uqi && dqi >= 0) {
-                uint32_t b = (uint32_t)__builtin_ctz(m);
-                if (sb_cnt[b] < 8U && (sb_gu_qi[b] < 0 || sb_gu_qi[b] == gqi) && (sb_dn_qi[b] < 0 || sb_dn_qi[b] == dqi)) {
-                    sb_gu_qi[b] = gqi; sb_dn_qi[b] = dqi;
-                    sb_list[b][sb_cnt[b]++] = ui;
-                    continue;
-                }
-            }
-            if (gqi >= 0 && gqi == uqi && dqi >= 0) {
-                mhit_f16[n_mhit_f16++] = ui;
-            } else {
-                mhit_fb[n_mhit_fb++] = ui;
-            }
-        }
-
         // Launch ALL fused fdot2 single-token gate+up+SwiGLU -> s_mid_f16_b[shit_mid_base..]!
         const size_t shit_mid_base = 600000ULL;
         for (uint32_t b = 0; b < B; b++) {
             if (sb_cnt[b] == 0) continue;
             ds41_moe_ptrs_t *mp = &e->s_moe_ptrs[il * 32U + b];
-            for (uint32_t s = 0; s < sb_cnt[b]; s++) {
-                uint32_t ui = sb_list[b][s];
-                ds41_expert_loc_t *el = &L->experts[uex[ui].eid];
-                mp->gate_p[s] = (uint64_t)(uintptr_t)el->gate_gpu;
-                mp->up_p[s]   = (uint64_t)(uintptr_t)el->up_gpu;
-                mp->down_p[s] = (uint64_t)(uintptr_t)el->down_gpu;
-                mp->w[s]      = uex[ui].w[b];
-            }
             struct __attribute__((packed)) { uint64_t pt, x, mid, l; uint32_t M, K, ne; float lim; } kgu = {
                 (uint64_t)(uintptr_t)mp, (uint64_t)(uintptr_t)(e->s_norm_f16_b + (size_t)b * D),
                 (uint64_t)(uintptr_t)(e->s_mid_f16_b + shit_mid_base + (size_t)b * 6ULL * e->d_ff),
@@ -5301,6 +5318,7 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
             (uint64_t)(uintptr_t)e->s_mhit_out, (uint64_t)(uintptr_t)e->s_ffn_out_b,
             (uint64_t)(uintptr_t)ml_masks, (uint32_t)D / 4U, B, n_slots_dn, init_mask, wpt_r
         };
+        jko_gpu_invalidate_gl2(e->gpu);
         jko_gpu_enqueue_ex(e->gpu, &e->k_mhit_reduce, &kmr, sizeof(kmr), B * wpt_r * 256U, 256U, true);
 
         // Drain Wave 0 + any remaining bounded cold-miss NVMe waves (0 staging overflow ever!)
@@ -5313,6 +5331,7 @@ static int ds41_step_batch(ds41_engine_t *e, const int32_t *tokens, uint32_t pos
                 shard_touched[si] = false;
             }
             e->stats.nvme_wait_ms += (double)(jko_now_ns() - tw0) * 1e-6;
+            jko_gpu_invalidate_gl2(e->gpu);
             for (uint32_t mi = 0; mi < w_cnt; mi += 4U) {
                 uint32_t gcnt = (w_cnt - mi < 4U) ? (w_cnt - mi) : 4U;
                 for (uint32_t s = 0; s < gcnt; s++) {
@@ -5780,6 +5799,7 @@ static uint32_t ds41_dspark_draft(ds41_engine_t *e, int32_t anchor_tok, uint32_t
     for (uint32_t b = 1; b < B; b++) {
         for (int s = 0; s < 4; s++) memcpy(e->s_inpL_b + (size_t)b * D4 + (size_t)s * D, ds->d_mask_embd, D * 4);
     }
+    jko_gpu_invalidate_gl2(e->gpu);
 
     uint32_t n_swa = (ds->kv_len < DS41_SWA) ? ds->kv_len : DS41_SWA;
     bool has_pre_prev = false;
@@ -5937,6 +5957,7 @@ static uint32_t ds41_dspark_draft(ds41_engine_t *e, int32_t anchor_tok, uint32_t
             (uint64_t)(uintptr_t)e->s_mhit_out, (uint64_t)(uintptr_t)e->s_ffn_out_b,
             (uint64_t)(uintptr_t)ds_masks, (uint32_t)D / 4U, B, 1U + n_uex, 0U, wpt_ds
         };
+        jko_gpu_invalidate_gl2(e->gpu);
         jko_gpu_enqueue_ex(e->gpu, &e->k_mhit_reduce, &kmr_ds, sizeof(kmr_ds), B * wpt_ds * 256U, 256U, true);
         if (sh) ds41_tp_allreduce_vec(e, e->s_ffn_out_b, (size_t)B * D);
 
@@ -6405,7 +6426,6 @@ static void run_prefill_expert_group(ds41_engine_t *e, ds41_layer_t *L, uint32_t
     if (has_sb) {
         uint64_t ts0 = prof_d ? (jko_gpu_flush_sync(e->gpu, NULL), jko_now_ns()) : 0;
         ds41_moe_ptrs_t *mp_base = e->p_moe_ptrs + (size_t)(il & 1U) * DS41_PREFILL_MAX;
-        bool fgu = any_bar;
         for (uint32_t b = 0; b < B; b++) {
             if (sb_cnt[b] == 0) continue;
             ds41_moe_ptrs_t *mp = &mp_base[b];
@@ -6418,6 +6438,12 @@ static void run_prefill_expert_group(ds41_engine_t *e, ds41_layer_t *L, uint32_t
                 mp->down_p[s] = (uint64_t)(uintptr_t)dps[ei_i];
                 mp->w[s]      = csr_wt[s0];
             }
+        }
+        jko_gpu_invalidate_gl2(e->gpu);
+        bool fgu = any_bar;
+        for (uint32_t b = 0; b < B; b++) {
+            if (sb_cnt[b] == 0) continue;
+            ds41_moe_ptrs_t *mp = &mp_base[b];
             struct __attribute__((packed)) { uint64_t pt, x, mid, l; uint32_t M, K, ne; float lim; } kgu = {
                 (uint64_t)(uintptr_t)mp, (uint64_t)(uintptr_t)(e->p_norm_f16 + (size_t)b * D),
                 (uint64_t)(uintptr_t)(e->p_mid_f16 + (size_t)b * 6ULL * e->d_ff),
@@ -6605,57 +6631,73 @@ static void run_prefill_expert_group(ds41_engine_t *e, ds41_layer_t *L, uint32_t
             }
         }
         uint64_t t0 = prof_d ? (jko_gpu_flush_sync(e->gpu, NULL), jko_now_ns()) : 0;
+        // Stage ALL gu/dn descriptor tables into UMA BEFORE a single GL2 invalidate so all qi launches run in parallel!
+        ds41_moe_desc_t *gu_i8_dp[3] = {NULL}, *gu_dp[3] = {NULL};
+        ds41_moe_desc_t *dn_i8_dp[3] = {NULL}, *dn_dp[3] = {NULL};
         uint32_t gu_off = tslot0;
+        for (int qi = 0; qi < 3; qi++) {
+            if (gu_i8_cnt[qi] == 0) continue;
+            gu_i8_dp[qi] = gu_desc_base + gu_off;
+            memcpy(gu_i8_dp[qi], gu_i8_tmp[qi], gu_i8_cnt[qi] * sizeof(ds41_moe_desc_t));
+            gu_off += gu_i8_cnt[qi];
+        }
+        for (int qi = 0; qi < 3; qi++) {
+            if (gu_cnt[qi] == 0) continue;
+            gu_dp[qi] = gu_desc_base + gu_off;
+            memcpy(gu_dp[qi], gu_tmp[qi], gu_cnt[qi] * sizeof(ds41_moe_desc_t));
+            gu_off += gu_cnt[qi];
+        }
+        uint32_t dn_off = tslot0;
+        for (int qi = 0; qi < 3; qi++) {
+            if (dn_i8_cnt[qi] == 0) continue;
+            dn_i8_dp[qi] = dn_desc_base + dn_off;
+            memcpy(dn_i8_dp[qi], dn_i8_tmp[qi], dn_i8_cnt[qi] * sizeof(ds41_moe_desc_t));
+            dn_off += dn_i8_cnt[qi];
+        }
+        for (int qi = 0; qi < 3; qi++) {
+            if (dn_cnt[qi] == 0) continue;
+            dn_dp[qi] = dn_desc_base + dn_off;
+            memcpy(dn_dp[qi], dn_tmp[qi], dn_cnt[qi] * sizeof(ds41_moe_desc_t));
+            dn_off += dn_cnt[qi];
+        }
+        jko_gpu_invalidate_gl2(e->gpu);
         bool fgu = any_bar;
         for (int qi = 0; qi < 3; qi++) {
             if (gu_i8_cnt[qi] == 0) continue;
-            ds41_moe_desc_t *dp = gu_desc_base + gu_off;
-            memcpy(dp, gu_i8_tmp[qi], gu_i8_cnt[qi] * sizeof(ds41_moe_desc_t));
             struct __attribute__((packed)) { uint64_t ds, xi, xs, l; uint32_t M, K, nm, Bt; float lim; } kgu = {
-                (uint64_t)(uintptr_t)dp, (uint64_t)(uintptr_t)e->p_norm_i8, (uint64_t)(uintptr_t)e->p_norm_sc,
+                (uint64_t)(uintptr_t)gu_i8_dp[qi], (uint64_t)(uintptr_t)e->p_norm_i8, (uint64_t)(uintptr_t)e->p_norm_sc,
                 (uint64_t)(uintptr_t)e->d_luts, e->d_ff, D, nm_gu, B, clim_ex
             };
             jko_gpu_enqueue_ex(e->gpu, &e->k_moe_gu_w32_i8[qi], &kgu, sizeof(kgu), gu_i8_cnt[qi] * nm_gu * 128U, 128U, fgu);
-            gu_off += gu_i8_cnt[qi];
             fgu = false;
         }
         for (int qi = 0; qi < 3; qi++) {
             if (gu_cnt[qi] == 0) continue;
-            ds41_moe_desc_t *dp = gu_desc_base + gu_off;
-            memcpy(dp, gu_tmp[qi], gu_cnt[qi] * sizeof(ds41_moe_desc_t));
             struct __attribute__((packed)) { uint64_t ds, xf, l; uint32_t M, K, nm; float lim; } kgu = {
-                (uint64_t)(uintptr_t)dp, (uint64_t)(uintptr_t)e->p_norm_f16,
+                (uint64_t)(uintptr_t)gu_dp[qi], (uint64_t)(uintptr_t)e->p_norm_f16,
                 (uint64_t)(uintptr_t)e->d_luts, e->d_ff, D, nm_gu, clim_ex
             };
             jko_gpu_enqueue_ex(e->gpu, &e->k_moe_gu_w32_f16[qi], &kgu, sizeof(kgu), gu_cnt[qi] * nm_gu * 128U, 128U, fgu);
-            gu_off += gu_cnt[qi];
             fgu = false;
         }
         if (prof_d) { jko_gpu_flush_sync(e->gpu, NULL); dt_gu += jko_now_ns() - t0; t0 = jko_now_ns(); }
-        uint32_t dn_off = tslot0;
         bool fdn = true;
         for (int qi = 0; qi < 3; qi++) {
             if (dn_i8_cnt[qi] == 0) continue;
-            ds41_moe_desc_t *dp = dn_desc_base + dn_off;
-            memcpy(dp, dn_i8_tmp[qi], dn_i8_cnt[qi] * sizeof(ds41_moe_desc_t));
             struct __attribute__((packed)) { uint64_t ds, yf, l; uint32_t M, K, nm; } kdn = {
-                (uint64_t)(uintptr_t)dp, (uint64_t)(uintptr_t)e->p_ffn_out,
+                (uint64_t)(uintptr_t)dn_i8_dp[qi], (uint64_t)(uintptr_t)e->p_ffn_out,
                 (uint64_t)(uintptr_t)e->d_luts, D, e->d_ff, nm_dn
             };
             jko_gpu_enqueue_ex(e->gpu, &e->k_moe_dn_w32_i8[qi], &kdn, sizeof(kdn), dn_i8_cnt[qi] * nm_dn * 128U, 128U, fdn);
-            dn_off += dn_i8_cnt[qi];
             fdn = false;
         }
         for (int qi = 0; qi < 3; qi++) {
             if (dn_cnt[qi] == 0) continue;
-            ds41_moe_desc_t *dp = dn_desc_base + dn_off;
-            memcpy(dp, dn_tmp[qi], dn_cnt[qi] * sizeof(ds41_moe_desc_t));
             struct __attribute__((packed)) { uint64_t ds, yf, l; uint32_t M, K, nm; } kdn = {
-                (uint64_t)(uintptr_t)dp, (uint64_t)(uintptr_t)e->p_ffn_out,
+                (uint64_t)(uintptr_t)dn_dp[qi], (uint64_t)(uintptr_t)e->p_ffn_out,
                 (uint64_t)(uintptr_t)e->d_luts, D, e->d_ff, nm_dn
             };
             jko_gpu_enqueue_ex(e->gpu, &e->k_moe_dn_w32_f16[qi], &kdn, sizeof(kdn), dn_cnt[qi] * nm_dn * 128U, 128U, fdn);
-            dn_off += dn_cnt[qi];
             fdn = false;
         }
         if (prof_d) { jko_gpu_flush_sync(e->gpu, NULL); dt_dn += jko_now_ns() - t0; }
@@ -6906,6 +6948,7 @@ static int ds41_prefill_chunk(ds41_engine_t *e, const int32_t *tokens, uint32_t 
         float *dst4 = e->p_inpL + (size_t)b * D4;
         for (int s = 0; s < 4; s++) memcpy(dst4 + (size_t)s * D, e->s_cur, D * 4);
     }
+    jko_gpu_invalidate_gl2(e->gpu);
 
     bool has_pre_prev = false;
     bool ffn_ar_pend  = false;
@@ -6957,6 +7000,7 @@ static int ds41_prefill_chunk(ds41_engine_t *e, const int32_t *tokens, uint32_t 
                         }
                     }
                     t_eng_sync += jko_now_ns() - te1;
+                    jko_gpu_invalidate_gl2(e->gpu);
                     dispatch_gemm_b16(e, &L->engram_kv, e->p_engram_rows, e->p_engram_kv,
                                       5U * (uint32_t)D, DS41_ENGRAM_HEADS * DS41_ENGRAM_DIM, B_sub, 1.0f, 0, true);
                     struct __attribute__((packed)) { uint64_t inp, ekv, eg; uint32_t D; float eps; } kea = {
@@ -7126,6 +7170,7 @@ static int ds41_prefill_chunk(ds41_engine_t *e, const int32_t *tokens, uint32_t 
             } else if (use_comp && tsrc == (int32_t)il && max_nc > 0 && s_off + B_sub == B) {
                 for (uint32_t c = 0; c < max_nc; c++) e->s_topk[il][c] = (int32_t)c;
                 e->s_topk_cnt[il] = max_nc;
+                jko_gpu_invalidate_gl2(e->gpu);
             }
 
             // 5d. ONE SINGLE LAUNCH Causal MLA across B_sub tokens x local_n_head heads!
@@ -7463,6 +7508,7 @@ static int ds41_prefill_chunk(ds41_engine_t *e, const int32_t *tokens, uint32_t 
                 shard_touched[cur_buf][si] = false;
             }
             e->stats.nvme_wait_ms += (double)(jko_now_ns() - tw0) * 1e-6;
+            jko_gpu_invalidate_gl2(e->gpu);
 
             uint32_t nxt_buf = 1U - cur_buf;
             uint32_t nxt_cnt = 0;

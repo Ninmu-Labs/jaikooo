@@ -629,9 +629,9 @@ static ds41_config_t default_ds41_cfg(void) {
 }
 
 static int cmd_run(int argc, char **argv) {
-    if (argc < 3) {
+    if (argc < 3 || strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0) {
         fprintf(stderr, "Usage: jaikooo-braid run <model_dir_or_shard0> [-p prompt] [-n max_tok] [--vram-gib N] [--uma-gib auto|max|N] [--force-uma] [--draft dspark.gguf] [--draft-k 1..6] [--draft-thresh auto|F] [--no-engram] [--raw]\n");
-        return 1;
+        return (argc >= 3) ? 0 : 1;
     }
     const char *path   = argv[2];
     const char *prompt = "Explain why AMD Strix Halo unified memory is great for sparse MoE models in two concise sentences.";
@@ -687,9 +687,9 @@ static int cmd_run(int argc, char **argv) {
 }
 
 static int cmd_chat(int argc, char **argv) {
-    if (argc < 3) {
+    if (argc < 3 || strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0) {
         fprintf(stderr, "Usage: jaikooo-braid chat <model_dir_or_shard0> [-n max_tok] [--vram-gib N] [--uma-gib auto|max|N] [--draft dspark.gguf] [--ctx N]\n");
-        return 1;
+        return (argc >= 3) ? 0 : 1;
     }
     uint32_t max_tok  = 512;
     ds41_config_t cfg = default_ds41_cfg();
@@ -722,9 +722,9 @@ static int cmd_serve(int argc, char **argv) {
 }
 
 static int cmd_pack(int argc, char **argv) {
-    if (argc < 3) {
+    if (argc < 3 || strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0) {
         fprintf(stderr, "Usage: jaikooo-braid pack <model_dir_or_shard0> [--gib 96]\n");
-        return 1;
+        return (argc >= 3) ? 0 : 1;
     }
     size_t max_gib = 96;
     for (int i = 3; i < argc; i++) {
