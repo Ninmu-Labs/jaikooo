@@ -6,7 +6,7 @@
   </picture>
 </h1>
 
-Run a 763B model on an AMD Strix Halo mini PC. Connect a second one with a single USB4 cable and DeepSeek-V4.1-Flash reaches **87.4 tokens per second** on our C23 refactoring benchmark.
+Run a 763B model or Mistral 5 Nano (95B-A7B) on an AMD Strix Halo mini PC. Connect a second one with a single 80 Gbps USB4 cable and DeepSeek-V4.1-Flash reaches **87.4 tok/s** while lossless Mistral 5 Nano hits **187.6 tok/s** on real repo edits, **182.6 tok/s** at 30.6K context, and **225.5 tok/s** across 8 concurrent sessions.
 
 `jaikooo` runs Qwen4-35B-A3B and Inkling 2 Mini. `jaikooo-braid` runs DeepSeek-V4.1-Flash across one or two machines. `jaikooo-nano` runs Mistral 5 Nano (NemoChonk-95B-A7B-Preview-MXFP4) across one or two machines in a standalone 163 KiB binary. Inference runs natively on Linux in C23 with hand-tuned `gfx1151` GPU kernels over AMD's HSA runtime. No Docker or PyTorch required.
 
@@ -25,6 +25,7 @@ Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
 - **Compact Linux binaries:** `jaikooo` is 359 KiB (`libjaikooo.so` is 290.5 KiB), `jaikooo-braid` is 480 KiB, and `jaikooo-nano` is 163 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
 - **Two-machine 763B MoE over one cable:** `jaikooo-braid` runs DeepSeek-V4.1-Flash-1214 directly from stock GGUFs at 37.0 tok/s on one Strix Halo, or 47.3–87.4 tok/s decode and 928.8–952.3 pp/s prefill across two machines over a single 80 Gbps USB4 cable on a stock Linux kernel, with 4-slot continuous batching.
+- **Two-machine 95B Mistral 5 Nano (`jaikooo-nano`, `v2.14.0`):** Runs unmodified stock `MXFP4` + lossless `Q8_0` weights in a 163 KiB binary across 1× (`124.5–149.7 tok/s`) or 2× Strix Halos over one 80 Gbps USB4 cable (`187.6 tok/s` repo edits, `182.6 tok/s` at 30.6K context, `225.5 tok/s` `S=8`, `955–1,076 pp/s` prefill, `~31 GiB` GTT/node) with **93.0% (40/42)** on 64K autonomous multi-file coding and bit-identical 1-node/2-node greedy parity (`451730eb569fd246`).
 - **Higher precision and efficiency on single-node models:** On Qwen4-35B-A3B, `jaikooo` preserves lossless Q8_0 dense weights, passes executable coding tests where lower-precision `UD-Q4_K_XL` fails, and returns the first warm token sooner at lower power than `gufo`. On Inkling 2 Mini, `jaikooo` uses 235 MiB of host RAM and completes our 10-turn agentic suite 1.38× faster.
 - **4 GiB BIOS VRAM reservation:** A 4 GiB BIOS carve-out lets the GPU use up to 115.5 GiB of shared GTT memory on 128 GB machines, fitting up to 1M context (`--kv-q4`) in 23.66 GiB UMA with zero KV spill.
 - **OpenAI API and native library:** Streaming `/v1/chat/completions`, native `tools` (including incremental streaming DeepSeek-V4.1 DSML tool calling in `jaikooo-braid`), strict `json_schema` decoding at 188.8 tok/s, GPU vision (`--mmproj`), multi-session continuous batching with CoW/rolling KV prefix caching, `/v1/sessions/reset`, `/metrics`, `--telemetry-log`, and C, Python (`ctypes`), and Rust bindings.
@@ -146,13 +147,15 @@ jaikooo-nano serve -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP
 
 ```bash
 # Node 1 (Rank 1 worker — connects over the 80 Gbps USB4 link IP, ~30 GiB GTT)
+# --tp-wire bf16 keeps bit-identical 64-tok parity with single-node q8 while boosting prefill +19%
+# (also supports --tp-wire fp32 for full FP32 wire or --tp-wire q8 for 1,076 pp/s peak prefill)
 jaikooo-nano worker -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --trunk q8 --ctx 65536 --tp 2 --rank 1 --peer <node0-usb4-ip>:19410 --tp-wire fp32
+  --trunk q8 --ctx 65536 --tp 2 --rank 1 --peer <node0-usb4-ip>:19410 --tp-wire bf16
 
 # Node 0 (Rank 0 — serves OpenAI API on :11436 with MTP draft head, ~32 GiB GTT)
 jaikooo-nano serve -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --mtp ~/models/mistral5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --trunk q8 --ctx 65536 --port 11436 --tp 2 --rank 0 --peer 0.0.0.0:19410 --tp-wire fp32
+  --trunk q8 --ctx 65536 --port 11436 --tp 2 --rank 0 --peer 0.0.0.0:19410 --tp-wire bf16
 ```
 
 </details>
@@ -165,8 +168,10 @@ Measured on one and two 128 GB AMD Strix Halo machines (`gfx1151`, 1× 80 Gbps U
 
 | Mode | Hardware / GTT | Raw S=1 (No Spec) | S=1 Prose / Code / Table / Edit / Repo-Edit (MTP+PLU) | 30.6K Context (`GPU Top-2K`) | Concurrent `S=4` / `S=8` | 64K Long-Horizon Coding (Pi 3-Repo Mean) |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
-| **`jaikooo-nano` 2× USB4 (`--trunk q8`, default lossless)** | **2× Strix Halo** (`32.1 / 30.2 GiB`) | **46.7 tok/s** (`B=1: 51.2`) | **64.6** / **76.6** / **99.6** / **154.3** / **176.3 tok/s** | **170.9 tok/s** (`692 pp/s`) | **135.5** / **207.1 tok/s** | **93.0%** (`40/42`, `100.1 tok/s` on `ledgerkv`) |
-| **`jaikooo-nano` 2× USB4 (`--trunk i4-all`, opt-in turbo)** | **2× Strix Halo** (`30.7 / 28.8 GiB`) | **62.7 tok/s** (`B=1: 67.5`) | **76.6** / **108.9** / **113.9** / **153.2** / **189.8 tok/s** | **180.7 tok/s** (`791 pp/s`) | **170.8** / **233.7 tok/s** | *(opt-in turbo)* |
+| **`jaikooo-nano` 2× USB4 (`--trunk q8`, `--tp-wire bf16`)** | **2× Strix Halo** (`32.1 / 30.2 GiB`) | **48.4 tok/s** (`B=1: 51.9`) | **66.5** / **81.5** / **104.2** / **152.1** / **187.6 tok/s** | **182.6 tok/s** (`816 pp/s`, `B=1024: 955`) | **142.2** / **225.5 tok/s** | Bit-exact `451730eb569fd246` with `fp32` |
+| **`jaikooo-nano` 2× USB4 (`--trunk q8`, `--tp-wire q8`)** | **2× Strix Halo** (`32.1 / 30.2 GiB`) | **48.7 tok/s** (`B=1: 52.6`) | **67.9** / **80.4** / **104.4** / **166.5** / **190.1 tok/s** | **184.9 tok/s** (`865 pp/s`, `B=1024: 1,076`) | **136.0** / **218.3 tok/s** | `spec_off == spec_on` PASS |
+| **`jaikooo-nano` 2× USB4 (`--trunk q8`, `--tp-wire fp32` default)** | **2× Strix Halo** (`32.1 / 30.2 GiB`) | **46.7 tok/s** (`B=1: 51.2`) | **64.6** / **76.6** / **99.6** / **154.3** / **176.3 tok/s** | **170.9 tok/s** (`692 pp/s`, `B=1024: 800`) | **135.5** / **207.1 tok/s** | **93.0%** (`40/42`, `100.1 tok/s` on `ledgerkv`) |
+| **`jaikooo-nano` 2× USB4 (`--trunk i4-all`, opt-in turbo)** | **2× Strix Halo** (`30.7 / 28.8 GiB`) | **62.7 tok/s** (`B=1: 67.5`) | **76.6** / **108.9** / **113.9** / **153.2** / **189.8 tok/s** | **180.7 tok/s** (`791 pp/s`, `B=1024: 967`) | **170.8** / **233.7 tok/s** | *(opt-in turbo)* |
 | **`jaikooo-nano` 1× (`--trunk q8`, default lossless)** | 1× Strix Halo (`56.5 GiB`) | 31.6 tok/s | 45.5 / 51.3 / 70.1 / **109.0** / **124.5 tok/s** | **131.8 tok/s** (`531 pp/s`) | 93.4 / **149.7 tok/s** | **90.0%** (`39/42`, `19` tool errs) |
 | **`jaikooo-nano` 1× (`--trunk i4-all`, opt-in turbo)** | 1× Strix Halo (`52.6 GiB`) | 47.2 tok/s | 55.6 / 67.7 / 81.8 / 108.2 / 137.6 tok/s | 135.9 tok/s (`813 pp/s`) | 116.3 / 149.2 tok/s | 69.5% (`29/42`, `55` tool errs) |
 
