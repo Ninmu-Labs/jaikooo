@@ -23,11 +23,11 @@ Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
 ## Highlights
 
-- **Compact Linux binaries:** The `jaikooo` executable is 359 KiB (`libjaikooo.so` is 290.5 KiB) and `jaikooo-braid` is 439 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
+- **Compact Linux binaries:** The `jaikooo` executable is 359 KiB (`libjaikooo.so` is 290.5 KiB) and `jaikooo-braid` is 479 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
 - **Two-machine 763B MoE over one cable:** `jaikooo-braid` runs DeepSeek-V4.1-Flash-1214 directly from stock GGUFs at 37.0 tok/s on one Strix Halo, or 47.3–87.4 tok/s decode and 928.8–952.3 pp/s prefill across two machines over a single 80 Gbps USB4 cable on a stock Linux kernel, with 4-slot continuous batching.
 - **Higher precision and efficiency on single-node models:** On Qwen4-35B-A3B, `jaikooo` preserves lossless Q8_0 dense weights, passes executable coding tests where lower-precision `UD-Q4_K_XL` fails, and returns the first warm token sooner at lower power than `gufo`. On Inkling 2 Mini, `jaikooo` uses 235 MiB of host RAM and completes our 10-turn agentic suite 1.38× faster.
 - **4 GiB BIOS VRAM reservation:** A 4 GiB BIOS carve-out lets the GPU use up to 115.5 GiB of shared GTT memory on 128 GB machines, fitting up to 1M context (`--kv-q4`) in 23.66 GiB UMA with zero KV spill.
-- **OpenAI API and native library:** Streaming `/v1/chat/completions`, `tools`, strict `json_schema` decoding at 188.8 tok/s, GPU vision (`--mmproj`), multi-session continuous batching with CoW prefix sharing, and C, Python (`ctypes`), and Rust bindings.
+- **OpenAI API and native library:** Streaming `/v1/chat/completions`, native `tools` (including incremental streaming DeepSeek-V4.1 DSML tool calling in `jaikooo-braid`), strict `json_schema` decoding at 188.8 tok/s, GPU vision (`--mmproj`), multi-session continuous batching with CoW/rolling KV prefix caching, `/v1/sessions/reset`, `/metrics`, `--telemetry-log`, and C, Python (`ctypes`), and Rust bindings.
 
 ## Quick Start
 
@@ -96,11 +96,14 @@ jaikooo serve -m ~/models/inkling-mini/Inkling-2-Mini-UD-Q4_K_XL.gguf \
 
 ### 3. Run DeepSeek-V4.1-Flash (763B MoE) with `jaikooo-braid`
 
+`jaikooo-braid serve` exposes full OpenAI-compatible `/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`, and `POST /v1/sessions/reset` with native DeepSeek-V4.1 DSML tool calling (incremental SSE `delta.tool_calls` streaming for multi-KB payloads), rolling lossless multi-turn KV prefix caching (`92.5–99.3%` hit rate, `0.6 ms` exact greedy retries), and optional JSONL `--telemetry-log`.
+
 ```bash
-# Single Strix Halo (128 GB UMA, ~37 tok/s)
+# Single Strix Halo (128 GB UMA, up to 37 tok/s; --ctx up to 65536)
 jaikooo-braid serve ~/models/deepseek-v4.1-flash-1214 \
-  --vram-gib 2 --uma-gib max --ctx 16384 --port 11434 \
-  --draft ~/models/deepseek-v4.1-flash-1214/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf
+  --vram-gib 2 --uma-gib auto --ctx 65536 --port 11435 \
+  --draft ~/models/deepseek-v4.1-flash-1214/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf \
+  --telemetry-log /tmp/braid_telemetry.jsonl
 ```
 
 <details>
@@ -257,7 +260,7 @@ Run `make verify` to execute the verification suite (CI runs the non-GPU subset 
 - **Exhaustive state-machine model checkers:** 3 BFS checkers covering 41,122 states across the speculative 9-slot ring, paged KV manager, and continuous-batching CoW reference counts.
 - **Z3 SMT proofs:** 25 universal theorem groups covering swizzle/dequant bijections, causal bounds, LDS tiling race-freedom, and KV conservation (runs when `z3` is installed).
 - **Sanitizers & fuzzing:** 380+ hostile inputs (including JPEG, PNG, and JSON-Schema PDA) tested under ASan/UBSan/LSan.
-- **Live GPU differential oracles:** 20 core + 91 braid FP64 silicon oracles, plus a 3-hour continuous soak test (6,462/6,462 requests passed, 0 crashes, 0 B heap leak).
+- **Live GPU differential oracles & agentic regression tests:** 20 core + 91 braid FP64 silicon oracles, live OpenAI & DSML tool-calling regression suites (`tests/openai_chat.py`, `tests/braid_openai_tools.py`), a 3-hour `jaikooo` continuous soak (6,462/6,462 requests passed, 0 crashes, 0 B heap leak), and an 85+ minute `jaikooo-braid` long-horizon agent soak (276 requests up to 39.8K context, 92.5–99.3% KV cache hit, 314 tool calls with 0 malformed/empty args, 0 GPU errors, 0 B leak).
 
 </details>
 
