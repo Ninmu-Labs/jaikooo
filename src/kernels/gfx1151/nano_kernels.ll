@@ -437,9 +437,9 @@ exit:
 ;    Grid: B * 128, WG: 128
 ; ============================================================================
 define amdgpu_kernel void @nano_rmsnorm_w32(
-    ptr addrspace(1) noalias readonly %x,
+    ptr addrspace(1) readonly %x,
     ptr addrspace(1) noalias readonly %w,
-    ptr addrspace(1) noalias writeonly %out,
+    ptr addrspace(1) writeonly %out,
     i32 %D,
     i32 %B,
     float %eps) #0 {
@@ -1199,12 +1199,13 @@ prep:
   %is1  = load float, ptr addrspace(1) %ps1, align 4
   %is2  = load float, ptr addrspace(1) %ps2, align 4
 
-  %is_q = icmp ult i32 %c, 3072
-  %is_k = icmp ult i32 %c, 12288
-  %ck   = sub i32 %c, 3072
-  %cv   = sub i32 %c, 12288
-  %ck64 = zext i32 %ck to i64
-  %cv64 = zext i32 %cv to i64
+  %is_pk = icmp eq ptr addrspace(1) %k_in, null
+  %is_q  = icmp ult i32 %c, 3072
+  %is_k  = icmp ult i32 %c, 12288
+  %ck    = sub i32 %c, 3072
+  %cv    = sub i32 %c, 12288
+  %ck64  = zext i32 %ck to i64
+  %cv64  = zext i32 %cv to i64
   br label %tloop
 
 tloop:
@@ -1217,6 +1218,16 @@ tloop:
 
 tbody:
   %t64 = zext i32 %t to i64
+  br i1 %is_pk, label %rd_pk, label %chk_q
+
+rd_pk:
+  %pko = mul i64 %t64, 18432
+  %pki = add i64 %pko, %c64
+  %ppk = getelementptr inbounds float, ptr addrspace(1) %q_in, i64 %pki
+  %xpk = load float, ptr addrspace(1) %ppk, align 4
+  br label %tstep
+
+chk_q:
   br i1 %is_q, label %rd_q, label %chk_k
 
 rd_q:
@@ -1244,7 +1255,7 @@ rd_v:
   br label %tstep
 
 tstep:
-  %xt  = phi float [ %xq, %rd_q ], [ %xk, %rd_k ], [ %xv, %rd_v ]
+  %xt  = phi float [ %xpk, %rd_pk ], [ %xq, %rd_q ], [ %xk, %rd_k ], [ %xv, %rd_v ]
   %p0  = fmul float %s0, %w0
   %p1  = call float @llvm.fma.f32(float %s1, float %w1, float %p0)
   %p2  = call float @llvm.fma.f32(float %s2, float %w2, float %p1)
@@ -1353,8 +1364,8 @@ tloop:
 
 tbody:
   %t64  = zext i32 %t to i64
-  %t24  = mul i64 %t64, 24
-  %ai   = add i64 %t24, %h64
+  %t96  = mul i64 %t64, 96
+  %ai   = add i64 %t96, %h64
   %pal  = getelementptr inbounds float, ptr addrspace(1) %alpha, i64 %ai
   %alv  = load float, ptr addrspace(1) %pal, align 4
   %adt  = fadd float %alv, %dt_b
@@ -1367,7 +1378,7 @@ tbody:
   %d3   = fmul float %s3, %dec
 
   %mbase = mul i64 %t64, 16896
-  %t72   = mul i64 %t64, 72
+  %t72   = add i64 %t96, 0
 
   ; --- Householder step u = 0 ---
   %k0_o0 = add i64 %mbase, 3072
@@ -1495,6 +1506,11 @@ tbody:
   %u2_s3 = call float @llvm.fma.f32(float %dl2, float %nk23, float %u1_s3)
 
   ; --- Query read (after step u = 2, scale = 1/sqrt(128)) ---
+  ; Skip query read completely in replay mode (%out == null)!
+  %has_o = icmp ne ptr addrspace(1) %out, null
+  br i1 %has_o, label %do_q, label %tbody_end
+
+do_q:
   %q_o   = add i64 %mbase, %qh_o
   %pq    = getelementptr inbounds float, ptr addrspace(1) %mixed, i64 %q_o
   %qv    = load <4 x float>, ptr addrspace(1) %pq, align 16
@@ -1531,8 +1547,11 @@ wr_y:
   br label %tbody_end
 
 tbody_end:
+  ; save_state == 2: zero-snapshot ping-pong mode (only store final t=B-1 into %snap_state at done!)
+  %not_pp = icmp ne i32 %save_state, 2
   %has_sn = icmp ne ptr addrspace(1) %snap_state, null
-  br i1 %has_sn, label %wr_gsn, label %tbody_next
+  %do_sn  = and i1 %has_sn, %not_pp
+  br i1 %do_sn, label %wr_gsn, label %tbody_next
 
 wr_gsn:
   %gso0 = mul i64 %t64, 196608 ; 24 * 64 * 128
@@ -1558,7 +1577,10 @@ st_sv:
   %o1 = insertelement <4 x float> %o0,   float %s1, i32 1
   %o2 = insertelement <4 x float> %o1,   float %s2, i32 2
   %o3 = insertelement <4 x float> %o2,   float %s3, i32 3
-  store <4 x float> %o3, ptr addrspace(1) %pst, align 16
+  %sv_pp = icmp eq i32 %save_state, 2
+  %palt  = getelementptr float, ptr addrspace(1) %snap_state, i64 %soff
+  %pdst  = select i1 %sv_pp, ptr addrspace(1) %palt, ptr addrspace(1) %pst
+  store <4 x float> %o3, ptr addrspace(1) %pdst, align 16
   br label %exit
 
 exit:
@@ -1596,11 +1618,14 @@ work:
   %bo   = mul i64 %b64, 1536
   %o0   = add i64 %bo, %n0
   %o1   = add i64 %bo, %n1
+  %gbo  = mul i64 %b64, 18432
+  %go0  = add i64 %gbo, %n0
+  %go1  = add i64 %gbo, %n1
 
   %po0  = getelementptr inbounds float, ptr addrspace(1) %out_io, i64 %o0
   %po1  = getelementptr inbounds float, ptr addrspace(1) %out_io, i64 %o1
-  %pg0  = getelementptr inbounds float, ptr addrspace(1) %gate_in, i64 %o0
-  %pg1  = getelementptr inbounds float, ptr addrspace(1) %gate_in, i64 %o1
+  %pg0  = getelementptr inbounds float, ptr addrspace(1) %gate_in, i64 %go0
+  %pg1  = getelementptr inbounds float, ptr addrspace(1) %gate_in, i64 %go1
   %pn0  = getelementptr inbounds float, ptr addrspace(1) %ssm_norm, i64 %n0
   %pn1  = getelementptr inbounds float, ptr addrspace(1) %ssm_norm, i64 %n1
 
@@ -1851,10 +1876,12 @@ prep:
   %q6   = extractelement <4 x float> %qb, i32 2
   %q7   = extractelement <4 x float> %qb, i32 3
 
-  %is_sp = icmp ugt i32 %n_sel, 0
-  %d_lim = add i32 %pos, %b
-  %d_cnt = add i32 %d_lim, 1
-  %cnt   = select i1 %is_sp, i32 %n_sel, i32 %d_cnt
+  %d_lim   = add i32 %pos, %b
+  %d_cnt   = add i32 %d_lim, 1
+  %has_sp  = icmp ugt i32 %n_sel, 0
+  %need_sp = icmp ugt i32 %d_cnt, %n_sel
+  %is_sp   = and i1 %has_sp, %need_sp
+  %cnt     = select i1 %is_sp, i32 %n_sel, i32 %d_cnt
   %ts64  = zext i32 %topk_stride to i64
   %tb0   = mul i64 %b64, %ts64
   br label %ploop
@@ -2366,8 +2393,8 @@ exit:
 ; 20. nano_add_w32, nano_mtp_concat_w32, nano_argmax_w32
 ; ============================================================================
 define amdgpu_kernel void @nano_add_w32(
-    ptr addrspace(1) noalias %dst,
-    ptr addrspace(1) noalias readonly %a,
+    ptr addrspace(1) %dst,
+    ptr addrspace(1) readonly %a,
     ptr addrspace(1) noalias readonly %b,
     i32 %N) #4 {
 entry:
@@ -2532,7 +2559,11 @@ fbody:
   %vk    = load float, ptr addrspace(3) %pvk,  align 4
   %v2k   = load float, ptr addrspace(3) %pv2k, align 4
   %ik    = load i32,   ptr addrspace(3) %pik,  align 4
-  %fg    = fcmp ogt float %vk, %fv
+  %fg1   = fcmp ogt float %vk, %fv
+  %feq   = fcmp oeq float %vk, %fv
+  %flt   = icmp ult i32 %ik, %fi
+  %ftie  = and i1 %feq, %flt
+  %fg    = or i1 %fg1, %ftie
   %fvn   = select i1 %fg, float %vk, float %fv
   %fin_i = select i1 %fg, i32 %ik,  i32 %fi
   %f2a   = call float @llvm.maxnum.f32(float %fv, float %v2k)
@@ -2554,6 +2585,314 @@ exit:
 }
 
 ; ============================================================================
+; 21. nano_idx_topk2048_w32 — Deterministic Zero-CPU-Sync GPU Radix Top-2048!
+;     4-pass 8-bit MSB IEEE-754 order-preserving radix threshold + 1-pass
+;     in-order ballot compaction -> 100% BIT-EXACT with select_topk_indexer_cpu
+;     (tie-break by smaller pos, strictly ascending output positions!).
+;     Grid: B * 256, WG: 256 (1.1 KiB LDS)
+; ============================================================================
+@lds_rk_hist = internal addrspace(3) global [256 x i32] undef, align 4
+@lds_rk_wgt  = internal addrspace(3) global [8 x i32] undef, align 4
+@lds_rk_weq  = internal addrspace(3) global [8 x i32] undef, align 4
+@lds_rk_meta = internal addrspace(3) global [4 x i32] undef, align 4
+
+define internal i32 @f32_to_ord_u32(float %v) alwaysinline {
+  %isnan = fcmp uno float %v, %v
+  %isz   = fcmp oeq float %v, 0.0
+  %braw  = bitcast float %v to i32
+  %b0    = select i1 %isz, i32 0, i32 %braw
+  %neg   = icmp slt i32 %b0, 0
+  %inv   = xor i32 %b0, -1
+  %pos   = xor i32 %b0, -2147483648
+  %ord   = select i1 %neg, i32 %inv, i32 %pos
+  %res   = select i1 %isnan, i32 0, i32 %ord
+  ret i32 %res
+}
+
+define amdgpu_kernel void @nano_idx_topk2048_w32(
+    ptr addrspace(1) noalias readonly %scores,
+    ptr addrspace(1) noalias writeonly %out_topk,
+    i32 %pos,
+    i32 %B,
+    i32 %n_kv) #4 {
+entry:
+  %tid   = call i32 @llvm.amdgcn.workitem.id.x()
+  %b     = call i32 @llvm.amdgcn.workgroup.id.x()
+  %ok_b  = icmp ult i32 %b, %B
+  br i1 %ok_b, label %chk_n, label %exit
+
+chk_n:
+  %pb    = add i32 %pos, %b
+  %n_val = add i32 %pb, 1
+  %do_sp = icmp ugt i32 %n_val, 2048
+  br i1 %do_sp, label %prep, label %exit
+
+prep:
+  %wave   = lshr i32 %tid, 5
+  %lane   = and i32 %tid, 31
+  %t64    = zext i32 %tid to i64
+  %w64    = zext i32 %wave to i64
+  %b64    = zext i32 %b to i64
+  %nkv64  = zext i32 %n_kv to i64
+  %sc_off = mul i64 %b64, %nkv64
+  %sc_row = getelementptr inbounds float, ptr addrspace(1) %scores, i64 %sc_off
+  %tk_off = shl i64 %b64, 11 ; b * 2048
+  %tk_row = getelementptr inbounds i32, ptr addrspace(1) %out_topk, i64 %tk_off
+  %is_t0  = icmp eq i32 %tid, 0
+  %is_l0  = icmp eq i32 %lane, 0
+  %one_l  = shl i32 1, %lane
+  %lmask  = sub i32 %one_l, 1
+  br i1 %is_t0, label %init_m, label %init_sy
+
+init_m:
+  %pm0 = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 0
+  %pm1 = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 1
+  %pm2 = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 2
+  %pm3 = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 3
+  store i32 0,    ptr addrspace(3) %pm0, align 4
+  store i32 2048, ptr addrspace(3) %pm1, align 4
+  store i32 0,    ptr addrspace(3) %pm2, align 4
+  store i32 0,    ptr addrspace(3) %pm3, align 4
+  br label %init_sy
+
+init_sy:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  br label %rpass
+
+rpass:
+  %pass  = phi i32 [ 0, %init_sy ], [ %pass_n, %rpass_end ]
+  %pcond = icmp ult i32 %pass, 4
+  br i1 %pcond, label %rp_zero, label %compact_prep
+
+rp_zero:
+  %phz = getelementptr inbounds [256 x i32], ptr addrspace(3) @lds_rk_hist, i64 0, i64 %t64
+  store i32 0, ptr addrspace(3) %phz, align 4
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+
+  %pmp   = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 0
+  %pfx   = load i32, ptr addrspace(3) %pmp, align 4
+  %p8    = shl i32 %pass, 3
+  %shift = sub i32 24, %p8
+  %isp0  = icmp eq i32 %pass, 0
+  %sh_m  = add i32 %shift, 8
+  %sh_s  = select i1 %isp0, i32 0, i32 %sh_m
+  %mraw  = shl i32 -1, %sh_s
+  %mask  = select i1 %isp0, i32 0, i32 %mraw
+  br label %hloop
+
+hloop:
+  %hi  = phi i32 [ %tid, %rp_zero ], [ %hi_n, %hnext ]
+  %hok = icmp ult i32 %hi, %n_val
+  br i1 %hok, label %hbody, label %hdone
+
+hbody:
+  %hi64 = zext i32 %hi to i64
+  %psc  = getelementptr inbounds float, ptr addrspace(1) %sc_row, i64 %hi64
+  %sv   = load float, ptr addrspace(1) %psc, align 4
+  %kv   = call i32 @f32_to_ord_u32(float %sv)
+  %km   = and i32 %kv, %mask
+  %mat  = icmp eq i32 %km, %pfx
+  br i1 %mat, label %hinc, label %hnext
+
+hinc:
+  %ks   = lshr i32 %kv, %shift
+  %bin  = and i32 %ks, 255
+  %b64i = zext i32 %bin to i64
+  %phb  = getelementptr inbounds [256 x i32], ptr addrspace(3) @lds_rk_hist, i64 0, i64 %b64i
+  %oldh = atomicrmw add ptr addrspace(3) %phb, i32 1 monotonic
+  br label %hnext
+
+hnext:
+  %hi_n = add i32 %hi, 256
+  br label %hloop
+
+hdone:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  br i1 %is_t0, label %scan_init, label %rpass_end
+
+scan_init:
+  %pmn0  = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 1
+  %need0 = load i32, ptr addrspace(3) %pmn0, align 4
+  br label %scan_loop
+
+scan_loop:
+  %sb   = phi i32 [ 255, %scan_init ],    [ %sb_n, %scan_dec ]
+  %need = phi i32 [ %need0, %scan_init ], [ %need_n, %scan_dec ]
+  %sb64 = zext i32 %sb to i64
+  %phsb = getelementptr inbounds [256 x i32], ptr addrspace(3) @lds_rk_hist, i64 0, i64 %sb64
+  %cnt  = load i32, ptr addrspace(3) %phsb, align 4
+  %hit  = icmp uge i32 %cnt, %need
+  br i1 %hit, label %scan_found, label %scan_dec
+
+scan_dec:
+  %need_n = sub i32 %need, %cnt
+  %sb_n   = sub i32 %sb, 1
+  %sb_ok  = icmp ne i32 %sb, 0
+  br i1 %sb_ok, label %scan_loop, label %scan_found
+
+scan_found:
+  %sb_sh  = shl i32 %sb, %shift
+  %pfx_n  = or i32 %pfx, %sb_sh
+  %pmp_w  = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 0
+  %pmn_w  = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 1
+  store i32 %pfx_n, ptr addrspace(3) %pmp_w, align 4
+  store i32 %need,  ptr addrspace(3) %pmn_w, align 4
+  br label %rpass_end
+
+rpass_end:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %pass_n = add i32 %pass, 1
+  br label %rpass
+
+compact_prep:
+  %pm_th   = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 0
+  %pm_neq  = getelementptr inbounds [4 x i32], ptr addrspace(3) @lds_rk_meta, i64 0, i64 1
+  %thresh  = load i32, ptr addrspace(3) %pm_th,  align 4
+  %need_eq = load i32, ptr addrspace(3) %pm_neq, align 4
+  br label %cloop
+
+cloop:
+  %base   = phi i32 [ 0, %compact_prep ], [ %base_n, %cnext ]
+  %out_c  = phi i32 [ 0, %compact_prep ], [ %out_cn, %cnext ]
+  %eq_tk  = phi i32 [ 0, %compact_prep ], [ %eq_tkn, %cnext ]
+  %c_more = icmp ult i32 %base, %n_val
+  %c_need = icmp ult i32 %out_c, 2048
+  %c_go   = and i1 %c_more, %c_need
+  br i1 %c_go, label %cbody, label %exit
+
+cbody:
+  %idx    = add i32 %base, %tid
+  %in_v   = icmp ult i32 %idx, %n_val
+  br i1 %in_v, label %cld, label %cmerge
+
+cld:
+  %idx64 = zext i32 %idx to i64
+  %pscc  = getelementptr inbounds float, ptr addrspace(1) %sc_row, i64 %idx64
+  %svc   = load float, ptr addrspace(1) %pscc, align 4
+  %kvc   = call i32 @f32_to_ord_u32(float %svc)
+  %gt_v  = icmp ugt i32 %kvc, %thresh
+  %eq_v  = icmp eq  i32 %kvc, %thresh
+  br label %cmerge
+
+cmerge:
+  %is_gt  = phi i1 [ %gt_v, %cld ], [ false, %cbody ]
+  %is_eq  = phi i1 [ %eq_v, %cld ], [ false, %cbody ]
+  %eq_m   = call i32 @llvm.amdgcn.ballot.i32(i1 %is_eq)
+  %eq_wc  = call i32 @llvm.ctpop.i32(i32 %eq_m)
+  %eq_lm  = and i32 %eq_m, %lmask
+  %eq_inw = call i32 @llvm.ctpop.i32(i32 %eq_lm)
+  br i1 %is_l0, label %st_weq, label %sy_weq
+
+st_weq:
+  %pweq = getelementptr inbounds [8 x i32], ptr addrspace(3) @lds_rk_weq, i64 0, i64 %w64
+  store i32 %eq_wc, ptr addrspace(3) %pweq, align 4
+  br label %sy_weq
+
+sy_weq:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  br label %eq_scan
+
+eq_scan:
+  %ew  = phi i32 [ 0, %sy_weq ], [ %ew_n, %eq_scan_b ]
+  %epo = phi i32 [ 0, %sy_weq ], [ %epo_n, %eq_scan_b ]
+  %eto = phi i32 [ 0, %sy_weq ], [ %eto_n, %eq_scan_b ]
+  %ewc = icmp ult i32 %ew, 8
+  br i1 %ewc, label %eq_scan_b, label %eq_done
+
+eq_scan_b:
+  %ew64  = zext i32 %ew to i64
+  %pews  = getelementptr inbounds [8 x i32], ptr addrspace(3) @lds_rk_weq, i64 0, i64 %ew64
+  %ewv   = load i32, ptr addrspace(3) %pews, align 4
+  %ew_lt = icmp ult i32 %ew, %wave
+  %ep_a  = add i32 %epo, %ewv
+  %epo_n = select i1 %ew_lt, i32 %ep_a, i32 %epo
+  %eto_n = add i32 %eto, %ewv
+  %ew_n  = add i32 %ew, 1
+  br label %eq_scan
+
+eq_done:
+  %eq_rk0 = add i32 %eq_tk, %epo
+  %eq_rk  = add i32 %eq_rk0, %eq_inw
+  %ok_eq  = icmp ult i32 %eq_rk, %need_eq
+  %tk_eq  = and i1 %is_eq, %ok_eq
+  %take   = or i1 %is_gt, %tk_eq
+
+  %tk_m   = call i32 @llvm.amdgcn.ballot.i32(i1 %take)
+  %tk_wc  = call i32 @llvm.ctpop.i32(i32 %tk_m)
+  %tk_lm  = and i32 %tk_m, %lmask
+  %tk_inw = call i32 @llvm.ctpop.i32(i32 %tk_lm)
+  br i1 %is_l0, label %st_wtk, label %sy_wtk
+
+st_wtk:
+  %pwtk = getelementptr inbounds [8 x i32], ptr addrspace(3) @lds_rk_wgt, i64 0, i64 %w64
+  store i32 %tk_wc, ptr addrspace(3) %pwtk, align 4
+  br label %sy_wtk
+
+sy_wtk:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  br label %tk_scan
+
+tk_scan:
+  %tw  = phi i32 [ 0, %sy_wtk ], [ %tw_n, %tk_scan_b ]
+  %tpo = phi i32 [ 0, %sy_wtk ], [ %tpo_n, %tk_scan_b ]
+  %tto = phi i32 [ 0, %sy_wtk ], [ %tto_n, %tk_scan_b ]
+  %twc = icmp ult i32 %tw, 8
+  br i1 %twc, label %tk_scan_b, label %tk_done
+
+tk_scan_b:
+  %tw64  = zext i32 %tw to i64
+  %ptws  = getelementptr inbounds [8 x i32], ptr addrspace(3) @lds_rk_wgt, i64 0, i64 %tw64
+  %twv   = load i32, ptr addrspace(3) %ptws, align 4
+  %tw_lt = icmp ult i32 %tw, %wave
+  %tp_a  = add i32 %tpo, %twv
+  %tpo_n = select i1 %tw_lt, i32 %tp_a, i32 %tpo
+  %tto_n = add i32 %tto, %twv
+  %tw_n  = add i32 %tw, 1
+  br label %tk_scan
+
+tk_done:
+  br i1 %take, label %tk_wr, label %cnext
+
+tk_wr:
+  %dst0   = add i32 %out_c, %tpo
+  %dst    = add i32 %dst0, %tk_inw
+  %dst_ok = icmp ult i32 %dst, 2048
+  br i1 %dst_ok, label %tk_st, label %cnext
+
+tk_st:
+  %dst64 = zext i32 %dst to i64
+  %pdst  = getelementptr inbounds i32, ptr addrspace(1) %tk_row, i64 %dst64
+  store i32 %idx, ptr addrspace(1) %pdst, align 4
+  br label %cnext
+
+cnext:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %out_cn = add i32 %out_c, %tto
+  %eq_tka = add i32 %eq_tk, %eto
+  %eq_ov  = icmp ugt i32 %eq_tka, %need_eq
+  %eq_tkn = select i1 %eq_ov, i32 %need_eq, i32 %eq_tka
+  %base_n = add i32 %base, 256
+  br label %cloop
+
+exit:
+  ret void
+}
+
+; ============================================================================
 ; Intrinsic Declarations & Attributes
 ; ============================================================================
 declare i32   @llvm.amdgcn.workitem.id.x() #2
@@ -2562,6 +2901,8 @@ declare i32   @llvm.amdgcn.ds.swizzle(i32, i32) #2
 declare i32   @llvm.amdgcn.permlanex16(i32, i32, i32, i32, i1, i1) #2
 declare i32   @llvm.amdgcn.perm(i32, i32, i32) #2
 declare i32   @llvm.amdgcn.sudot4(i1, i32, i1, i32, i32, i1) #2
+declare i32   @llvm.amdgcn.ballot.i32(i1) #2
+declare i32   @llvm.ctpop.i32(i32) #2
 declare float @llvm.amdgcn.rcp.f32(float) #2
 declare void  @llvm.amdgcn.s.barrier()
 declare float @llvm.fma.f32(float, float, float) #2

@@ -8,7 +8,7 @@
 
 Run a 763B model on an AMD Strix Halo mini PC. Connect a second one with a single USB4 cable and DeepSeek-V4.1-Flash reaches **87.4 tokens per second** on our C23 refactoring benchmark.
 
-`jaikooo` runs Qwen4-35B-A3B and Inkling 2 Mini. `jaikooo-braid` runs DeepSeek-V4.1-Flash across one or two machines. `jaikooo-nano` runs Mistral 5 Nano (NemoChonk-95B-A7B-Preview-MXFP4) in a standalone 111 KiB binary. Inference runs natively on Linux in C23 with hand-tuned `gfx1151` GPU kernels over AMD's HSA runtime. No Docker or PyTorch required.
+`jaikooo` runs Qwen4-35B-A3B and Inkling 2 Mini. `jaikooo-braid` runs DeepSeek-V4.1-Flash across one or two machines. `jaikooo-nano` runs Mistral 5 Nano (NemoChonk-95B-A7B-Preview-MXFP4) in a standalone 143 KiB binary. Inference runs natively on Linux in C23 with hand-tuned `gfx1151` GPU kernels over AMD's HSA runtime. No Docker or PyTorch required.
 
 Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
@@ -23,7 +23,7 @@ Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
 ## Highlights
 
-- **Compact Linux binaries:** `jaikooo` is 359 KiB (`libjaikooo.so` is 290.5 KiB), `jaikooo-braid` is 480 KiB, and `jaikooo-nano` is 111 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
+- **Compact Linux binaries:** `jaikooo` is 359 KiB (`libjaikooo.so` is 290.5 KiB), `jaikooo-braid` is 480 KiB, and `jaikooo-nano` is 143 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
 - **Two-machine 763B MoE over one cable:** `jaikooo-braid` runs DeepSeek-V4.1-Flash-1214 directly from stock GGUFs at 37.0 tok/s on one Strix Halo, or 47.3–87.4 tok/s decode and 928.8–952.3 pp/s prefill across two machines over a single 80 Gbps USB4 cable on a stock Linux kernel, with 4-slot continuous batching.
 - **Higher precision and efficiency on single-node models:** On Qwen4-35B-A3B, `jaikooo` preserves lossless Q8_0 dense weights, passes executable coding tests where lower-precision `UD-Q4_K_XL` fails, and returns the first warm token sooner at lower power than `gufo`. On Inkling 2 Mini, `jaikooo` uses 235 MiB of host RAM and completes our 10-turn agentic suite 1.38× faster.
 - **4 GiB BIOS VRAM reservation:** A 4 GiB BIOS carve-out lets the GPU use up to 115.5 GiB of shared GTT memory on 128 GB machines, fitting up to 1M context (`--kv-q4`) in 23.66 GiB UMA with zero KV spill.
@@ -126,18 +126,19 @@ jaikooo-braid serve ~/models/deepseek-v4.1-flash-1214 \
 
 ### 4. Run Mistral 5 Nano (95B MoE) with `jaikooo-nano`
 
-`jaikooo-nano` is a standalone **111 KiB** binary with 34 zero-spill `gfx1151` Wave32 kernels covering Mistral 5 Nano's 3-stream Wide Residual (mHC), 32 Gated Delta Product (`num_householder=3`) layers, 8 Sparse Lightning Indexer attention layers, 28 512-expert MXFP4 MoE layers, built-in 3-token MTP + PLU speculative decoding, and an OpenAI-compatible HTTP/SSE server.
+`jaikooo-nano` is a standalone **143 KiB** binary with 38 zero-spill `gfx1151` Wave32 kernels covering Mistral 5 Nano's 3-stream Wide Residual (mHC), 32 Gated Delta Product (`num_householder=3`) layers with zero-snapshot ping-pong replay, 8 Sparse Lightning Indexer attention layers with zero-CPU-sync GPU radix Top-2048 selection, 28 512-expert MXFP4 MoE layers (128-bit fused `up -> softcap_relu_sqr -> Q8_32`), 32K active-session MTP + O(1) hash suffix/substitution speculative decoding, and a production OpenAI-compatible HTTP/SSE server with rolling host-RAM prefix checkpoint caching and raw token-ID `[THINK]`/`[TOOL_CALLS]`/`[ARGS]` streaming.
+
+Defaults to **100% lossless `--trunk q8`** (proven **90.0% vs 69.5%** on 64K autonomous multi-file coding benchmarks); pass `--trunk i4-all` for opt-in turbo mode.
 
 ```bash
-# Run the full benchmark suite (--trunk i4-all for max speed, or --trunk q8 for lossless 8-bit trunk)
+# Run the full benchmark suite (defaults to lossless --trunk q8; add --trunk i4-all for opt-in turbo)
 jaikooo-nano suite -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --mtp ~/models/mistral5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --trunk i4-all --long
+  --mtp ~/models/mistral5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --long
 
-# Start the OpenAI-compatible HTTP/SSE server
+# Start the OpenAI-compatible HTTP/SSE server (64K context + rolling prefix checkpoint cache)
 jaikooo-nano serve -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --mtp ~/models/mistral5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --trunk i4-all --port 11436 --ctx 32768
+  --port 11436 --ctx 65536
 ```
 
 ## Benchmarks
@@ -146,12 +147,13 @@ jaikooo-nano serve -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP
 
 Measured on a single AMD Strix Halo (`gfx1151`, 128 GB unified RAM, `temperature=0`, realistic diverged multi-user prompts for `S=4`/`S=8`):
 
-| Mode | Binary Size | Raw S=1 (No Spec) | S=1 Prose / Code / Table / Edit (MTP+PLU) | Prefill `pp512` / `3.2k` / `30.6k` | Concurrent `S=4` / `S=8` | Efficiency (`tok/J`) |
+| Mode | Binary Size | Raw S=1 (No Spec) | S=1 Prose / Code / Table / Edit / Repo-Edit (MTP+PLU) | 30.6K Context (`GPU Top-2K`) | Concurrent `S=4` / `S=8` | 64K Long-Horizon Coding (Pi 3-Repo Mean) |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: |
-| **`jaikooo-nano` (`--trunk i4-all`)** | **110.7 KiB** | **44.72 tok/s** | **53.09** / **62.68** / **68.36** / **74.43 tok/s** | **888.6** / **907.1** / **708.6 pp/s** | **104.33** / **133.84 tok/s** | **0.57** (S=1) / **1.48** (S=8) |
-| **`jaikooo-nano` (`--trunk q8`, lossless)** | **110.7 KiB** | 30.94 tok/s | 41.56 / 48.30 / 59.78 / 65.90 tok/s | 670.7 / 672.7 / 556.7 pp/s | 86.39 / 125.07 tok/s | 0.41 (S=1) / 1.13 (S=8) |
+| **`jaikooo-nano` (`--trunk q8`, default lossless)** | **143 KiB** | 31.6 tok/s | 45.5 / 51.3 / 70.1 / **109.0** / **124.5 tok/s** | **131.8 tok/s** (`531 pp/s`) | 93.4 / **149.7 tok/s** | **90.0%** (`39/42`, `19` tool errs) |
+| **`jaikooo-nano` (`--trunk i4-all`, opt-in turbo)** | **143 KiB** | **47.2 tok/s** | **55.6** / **67.7** / **81.8** / **108.2** / **137.6 tok/s** | **135.9 tok/s** (`813 pp/s`) | **116.3** / **149.2 tok/s** | 69.5% (`29/42`, `55` tool errs) |
 
-Lossless `--trunk q8` matches `llama.cpp` Top-5 oracle logits and passes exact 64-token greedy hash equivalence (`spec_off == spec_on`).
+- **Exact parity**: Both modes pass exact 64-token greedy hash equivalence (`spec_off == spec_on`) and exact `pos=2048` sparse-indexer boundary parity; lossless `--trunk q8` matches `llama.cpp` Top-5 oracle logits.
+- **64K Long-Horizon Coding A/B (`--ctx 65536`)**: Lossless `--trunk q8` scored **100.0% (`18/18`)** on `ledgerkv` (`421s`, `76.7 tok/s`, `AL=4.24`, `41.7K` ctx), **100.0% (`14/14`)** on `taskdag`, **70.0% (`7/10`)** on `authproxy`, **100.0% F1** on `review:strata`, and **12/12 PASS** on `bench_agentic.py` (`122.0 tok/s` on `T2_fix_alpha`) with zero malformed tool calls and zero KV drops. Because 4-bit trunk quantization (`i4-all`) dropped `ledgerkv` to 48.6% and nearly tripled tool-call errors (`55` vs `19`), `v2.13.0` defaults to lossless `--trunk q8` while keeping `--trunk i4-all` opt-in.
 
 ### DeepSeek-V4.1-Flash-1214 (763B MoE)
 

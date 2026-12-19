@@ -2264,7 +2264,8 @@ bloop:
 
 knext:
   %sum   = call float @w32_sum(float %acc_n)
-  %tot_n = call float @llvm.fma.f32(float %ew, float %sum, float %tot)
+  %wsum  = fmul float %ew, %sum
+  %tot_n = fadd float %tot, %wsum
   %ks_n  = add i32 %ks, 1
   br label %kloop
 
@@ -3092,6 +3093,1531 @@ w7s:
 g_next:
   %goff_n = add i32 %goff, 32
   br label %g_outer
+
+exit:
+  ret void
+}
+
+; ============================================================================
+; T14. nano_relu_sqr_fwht128_q8_w32 — Fused relu_sqr(x) + FWHT-128 + Q8_128!
+;      Eliminates 32 k_relu dispatches + 11.4 MB d_ff_h R/W at B=8!
+;      Grid: total_blks * 32, WG: 32
+; ============================================================================
+define amdgpu_kernel void @nano_relu_sqr_fwht128_q8_w32(
+    ptr addrspace(1) noalias readonly %in_x,
+    ptr addrspace(1) noalias readonly %su_f16,
+    ptr addrspace(1) noalias writeonly %out_i8,
+    ptr addrspace(1) noalias writeonly %out_sc,
+    ptr addrspace(1) noalias writeonly %out_sum8,
+    i32 %blks_per_tok,
+    i32 %total_blks) #1 {
+entry:
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %gblk = call i32 @llvm.amdgcn.workgroup.id.x()
+  %ok   = icmp ult i32 %gblk, %total_blks
+  br i1 %ok, label %work, label %exit
+
+work:
+  %b_in_tok = urem i32 %gblk, %blks_per_tok
+  %gblk64   = zext i32 %gblk to i64
+  %bt64     = zext i32 %b_in_tok to i64
+  %l4       = shl i32 %lane, 2
+  %l4_64    = zext i32 %l4 to i64
+
+  %xoff0 = shl i64 %gblk64, 7
+  %xoff  = add i64 %xoff0, %l4_64
+  %px    = getelementptr inbounds float, ptr addrspace(1) %in_x, i64 %xoff
+  %xv    = load <4 x float>, ptr addrspace(1) %px, align 16
+  %x0r   = extractelement <4 x float> %xv, i32 0
+  %x1r   = extractelement <4 x float> %xv, i32 1
+  %x2r   = extractelement <4 x float> %xv, i32 2
+  %x3r   = extractelement <4 x float> %xv, i32 3
+  %r0    = call float @softcap_relu_sqr(float %x0r)
+  %r1    = call float @softcap_relu_sqr(float %x1r)
+  %r2    = call float @softcap_relu_sqr(float %x2r)
+  %r3    = call float @softcap_relu_sqr(float %x3r)
+
+  %soff0 = shl i64 %bt64, 7
+  %soff  = add i64 %soff0, %l4_64
+  %ps    = getelementptr inbounds half, ptr addrspace(1) %su_f16, i64 %soff
+  %sh4   = load <4 x half>, ptr addrspace(1) %ps, align 8
+  %sf4   = fpext <4 x half> %sh4 to <4 x float>
+  %s0f   = extractelement <4 x float> %sf4, i32 0
+  %s1f   = extractelement <4 x float> %sf4, i32 1
+  %s2f   = extractelement <4 x float> %sf4, i32 2
+  %s3f   = extractelement <4 x float> %sf4, i32 3
+  %a0    = fmul float %r0, %s0f
+  %a1    = fmul float %r1, %s1f
+  %a2    = fmul float %r2, %s2f
+  %a3    = fmul float %r3, %s3f
+
+  %b0 = fadd float %a0, %a1
+  %b1 = fsub float %a0, %a1
+  %b2 = fadd float %a2, %a3
+  %b3 = fsub float %a2, %a3
+  %c0 = fadd float %b0, %b2
+  %c1 = fadd float %b1, %b3
+  %c2 = fsub float %b0, %b2
+  %c3 = fsub float %b1, %b3
+
+  %t0 = and i32 %lane, 1
+  %n0 = icmp ne i32 %t0, 0
+  %p00 = call float @w32_xor(float %c0, i32 1055)
+  %p01 = call float @w32_xor(float %c1, i32 1055)
+  %p02 = call float @w32_xor(float %c2, i32 1055)
+  %p03 = call float @w32_xor(float %c3, i32 1055)
+  %d0a = fadd float %c0, %p00
+  %d0s = fsub float %p00, %c0
+  %d0  = select i1 %n0, float %d0s, float %d0a
+  %d1a = fadd float %c1, %p01
+  %d1s = fsub float %p01, %c1
+  %d1  = select i1 %n0, float %d1s, float %d1a
+  %d2a = fadd float %c2, %p02
+  %d2s = fsub float %p02, %c2
+  %d2  = select i1 %n0, float %d2s, float %d2a
+  %d3a = fadd float %c3, %p03
+  %d3s = fsub float %p03, %c3
+  %d3  = select i1 %n0, float %d3s, float %d3a
+
+  %t1 = and i32 %lane, 2
+  %n1 = icmp ne i32 %t1, 0
+  %p10 = call float @w32_xor(float %d0, i32 2079)
+  %p11 = call float @w32_xor(float %d1, i32 2079)
+  %p12 = call float @w32_xor(float %d2, i32 2079)
+  %p13 = call float @w32_xor(float %d3, i32 2079)
+  %e0a = fadd float %d0, %p10
+  %e0s = fsub float %p10, %d0
+  %e0  = select i1 %n1, float %e0s, float %e0a
+  %e1a = fadd float %d1, %p11
+  %e1s = fsub float %p11, %d1
+  %e1  = select i1 %n1, float %e1s, float %e1a
+  %e2a = fadd float %d2, %p12
+  %e2s = fsub float %p12, %d2
+  %e2  = select i1 %n1, float %e2s, float %e2a
+  %e3a = fadd float %d3, %p13
+  %e3s = fsub float %p13, %d3
+  %e3  = select i1 %n1, float %e3s, float %e3a
+
+  %t2 = and i32 %lane, 4
+  %n2 = icmp ne i32 %t2, 0
+  %p20 = call float @w32_xor(float %e0, i32 4127)
+  %p21 = call float @w32_xor(float %e1, i32 4127)
+  %p22 = call float @w32_xor(float %e2, i32 4127)
+  %p23 = call float @w32_xor(float %e3, i32 4127)
+  %f0a = fadd float %e0, %p20
+  %f0s = fsub float %p20, %e0
+  %f0  = select i1 %n2, float %f0s, float %f0a
+  %f1a = fadd float %e1, %p21
+  %f1s = fsub float %p21, %e1
+  %f1  = select i1 %n2, float %f1s, float %f1a
+  %f2a = fadd float %e2, %p22
+  %f2s = fsub float %p22, %e2
+  %f2  = select i1 %n2, float %f2s, float %f2a
+  %f3a = fadd float %e3, %p23
+  %f3s = fsub float %p23, %e3
+  %f3  = select i1 %n2, float %f3s, float %f3a
+
+  %t3 = and i32 %lane, 8
+  %n3 = icmp ne i32 %t3, 0
+  %p30 = call float @w32_xor(float %f0, i32 8223)
+  %p31 = call float @w32_xor(float %f1, i32 8223)
+  %p32 = call float @w32_xor(float %f2, i32 8223)
+  %p33 = call float @w32_xor(float %f3, i32 8223)
+  %g0a = fadd float %f0, %p30
+  %g0s = fsub float %p30, %f0
+  %g0  = select i1 %n3, float %g0s, float %g0a
+  %g1a = fadd float %f1, %p31
+  %g1s = fsub float %p31, %f1
+  %g1  = select i1 %n3, float %g1s, float %g1a
+  %g2a = fadd float %f2, %p32
+  %g2s = fsub float %p32, %f2
+  %g2  = select i1 %n3, float %g2s, float %g2a
+  %g3a = fadd float %f3, %p33
+  %g3s = fsub float %p33, %f3
+  %g3  = select i1 %n3, float %g3s, float %g3a
+
+  %t4 = and i32 %lane, 16
+  %n4 = icmp ne i32 %t4, 0
+  %p40 = call float @w32_xor16(float %g0)
+  %p41 = call float @w32_xor16(float %g1)
+  %p42 = call float @w32_xor16(float %g2)
+  %p43 = call float @w32_xor16(float %g3)
+  %h0a = fadd float %g0, %p40
+  %h0s = fsub float %p40, %g0
+  %h0r = select i1 %n4, float %h0s, float %h0a
+  %h1a = fadd float %g1, %p41
+  %h1s = fsub float %p41, %g1
+  %h1r = select i1 %n4, float %h1s, float %h1a
+  %h2a = fadd float %g2, %p42
+  %h2s = fsub float %p42, %g2
+  %h2r = select i1 %n4, float %h2s, float %h2a
+  %h3a = fadd float %g3, %p43
+  %h3s = fsub float %p43, %g3
+  %h3r = select i1 %n4, float %h3s, float %h3a
+
+  %y0 = fmul float %h0r, 0x3FB6A09E60000000
+  %y1 = fmul float %h1r, 0x3FB6A09E60000000
+  %y2 = fmul float %h2r, 0x3FB6A09E60000000
+  %y3 = fmul float %h3r, 0x3FB6A09E60000000
+
+  %ay0 = call float @llvm.fabs.f32(float %y0)
+  %ay1 = call float @llvm.fabs.f32(float %y1)
+  %ay2 = call float @llvm.fabs.f32(float %y2)
+  %ay3 = call float @llvm.fabs.f32(float %y3)
+  %m01 = call float @llvm.maxnum.f32(float %ay0, float %ay1)
+  %m23 = call float @llvm.maxnum.f32(float %ay2, float %ay3)
+  %ml  = call float @llvm.maxnum.f32(float %m01, float %m23)
+  %amax = call float @w32_max(float %ml)
+
+  %sc   = fmul float %amax, 0x3F80204080000000
+  %nz   = fcmp ogt float %amax, 0.0
+  %rcp  = call float @llvm.amdgcn.rcp.f32(float %amax)
+  %inv0 = fmul float 127.0, %rcp
+  %inv  = select i1 %nz, float %inv0, float 0.0
+
+  %yf0 = fmul float %y0, %inv
+  %yf1 = fmul float %y1, %inv
+  %yf2 = fmul float %y2, %inv
+  %yf3 = fmul float %y3, %inv
+  %qr0 = call float @llvm.rint.f32(float %yf0)
+  %qr1 = call float @llvm.rint.f32(float %yf1)
+  %qr2 = call float @llvm.rint.f32(float %yf2)
+  %qr3 = call float @llvm.rint.f32(float %yf3)
+  %qc0a = call float @llvm.maxnum.f32(float %qr0, float -127.0)
+  %qc0  = call float @llvm.minnum.f32(float %qc0a, float 127.0)
+  %qc1a = call float @llvm.maxnum.f32(float %qr1, float -127.0)
+  %qc1  = call float @llvm.minnum.f32(float %qc1a, float 127.0)
+  %qc2a = call float @llvm.maxnum.f32(float %qr2, float -127.0)
+  %qc2  = call float @llvm.minnum.f32(float %qc2a, float 127.0)
+  %qc3a = call float @llvm.maxnum.f32(float %qr3, float -127.0)
+  %qc3  = call float @llvm.minnum.f32(float %qc3a, float 127.0)
+  %qi0 = fptosi float %qc0 to i32
+  %qi1 = fptosi float %qc1 to i32
+  %qi2 = fptosi float %qc2 to i32
+  %qi3 = fptosi float %qc3 to i32
+
+  %b0m = and i32 %qi0, 255
+  %b1m = and i32 %qi1, 255
+  %b2m = and i32 %qi2, 255
+  %b3m = and i32 %qi3, 255
+  %b1s = shl i32 %b1m, 8
+  %b2s = shl i32 %b2m, 16
+  %b3s = shl i32 %b3m, 24
+  %pk01 = or i32 %b0m, %b1s
+  %pk23 = or i32 %b2s, %b3s
+  %pk   = or i32 %pk01, %pk23
+  %pi8 = getelementptr inbounds i8, ptr addrspace(1) %out_i8, i64 %xoff
+  store i32 %pk, ptr addrspace(1) %pi8, align 4
+
+  %s01 = add i32 %qi0, %qi1
+  %s23 = add i32 %qi2, %qi3
+  %sl  = add i32 %s01, %s23
+  %sg  = call i32 @w32_sum_i32(i32 %sl)
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %st_meta, label %exit
+
+st_meta:
+  %psc = getelementptr inbounds float, ptr addrspace(1) %out_sc, i64 %gblk64
+  store float %sc, ptr addrspace(1) %psc, align 4
+  %sgf = sitofp i32 %sg to float
+  %sm8 = fmul float %sgf, 8.0
+  %psm = getelementptr inbounds float, ptr addrspace(1) %out_sum8, i64 %gblk64
+  store float %sm8, ptr addrspace(1) %psm, align 4
+  br label %exit
+
+exit:
+  ret void
+}
+
+; ============================================================================
+; T15. 128-bit MXFP4 Block-32 Helper + Fused up_exps->Q8_32 + 128-bit down_exps!
+;      1x global_load_b128 (W_qs) + 1x i8 (W_e) + 2x global_load_b128 (x_i8) +
+;      8x chained v_dot4_i32_i8 into 1 i32 -> 4x fewer scale loads & FP ops!
+; ============================================================================
+@lds_up_q32 = internal addrspace(3) global [4 x [32 x float]] undef, align 16
+
+define internal float @mxfp4_dot_blk32(
+    i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3,
+    i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3,
+    float %d0, ptr addrspace(1) %xi_row, ptr addrspace(1) %xs_row,
+    i64 %bi64, float %acc) alwaysinline {
+  %k0  = shl i64 %bi64, 5
+  %pxl = getelementptr inbounds i8, ptr addrspace(1) %xi_row, i64 %k0
+  %pxh = getelementptr inbounds i8, ptr addrspace(1) %pxl, i64 16
+  %xl  = load <4 x i32>, ptr addrspace(1) %pxl, align 16
+  %xh  = load <4 x i32>, ptr addrspace(1) %pxh, align 16
+  %xl0 = extractelement <4 x i32> %xl, i32 0
+  %xl1 = extractelement <4 x i32> %xl, i32 1
+  %xl2 = extractelement <4 x i32> %xl, i32 2
+  %xl3 = extractelement <4 x i32> %xl, i32 3
+  %xh0 = extractelement <4 x i32> %xh, i32 0
+  %xh1 = extractelement <4 x i32> %xh, i32 1
+  %xh2 = extractelement <4 x i32> %xh, i32 2
+  %xh3 = extractelement <4 x i32> %xh, i32 3
+
+  %s0  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wl0, i1 true, i32 %xl0, i32 0,   i1 false)
+  %s1  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wl1, i1 true, i32 %xl1, i32 %s0, i1 false)
+  %s2  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wl2, i1 true, i32 %xl2, i32 %s1, i1 false)
+  %s3  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wl3, i1 true, i32 %xl3, i32 %s2, i1 false)
+  %s4  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wh0, i1 true, i32 %xh0, i32 %s3, i1 false)
+  %s5  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wh1, i1 true, i32 %xh1, i32 %s4, i1 false)
+  %s6  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wh2, i1 true, i32 %xh2, i32 %s5, i1 false)
+  %s7  = call i32 @llvm.amdgcn.sudot4(i1 true, i32 %wh3, i1 true, i32 %xh3, i32 %s6, i1 false)
+
+  %df  = sitofp i32 %s7 to float
+  %ps  = getelementptr inbounds float, ptr addrspace(1) %xs_row, i64 %bi64
+  %xs  = load float, ptr addrspace(1) %ps, align 4
+  %sc  = fmul float %d0, %xs
+  %r   = call float @llvm.fma.f32(float %df, float %sc, float %acc)
+  ret float %r
+}
+
+define internal float @sub4_sum(float %v) alwaysinline {
+  %s1 = call float @w32_xor(float %v, i32 1055)
+  %v1 = fadd float %v, %s1
+  %s2 = call float @w32_xor(float %v1, i32 2079)
+  %v2 = fadd float %v1, %s2
+  ret float %v2
+}
+
+; ============================================================================
+; T16. nano_moe_mxfp4_b1_up_q8_w32 — B=1 128-bit MXFP4 up_exps + Fused Q8_32!
+;      32 rows/WG (4 waves x 8 rows/wave, 4 lanes/row x 6 blocks of 16B = 384B).
+;      Fuses softcap_relu_sqr + Q8_32 quant directly into h_i8/h_sc (0 d_moe_h traffic!).
+;      Grid: (10 * 128) * 128, WG: 128
+; ============================================================================
+define amdgpu_kernel void @nano_moe_mxfp4_b1_up_q8_w32(
+    ptr addrspace(1) noalias readonly %W_qs,
+    ptr addrspace(1) noalias readonly %W_e,
+    ptr addrspace(1) noalias readonly %x_i8,
+    ptr addrspace(1) noalias readonly %x_sc,
+    ptr addrspace(1) noalias readonly %eids,
+    ptr addrspace(1) noalias writeonly %out_hi8,
+    ptr addrspace(1) noalias writeonly %out_hsc) #0 {
+entry:
+  %tid   = call i32 @llvm.amdgcn.workitem.id.x()
+  %gid   = call i32 @llvm.amdgcn.workgroup.id.x()
+  %wave  = lshr i32 %tid, 5
+  %lane  = and i32 %tid, 31
+  %rg    = and i32 %gid, 127
+  %ks    = lshr i32 %gid, 7
+  %ok    = icmp ult i32 %ks, 10
+  br i1 %ok, label %prep, label %exit
+
+prep:
+  %rw_in = lshr i32 %lane, 2
+  %sub   = and i32 %lane, 3
+  %w8    = shl i32 %wave, 3
+  %r32   = add i32 %w8, %rw_in
+  %rg32  = shl i32 %rg, 5
+  %row   = add i32 %rg32, %r32
+  %ks64  = zext i32 %ks to i64
+  %row64 = zext i32 %row to i64
+  %rg64  = zext i32 %rg to i64
+  %peid  = getelementptr inbounds i32, ptr addrspace(1) %eids, i64 %ks64
+  %eid   = load i32, ptr addrspace(1) %peid, align 4
+  %eid64 = zext i32 %eid to i64
+  %qeoff = mul i64 %eid64, 1572864
+  %qroff = mul i64 %row64, 384
+  %qoff  = add i64 %qeoff, %qroff
+  %wq_r  = getelementptr inbounds i8, ptr addrspace(1) %W_qs, i64 %qoff
+  %eeoff = mul i64 %eid64, 98304
+  %eroff = mul i64 %row64, 24
+  %eoff  = add i64 %eeoff, %eroff
+  %we_r  = getelementptr inbounds i8, ptr addrspace(1) %W_e, i64 %eoff
+  br label %loop
+
+loop:
+  %bi  = phi i32   [ %sub, %prep ], [ %bi_n, %loop ]
+  %acc = phi float [ 0.0, %prep ],  [ %acc_n, %loop ]
+  %bi64 = zext i32 %bi to i64
+  %pe   = getelementptr inbounds i8, ptr addrspace(1) %we_r, i64 %bi64
+  %eb   = load i8, ptr addrspace(1) %pe, align 1
+  %d0   = call float @e8m0_to_f32(i8 %eb)
+  %bo16 = shl i64 %bi64, 4
+  %pq   = getelementptr inbounds i8, ptr addrspace(1) %wq_r, i64 %bo16
+  %qv   = load <4 x i32>, ptr addrspace(1) %pq, align 16
+  %q0   = extractelement <4 x i32> %qv, i32 0
+  %q1   = extractelement <4 x i32> %qv, i32 1
+  %q2   = extractelement <4 x i32> %qv, i32 2
+  %q3   = extractelement <4 x i32> %qv, i32 3
+  %l0   = and i32 %q0, 252645135
+  %l1   = and i32 %q1, 252645135
+  %l2   = and i32 %q2, 252645135
+  %l3   = and i32 %q3, 252645135
+  %h0s  = lshr i32 %q0, 4
+  %h1s  = lshr i32 %q1, 4
+  %h2s  = lshr i32 %q2, 4
+  %h3s  = lshr i32 %q3, 4
+  %h0   = and i32 %h0s, 252645135
+  %h1   = and i32 %h1s, 252645135
+  %h2   = and i32 %h2s, 252645135
+  %h3   = and i32 %h3s, 252645135
+  %wl0  = call i32 @mxfp4_unpack4_i8(i32 %l0)
+  %wl1  = call i32 @mxfp4_unpack4_i8(i32 %l1)
+  %wl2  = call i32 @mxfp4_unpack4_i8(i32 %l2)
+  %wl3  = call i32 @mxfp4_unpack4_i8(i32 %l3)
+  %wh0  = call i32 @mxfp4_unpack4_i8(i32 %h0)
+  %wh1  = call i32 @mxfp4_unpack4_i8(i32 %h1)
+  %wh2  = call i32 @mxfp4_unpack4_i8(i32 %h2)
+  %wh3  = call i32 @mxfp4_unpack4_i8(i32 %h3)
+  %acc_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3,
+                                       i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3,
+                                       float %d0, ptr addrspace(1) %x_i8, ptr addrspace(1) %x_sc,
+                                       i64 %bi64, float %acc)
+  %bi_n = add i32 %bi, 4
+  %more = icmp ult i32 %bi_n, 24
+  br i1 %more, label %loop, label %red
+
+red:
+  %sum  = call float @sub4_sum(float %acc_n)
+  %is0  = icmp eq i32 %sub, 0
+  br i1 %is0, label %st_lds, label %sync_q
+
+st_lds:
+  %shlf = fmul float %sum, 0.5
+  %act  = call float @softcap_relu_sqr(float %shlf)
+  %r32_64 = zext i32 %r32 to i64
+  %pl   = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 0, i64 %r32_64
+  store float %act, ptr addrspace(3) %pl, align 4
+  br label %sync_q
+
+sync_q:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %isw0 = icmp eq i32 %wave, 0
+  br i1 %isw0, label %quant, label %exit
+
+quant:
+  %l64  = zext i32 %lane to i64
+  %plq  = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 0, i64 %l64
+  %xv   = load float, ptr addrspace(3) %plq, align 4
+  %amax = call float @w32_max(float %xv)
+  %sc   = fmul float %amax, 0x3F80204080000000
+  %nz   = fcmp ogt float %amax, 0.0
+  %rcp  = call float @llvm.amdgcn.rcp.f32(float %amax)
+  %inv0 = fmul float 127.0, %rcp
+  %inv  = select i1 %nz, float %inv0, float 0.0
+  %xf   = fmul float %xv, %inv
+  %qr   = call float @llvm.rint.f32(float %xf)
+  %qc   = call float @llvm.minnum.f32(float %qr, float 127.0)
+  %qi   = fptosi float %qc to i32
+  %qb   = trunc i32 %qi to i8
+  %io0  = shl i64 %ks64, 12
+  %io1  = shl i64 %rg64, 5
+  %io2  = add i64 %io0, %io1
+  %io   = add i64 %io2, %l64
+  %pi8  = getelementptr inbounds i8, ptr addrspace(1) %out_hi8, i64 %io
+  store i8 %qb, ptr addrspace(1) %pi8, align 1
+  %il0  = icmp eq i32 %lane, 0
+  br i1 %il0, label %st_sc, label %exit
+
+st_sc:
+  %so0  = shl i64 %ks64, 7
+  %so   = add i64 %so0, %rg64
+  %psc  = getelementptr inbounds float, ptr addrspace(1) %out_hsc, i64 %so
+  store float %sc, ptr addrspace(1) %psc, align 4
+  br label %exit
+
+exit:
+  ret void
+}
+
+; ============================================================================
+; T17. nano_moe_mxfp4_grp_up_q8_w32 — B=2..15 Grouped 128-bit up_exps + Fused Q8_32!
+;      EXACT same 4-lane block order as b1_up_q8 -> 100% bit-exact B=1 vs B=2..15!
+;      Grid: (max_u * 128) * 128, WG: 128
+; ============================================================================
+define amdgpu_kernel void @nano_moe_mxfp4_grp_up_q8_w32(
+    ptr addrspace(1) noalias readonly %W_qs,
+    ptr addrspace(1) noalias readonly %W_e,
+    ptr addrspace(1) noalias readonly %x_i8,
+    ptr addrspace(1) noalias readonly %x_sc,
+    ptr addrspace(1) noalias readonly %plan_eids,
+    ptr addrspace(1) noalias readonly %plan_off,
+    ptr addrspace(1) noalias readonly %plan_cnt,
+    ptr addrspace(1) noalias readonly %plan_bks,
+    ptr addrspace(1) noalias readonly %plan_meta,
+    ptr addrspace(1) noalias writeonly %out_hi8,
+    ptr addrspace(1) noalias writeonly %out_hsc) #0 {
+entry:
+  %tid    = call i32 @llvm.amdgcn.workitem.id.x()
+  %gid    = call i32 @llvm.amdgcn.workgroup.id.x()
+  %wave   = lshr i32 %tid, 5
+  %lane   = and i32 %tid, 31
+  %rg     = and i32 %gid, 127
+  %u      = lshr i32 %gid, 7
+  %n_uniq = load i32, ptr addrspace(1) %plan_meta, align 4
+  %ok     = icmp ult i32 %u, %n_uniq
+  br i1 %ok, label %prep, label %exit
+
+prep:
+  %rw_in  = lshr i32 %lane, 2
+  %sub    = and i32 %lane, 3
+  %w8     = shl i32 %wave, 3
+  %r32    = add i32 %w8, %rw_in
+  %r32_64 = zext i32 %r32 to i64
+  %rg32   = shl i32 %rg, 5
+  %row    = add i32 %rg32, %r32
+  %u64    = zext i32 %u to i64
+  %row64  = zext i32 %row to i64
+  %rg64   = zext i32 %rg to i64
+  %l64    = zext i32 %lane to i64
+  %is_s0  = icmp eq i32 %sub, 0
+  %is_w0  = icmp eq i32 %wave, 0
+  %is_l0  = icmp eq i32 %lane, 0
+
+  %peid   = getelementptr inbounds i32, ptr addrspace(1) %plan_eids, i64 %u64
+  %eid    = load i32, ptr addrspace(1) %peid, align 4
+  %poff   = getelementptr inbounds i32, ptr addrspace(1) %plan_off, i64 %u64
+  %p0     = load i32, ptr addrspace(1) %poff, align 4
+  %pcnt   = getelementptr inbounds i32, ptr addrspace(1) %plan_cnt, i64 %u64
+  %cnt    = load i32, ptr addrspace(1) %pcnt, align 4
+  %eid64  = zext i32 %eid to i64
+
+  %qeoff  = mul i64 %eid64, 1572864
+  %qroff  = mul i64 %row64, 384
+  %qoff   = add i64 %qeoff, %qroff
+  %wq_r   = getelementptr inbounds i8, ptr addrspace(1) %W_qs, i64 %qoff
+  %eeoff  = mul i64 %eid64, 98304
+  %eroff  = mul i64 %row64, 24
+  %eoff   = add i64 %eeoff, %eroff
+  %we_r   = getelementptr inbounds i8, ptr addrspace(1) %W_e, i64 %eoff
+  br label %g_outer
+
+g_outer:
+  %goff = phi i32 [ 0, %prep ], [ %goff_n, %g_next ]
+  %gok  = icmp ult i32 %goff, %cnt
+  br i1 %gok, label %g_prep, label %exit
+
+g_prep:
+  %grem = sub i32 %cnt, %goff
+  %gc   = icmp ult i32 %grem, 4
+  %gn   = select i1 %gc, i32 %grem, i32 4
+  %base = add i32 %p0, %goff
+  %is1  = icmp eq i32 %gn, 1
+  br i1 %is1, label %k1_prep, label %k4_prep
+
+k1_prep:
+  %a0_1  = zext i32 %base to i64
+  %pb0_1 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a0_1
+  %bk0_1 = load i32, ptr addrspace(1) %pb0_1, align 4
+  %t0_1  = udiv i32 %bk0_1, 10
+  %x064  = zext i32 %t0_1 to i64
+  %xio0  = mul i64 %x064, 768
+  %xso0  = mul i64 %x064, 24
+  %xi0_1 = getelementptr inbounds i8,    ptr addrspace(1) %x_i8, i64 %xio0
+  %xs0_1 = getelementptr inbounds float, ptr addrspace(1) %x_sc, i64 %xso0
+  br label %k1_loop
+
+k1_loop:
+  %bi1  = phi i32   [ %sub, %k1_prep ], [ %bi1_n, %k1_loop ]
+  %ac1  = phi float [ 0.0, %k1_prep ],  [ %ac1_n, %k1_loop ]
+  %b164 = zext i32 %bi1 to i64
+  %pe1  = getelementptr inbounds i8, ptr addrspace(1) %we_r, i64 %b164
+  %eb1  = load i8, ptr addrspace(1) %pe1, align 1
+  %d1   = call float @e8m0_to_f32(i8 %eb1)
+  %q1o  = shl i64 %b164, 4
+  %pq1  = getelementptr inbounds i8, ptr addrspace(1) %wq_r, i64 %q1o
+  %qv1  = load <4 x i32>, ptr addrspace(1) %pq1, align 16
+  %q10  = extractelement <4 x i32> %qv1, i32 0
+  %q11  = extractelement <4 x i32> %qv1, i32 1
+  %q12  = extractelement <4 x i32> %qv1, i32 2
+  %q13  = extractelement <4 x i32> %qv1, i32 3
+  %l10  = and i32 %q10, 252645135
+  %l11  = and i32 %q11, 252645135
+  %l12  = and i32 %q12, 252645135
+  %l13  = and i32 %q13, 252645135
+  %h10s = lshr i32 %q10, 4
+  %h11s = lshr i32 %q11, 4
+  %h12s = lshr i32 %q12, 4
+  %h13s = lshr i32 %q13, 4
+  %h10  = and i32 %h10s, 252645135
+  %h11  = and i32 %h11s, 252645135
+  %h12  = and i32 %h12s, 252645135
+  %h13  = and i32 %h13s, 252645135
+  %wl10 = call i32 @mxfp4_unpack4_i8(i32 %l10)
+  %wl11 = call i32 @mxfp4_unpack4_i8(i32 %l11)
+  %wl12 = call i32 @mxfp4_unpack4_i8(i32 %l12)
+  %wl13 = call i32 @mxfp4_unpack4_i8(i32 %l13)
+  %wh10 = call i32 @mxfp4_unpack4_i8(i32 %h10)
+  %wh11 = call i32 @mxfp4_unpack4_i8(i32 %h11)
+  %wh12 = call i32 @mxfp4_unpack4_i8(i32 %h12)
+  %wh13 = call i32 @mxfp4_unpack4_i8(i32 %h13)
+  %ac1_n = call float @mxfp4_dot_blk32(i32 %wl10, i32 %wl11, i32 %wl12, i32 %wl13,
+                                       i32 %wh10, i32 %wh11, i32 %wh12, i32 %wh13,
+                                       float %d1, ptr addrspace(1) %xi0_1, ptr addrspace(1) %xs0_1,
+                                       i64 %b164, float %ac1)
+  %bi1_n = add i32 %bi1, 4
+  %m1    = icmp ult i32 %bi1_n, 24
+  br i1 %m1, label %k1_loop, label %k1_red
+
+k1_red:
+  %ts1  = call float @sub4_sum(float %ac1_n)
+  br i1 %is_s0, label %k1_lds, label %k1_sync
+
+k1_lds:
+  %ts1h = fmul float %ts1, 0.5
+  %act1 = call float @softcap_relu_sqr(float %ts1h)
+  %pl1  = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 0, i64 %r32_64
+  store float %act1, ptr addrspace(3) %pl1, align 4
+  br label %k1_sync
+
+k1_sync:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  br i1 %is_w0, label %k1_q, label %g_next
+
+k1_q:
+  %pl1q  = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 0, i64 %l64
+  %xv1   = load float, ptr addrspace(3) %pl1q, align 4
+  %am1   = call float @w32_max(float %xv1)
+  %sc1   = fmul float %am1, 0x3F80204080000000
+  %nz1   = fcmp ogt float %am1, 0.0
+  %rc1   = call float @llvm.amdgcn.rcp.f32(float %am1)
+  %iv1a  = fmul float 127.0, %rc1
+  %iv1   = select i1 %nz1, float %iv1a, float 0.0
+  %xf1   = fmul float %xv1, %iv1
+  %qr1   = call float @llvm.rint.f32(float %xf1)
+  %qc1   = call float @llvm.minnum.f32(float %qr1, float 127.0)
+  %qi1   = fptosi float %qc1 to i32
+  %qb1   = trunc i32 %qi1 to i8
+  %bk164 = zext i32 %bk0_1 to i64
+  %io1a  = shl i64 %bk164, 12
+  %io1b  = shl i64 %rg64, 5
+  %io1c  = add i64 %io1a, %io1b
+  %io1   = add i64 %io1c, %l64
+  %pi8_1 = getelementptr inbounds i8, ptr addrspace(1) %out_hi8, i64 %io1
+  store i8 %qb1, ptr addrspace(1) %pi8_1, align 1
+  br i1 %is_l0, label %k1_sc, label %g_next
+
+k1_sc:
+  %so1a  = shl i64 %bk164, 7
+  %so1   = add i64 %so1a, %rg64
+  %psc1  = getelementptr inbounds float, ptr addrspace(1) %out_hsc, i64 %so1
+  store float %sc1, ptr addrspace(1) %psc1, align 4
+  br label %g_next
+
+k4_prep:
+  %gnm1 = sub i32 %gn, 1
+  %c1  = icmp ult i32 1, %gn
+  %i1  = select i1 %c1, i32 1, i32 %gnm1
+  %c2  = icmp ult i32 2, %gn
+  %i2  = select i1 %c2, i32 2, i32 %gnm1
+  %c3  = icmp ult i32 3, %gn
+  %i3  = select i1 %c3, i32 3, i32 %gnm1
+
+  %a0i = zext i32 %base to i64
+  %pb0 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a0i
+  %bk0 = load i32, ptr addrspace(1) %pb0, align 4
+  %a1r = add i32 %base, %i1
+  %a1i = zext i32 %a1r to i64
+  %pb1 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a1i
+  %bk1 = load i32, ptr addrspace(1) %pb1, align 4
+  %a2r = add i32 %base, %i2
+  %a2i = zext i32 %a2r to i64
+  %pb2 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a2i
+  %bk2 = load i32, ptr addrspace(1) %pb2, align 4
+  %a3r = add i32 %base, %i3
+  %a3i = zext i32 %a3r to i64
+  %pb3 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a3i
+  %bk3 = load i32, ptr addrspace(1) %pb3, align 4
+
+  %t0d   = udiv i32 %bk0, 10
+  %x0_64 = zext i32 %t0d to i64
+  %xi0_o = mul i64 %x0_64, 768
+  %xs0_o = mul i64 %x0_64, 24
+  %xi0   = getelementptr inbounds i8,    ptr addrspace(1) %x_i8, i64 %xi0_o
+  %xs0   = getelementptr inbounds float, ptr addrspace(1) %x_sc, i64 %xs0_o
+
+  %t1d   = udiv i32 %bk1, 10
+  %x1_64 = zext i32 %t1d to i64
+  %xi1_o = mul i64 %x1_64, 768
+  %xs1_o = mul i64 %x1_64, 24
+  %xi1   = getelementptr inbounds i8,    ptr addrspace(1) %x_i8, i64 %xi1_o
+  %xs1   = getelementptr inbounds float, ptr addrspace(1) %x_sc, i64 %xs1_o
+
+  %t2d   = udiv i32 %bk2, 10
+  %x2_64 = zext i32 %t2d to i64
+  %xi2_o = mul i64 %x2_64, 768
+  %xs2_o = mul i64 %x2_64, 24
+  %xi2   = getelementptr inbounds i8,    ptr addrspace(1) %x_i8, i64 %xi2_o
+  %xs2   = getelementptr inbounds float, ptr addrspace(1) %x_sc, i64 %xs2_o
+
+  %t3d   = udiv i32 %bk3, 10
+  %x3_64 = zext i32 %t3d to i64
+  %xi3_o = mul i64 %x3_64, 768
+  %xs3_o = mul i64 %x3_64, 24
+  %xi3   = getelementptr inbounds i8,    ptr addrspace(1) %x_i8, i64 %xi3_o
+  %xs3   = getelementptr inbounds float, ptr addrspace(1) %x_sc, i64 %xs3_o
+  br label %k4_loop
+
+k4_loop:
+  %bi = phi i32   [ %sub, %k4_prep ], [ %bi_n, %k4_loop ]
+  %a0 = phi float [ 0.0, %k4_prep ],  [ %a0_n, %k4_loop ]
+  %a1 = phi float [ 0.0, %k4_prep ],  [ %a1_n, %k4_loop ]
+  %a2 = phi float [ 0.0, %k4_prep ],  [ %a2_n, %k4_loop ]
+  %a3 = phi float [ 0.0, %k4_prep ],  [ %a3_n, %k4_loop ]
+  %bi64 = zext i32 %bi to i64
+  %pe   = getelementptr inbounds i8, ptr addrspace(1) %we_r, i64 %bi64
+  %eb   = load i8, ptr addrspace(1) %pe, align 1
+  %d0   = call float @e8m0_to_f32(i8 %eb)
+  %bo16 = shl i64 %bi64, 4
+  %pq   = getelementptr inbounds i8, ptr addrspace(1) %wq_r, i64 %bo16
+  %qv   = load <4 x i32>, ptr addrspace(1) %pq, align 16
+  %q0   = extractelement <4 x i32> %qv, i32 0
+  %q1   = extractelement <4 x i32> %qv, i32 1
+  %q2   = extractelement <4 x i32> %qv, i32 2
+  %q3   = extractelement <4 x i32> %qv, i32 3
+  %l0   = and i32 %q0, 252645135
+  %l1   = and i32 %q1, 252645135
+  %l2   = and i32 %q2, 252645135
+  %l3   = and i32 %q3, 252645135
+  %h0s  = lshr i32 %q0, 4
+  %h1s  = lshr i32 %q1, 4
+  %h2s  = lshr i32 %q2, 4
+  %h3s  = lshr i32 %q3, 4
+  %h0   = and i32 %h0s, 252645135
+  %h1   = and i32 %h1s, 252645135
+  %h2   = and i32 %h2s, 252645135
+  %h3   = and i32 %h3s, 252645135
+  %wl0  = call i32 @mxfp4_unpack4_i8(i32 %l0)
+  %wl1  = call i32 @mxfp4_unpack4_i8(i32 %l1)
+  %wl2  = call i32 @mxfp4_unpack4_i8(i32 %l2)
+  %wl3  = call i32 @mxfp4_unpack4_i8(i32 %l3)
+  %wh0  = call i32 @mxfp4_unpack4_i8(i32 %h0)
+  %wh1  = call i32 @mxfp4_unpack4_i8(i32 %h1)
+  %wh2  = call i32 @mxfp4_unpack4_i8(i32 %h2)
+  %wh3  = call i32 @mxfp4_unpack4_i8(i32 %h3)
+  %a0_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi0, ptr addrspace(1) %xs0, i64 %bi64, float %a0)
+  %a1_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi1, ptr addrspace(1) %xs1, i64 %bi64, float %a1)
+  %a2_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi2, ptr addrspace(1) %xs2, i64 %bi64, float %a2)
+  %a3_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi3, ptr addrspace(1) %xs3, i64 %bi64, float %a3)
+  %bi_n = add i32 %bi, 4
+  %more = icmp ult i32 %bi_n, 24
+  br i1 %more, label %k4_loop, label %k4_red
+
+k4_red:
+  %t0 = call float @sub4_sum(float %a0_n)
+  %t1 = call float @sub4_sum(float %a1_n)
+  %t2 = call float @sub4_sum(float %a2_n)
+  %t3 = call float @sub4_sum(float %a3_n)
+  br i1 %is_s0, label %k4_lds, label %k4_sync
+
+k4_lds:
+  %t0h = fmul float %t0, 0.5
+  %t1h = fmul float %t1, 0.5
+  %t2h = fmul float %t2, 0.5
+  %t3h = fmul float %t3, 0.5
+  %ac0 = call float @softcap_relu_sqr(float %t0h)
+  %ac1v = call float @softcap_relu_sqr(float %t1h)
+  %ac2 = call float @softcap_relu_sqr(float %t2h)
+  %ac3 = call float @softcap_relu_sqr(float %t3h)
+  %p40 = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 0, i64 %r32_64
+  %p41 = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 1, i64 %r32_64
+  %p42 = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 2, i64 %r32_64
+  %p43 = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 3, i64 %r32_64
+  store float %ac0,  ptr addrspace(3) %p40, align 4
+  store float %ac1v, ptr addrspace(3) %p41, align 4
+  store float %ac2,  ptr addrspace(3) %p42, align 4
+  store float %ac3,  ptr addrspace(3) %p43, align 4
+  br label %k4_sync
+
+k4_sync:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  br i1 %is_w0, label %q4_loop, label %g_next
+
+q4_loop:
+  %wi = phi i32 [ 0, %k4_sync ], [ %wi_n, %q4_next ]
+  %wc = icmp ult i32 %wi, %gn
+  br i1 %wc, label %q4_body, label %g_next
+
+q4_body:
+  %wi64  = zext i32 %wi to i64
+  %plq4  = getelementptr inbounds [4 x [32 x float]], ptr addrspace(3) @lds_up_q32, i64 0, i64 %wi64, i64 %l64
+  %xv4   = load float, ptr addrspace(3) %plq4, align 4
+  %am4   = call float @w32_max(float %xv4)
+  %sc4   = fmul float %am4, 0x3F80204080000000
+  %nz4   = fcmp ogt float %am4, 0.0
+  %rc4   = call float @llvm.amdgcn.rcp.f32(float %am4)
+  %iv4a  = fmul float 127.0, %rc4
+  %iv4   = select i1 %nz4, float %iv4a, float 0.0
+  %xf4   = fmul float %xv4, %iv4
+  %qr4   = call float @llvm.rint.f32(float %xf4)
+  %qc4   = call float @llvm.minnum.f32(float %qr4, float 127.0)
+  %qi4   = fptosi float %qc4 to i32
+  %qb4   = trunc i32 %qi4 to i8
+  %e1    = icmp eq i32 %wi, 1
+  %k01   = select i1 %e1, i32 %bk1, i32 %bk0
+  %e2    = icmp eq i32 %wi, 2
+  %k02   = select i1 %e2, i32 %bk2, i32 %k01
+  %e3    = icmp eq i32 %wi, 3
+  %wbk   = select i1 %e3, i32 %bk3, i32 %k02
+  %wbk64 = zext i32 %wbk to i64
+  %io4a  = shl i64 %wbk64, 12
+  %io4b  = shl i64 %rg64, 5
+  %io4c  = add i64 %io4a, %io4b
+  %io4   = add i64 %io4c, %l64
+  %pi8_4 = getelementptr inbounds i8, ptr addrspace(1) %out_hi8, i64 %io4
+  store i8 %qb4, ptr addrspace(1) %pi8_4, align 1
+  br i1 %is_l0, label %q4_sc, label %q4_next
+
+q4_sc:
+  %so4a  = shl i64 %wbk64, 7
+  %so4   = add i64 %so4a, %rg64
+  %psc4  = getelementptr inbounds float, ptr addrspace(1) %out_hsc, i64 %so4
+  store float %sc4, ptr addrspace(1) %psc4, align 4
+  br label %q4_next
+
+q4_next:
+  %wi_n  = add i32 %wi, 1
+  br label %q4_loop
+
+g_next:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %goff_n = add i32 %goff, 4
+  br label %g_outer
+
+exit:
+  ret void
+}
+
+; ============================================================================
+; T18. nano_moe_mxfp4_b1_dn128_w32 — B=1 128-bit MXFP4 down_exps + 10-exp sum!
+;      4 rows/WG, 32 lanes/row x 4 blocks of 16B = 512B/wave coalesced b128!
+;      Grid: 192 * 128, WG: 128
+; ============================================================================
+define amdgpu_kernel void @nano_moe_mxfp4_b1_dn128_w32(
+    ptr addrspace(1) noalias readonly %W_qs,
+    ptr addrspace(1) noalias readonly %W_e,
+    ptr addrspace(1) noalias readonly %h_i8,
+    ptr addrspace(1) noalias readonly %h_sc,
+    ptr addrspace(1) noalias readonly %eids,
+    ptr addrspace(1) noalias readonly %ews,
+    ptr addrspace(1) noalias writeonly %lat_acc) #3 {
+entry:
+  %tid   = call i32 @llvm.amdgcn.workitem.id.x()
+  %gid   = call i32 @llvm.amdgcn.workgroup.id.x()
+  %wave  = lshr i32 %tid, 5
+  %lane  = and i32 %tid, 31
+  %row0  = shl i32 %gid, 2
+  %row   = add i32 %row0, %wave
+  %ok    = icmp ult i32 %row, 768
+  br i1 %ok, label %prep, label %exit
+
+prep:
+  %row64 = zext i32 %row to i64
+  %qroff = shl i64 %row64, 11
+  %eroff = shl i64 %row64, 7
+  br label %kloop
+
+kloop:
+  %ks  = phi i32   [ 0, %prep ], [ %ks_n, %knext ]
+  %tot = phi float [ 0.0, %prep ], [ %tot_n, %knext ]
+  %kc  = icmp ult i32 %ks, 10
+  br i1 %kc, label %kprep, label %done
+
+kprep:
+  %ks64  = zext i32 %ks to i64
+  %peid  = getelementptr inbounds i32,   ptr addrspace(1) %eids, i64 %ks64
+  %pew   = getelementptr inbounds float, ptr addrspace(1) %ews,  i64 %ks64
+  %eid   = load i32,   ptr addrspace(1) %peid, align 4
+  %ew    = load float, ptr addrspace(1) %pew,  align 4
+  %eid64 = zext i32 %eid to i64
+  %qeoff = mul i64 %eid64, 1572864
+  %qoff  = add i64 %qeoff, %qroff
+  %wq_r  = getelementptr inbounds i8, ptr addrspace(1) %W_qs, i64 %qoff
+  %eeoff = mul i64 %eid64, 98304
+  %eoff  = add i64 %eeoff, %eroff
+  %we_r  = getelementptr inbounds i8, ptr addrspace(1) %W_e, i64 %eoff
+  %hoff  = shl i64 %ks64, 12
+  %hso   = shl i64 %ks64, 7
+  %hi_r  = getelementptr inbounds i8,    ptr addrspace(1) %h_i8, i64 %hoff
+  %hs_r  = getelementptr inbounds float, ptr addrspace(1) %h_sc, i64 %hso
+  br label %bloop
+
+bloop:
+  %bi  = phi i32   [ %lane, %kprep ], [ %bi_n, %bloop ]
+  %acc = phi float [ 0.0, %kprep ],   [ %acc_n, %bloop ]
+  %bi64 = zext i32 %bi to i64
+  %pe   = getelementptr inbounds i8, ptr addrspace(1) %we_r, i64 %bi64
+  %eb   = load i8, ptr addrspace(1) %pe, align 1
+  %d0   = call float @e8m0_to_f32(i8 %eb)
+  %bo16 = shl i64 %bi64, 4
+  %pq   = getelementptr inbounds i8, ptr addrspace(1) %wq_r, i64 %bo16
+  %qv   = load <4 x i32>, ptr addrspace(1) %pq, align 16
+  %q0   = extractelement <4 x i32> %qv, i32 0
+  %q1   = extractelement <4 x i32> %qv, i32 1
+  %q2   = extractelement <4 x i32> %qv, i32 2
+  %q3   = extractelement <4 x i32> %qv, i32 3
+  %l0   = and i32 %q0, 252645135
+  %l1   = and i32 %q1, 252645135
+  %l2   = and i32 %q2, 252645135
+  %l3   = and i32 %q3, 252645135
+  %h0s  = lshr i32 %q0, 4
+  %h1s  = lshr i32 %q1, 4
+  %h2s  = lshr i32 %q2, 4
+  %h3s  = lshr i32 %q3, 4
+  %h0   = and i32 %h0s, 252645135
+  %h1   = and i32 %h1s, 252645135
+  %h2   = and i32 %h2s, 252645135
+  %h3   = and i32 %h3s, 252645135
+  %wl0  = call i32 @mxfp4_unpack4_i8(i32 %l0)
+  %wl1  = call i32 @mxfp4_unpack4_i8(i32 %l1)
+  %wl2  = call i32 @mxfp4_unpack4_i8(i32 %l2)
+  %wl3  = call i32 @mxfp4_unpack4_i8(i32 %l3)
+  %wh0  = call i32 @mxfp4_unpack4_i8(i32 %h0)
+  %wh1  = call i32 @mxfp4_unpack4_i8(i32 %h1)
+  %wh2  = call i32 @mxfp4_unpack4_i8(i32 %h2)
+  %wh3  = call i32 @mxfp4_unpack4_i8(i32 %h3)
+  %acc_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3,
+                                       i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3,
+                                       float %d0, ptr addrspace(1) %hi_r, ptr addrspace(1) %hs_r,
+                                       i64 %bi64, float %acc)
+  %bi_n = add i32 %bi, 32
+  %more = icmp ult i32 %bi_n, 128
+  br i1 %more, label %bloop, label %knext
+
+knext:
+  %sum   = call float @w32_sum(float %acc_n)
+  %shlf  = fmul float %sum, 0.5
+  %wsum  = fmul float %shlf, %ew
+  %tot_n = fadd float %tot, %wsum
+  %ks_n  = add i32 %ks, 1
+  br label %kloop
+
+done:
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %st, label %exit
+
+st:
+  %py  = getelementptr inbounds float, ptr addrspace(1) %lat_acc, i64 %row64
+  store float %tot, ptr addrspace(1) %py, align 4
+  br label %exit
+
+exit:
+  ret void
+}
+
+; ============================================================================
+; T19. nano_moe_mxfp4_grp_dn128_w32 — B=2..15 Grouped 128-bit MXFP4 down_exps!
+;      EXACT same 32-lane block order as b1_dn128 -> 100% bit-exact parity!
+;      Grid: (max_u * 192) * 128, WG: 128
+; ============================================================================
+define amdgpu_kernel void @nano_moe_mxfp4_grp_dn128_w32(
+    ptr addrspace(1) noalias readonly %W_qs,
+    ptr addrspace(1) noalias readonly %W_e,
+    ptr addrspace(1) noalias readonly %h_i8,
+    ptr addrspace(1) noalias readonly %h_sc,
+    ptr addrspace(1) noalias readonly %ews,
+    ptr addrspace(1) noalias readonly %plan_eids,
+    ptr addrspace(1) noalias readonly %plan_off,
+    ptr addrspace(1) noalias readonly %plan_cnt,
+    ptr addrspace(1) noalias readonly %plan_bks,
+    ptr addrspace(1) noalias readonly %plan_meta,
+    ptr addrspace(1) noalias writeonly %y_buf) #0 {
+entry:
+  %tid    = call i32 @llvm.amdgcn.workitem.id.x()
+  %gid    = call i32 @llvm.amdgcn.workgroup.id.x()
+  %wave   = lshr i32 %tid, 5
+  %lane   = and i32 %tid, 31
+  %u      = udiv i32 %gid, 192
+  %rg     = urem i32 %gid, 192
+  %n_uniq = load i32, ptr addrspace(1) %plan_meta, align 4
+  %ok     = icmp ult i32 %u, %n_uniq
+  br i1 %ok, label %prep, label %exit
+
+prep:
+  %row0   = shl i32 %rg, 2
+  %row    = add i32 %row0, %wave
+  %u64    = zext i32 %u to i64
+  %row64  = zext i32 %row to i64
+  %is_l0  = icmp eq i32 %lane, 0
+
+  %peid   = getelementptr inbounds i32, ptr addrspace(1) %plan_eids, i64 %u64
+  %eid    = load i32, ptr addrspace(1) %peid, align 4
+  %poff   = getelementptr inbounds i32, ptr addrspace(1) %plan_off, i64 %u64
+  %p0     = load i32, ptr addrspace(1) %poff, align 4
+  %pcnt   = getelementptr inbounds i32, ptr addrspace(1) %plan_cnt, i64 %u64
+  %cnt    = load i32, ptr addrspace(1) %pcnt, align 4
+  %eid64  = zext i32 %eid to i64
+
+  %qeoff  = mul i64 %eid64, 1572864
+  %qroff  = shl i64 %row64, 11
+  %qoff   = add i64 %qeoff, %qroff
+  %wq_r   = getelementptr inbounds i8, ptr addrspace(1) %W_qs, i64 %qoff
+  %eeoff  = mul i64 %eid64, 98304
+  %eroff  = shl i64 %row64, 7
+  %eoff   = add i64 %eeoff, %eroff
+  %we_r   = getelementptr inbounds i8, ptr addrspace(1) %W_e, i64 %eoff
+  br label %g_outer
+
+g_outer:
+  %goff = phi i32 [ 0, %prep ], [ %goff_n, %g_next ]
+  %gok  = icmp ult i32 %goff, %cnt
+  br i1 %gok, label %g_prep, label %exit
+
+g_prep:
+  %grem = sub i32 %cnt, %goff
+  %gc   = icmp ult i32 %grem, 4
+  %gn   = select i1 %gc, i32 %grem, i32 4
+  %base = add i32 %p0, %goff
+  %is1  = icmp eq i32 %gn, 1
+  br i1 %is1, label %k1_prep, label %k4_prep
+
+k1_prep:
+  %a0_1  = zext i32 %base to i64
+  %pb0_1 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a0_1
+  %bk0_1 = load i32, ptr addrspace(1) %pb0_1, align 4
+  %bk164 = zext i32 %bk0_1 to i64
+  %xio0  = shl i64 %bk164, 12
+  %xso0  = shl i64 %bk164, 7
+  %xi0_1 = getelementptr inbounds i8,    ptr addrspace(1) %h_i8, i64 %xio0
+  %xs0_1 = getelementptr inbounds float, ptr addrspace(1) %h_sc, i64 %xso0
+  br label %k1_loop
+
+k1_loop:
+  %bi1  = phi i32   [ %lane, %k1_prep ], [ %bi1_n, %k1_loop ]
+  %ac1  = phi float [ 0.0, %k1_prep ],   [ %ac1_n, %k1_loop ]
+  %b164 = zext i32 %bi1 to i64
+  %pe1  = getelementptr inbounds i8, ptr addrspace(1) %we_r, i64 %b164
+  %eb1  = load i8, ptr addrspace(1) %pe1, align 1
+  %d1   = call float @e8m0_to_f32(i8 %eb1)
+  %q1o  = shl i64 %b164, 4
+  %pq1  = getelementptr inbounds i8, ptr addrspace(1) %wq_r, i64 %q1o
+  %qv1  = load <4 x i32>, ptr addrspace(1) %pq1, align 16
+  %q10  = extractelement <4 x i32> %qv1, i32 0
+  %q11  = extractelement <4 x i32> %qv1, i32 1
+  %q12  = extractelement <4 x i32> %qv1, i32 2
+  %q13  = extractelement <4 x i32> %qv1, i32 3
+  %l10  = and i32 %q10, 252645135
+  %l11  = and i32 %q11, 252645135
+  %l12  = and i32 %q12, 252645135
+  %l13  = and i32 %q13, 252645135
+  %h10s = lshr i32 %q10, 4
+  %h11s = lshr i32 %q11, 4
+  %h12s = lshr i32 %q12, 4
+  %h13s = lshr i32 %q13, 4
+  %h10  = and i32 %h10s, 252645135
+  %h11  = and i32 %h11s, 252645135
+  %h12  = and i32 %h12s, 252645135
+  %h13  = and i32 %h13s, 252645135
+  %wl10 = call i32 @mxfp4_unpack4_i8(i32 %l10)
+  %wl11 = call i32 @mxfp4_unpack4_i8(i32 %l11)
+  %wl12 = call i32 @mxfp4_unpack4_i8(i32 %l12)
+  %wl13 = call i32 @mxfp4_unpack4_i8(i32 %l13)
+  %wh10 = call i32 @mxfp4_unpack4_i8(i32 %h10)
+  %wh11 = call i32 @mxfp4_unpack4_i8(i32 %h11)
+  %wh12 = call i32 @mxfp4_unpack4_i8(i32 %h12)
+  %wh13 = call i32 @mxfp4_unpack4_i8(i32 %h13)
+  %ac1_n = call float @mxfp4_dot_blk32(i32 %wl10, i32 %wl11, i32 %wl12, i32 %wl13,
+                                       i32 %wh10, i32 %wh11, i32 %wh12, i32 %wh13,
+                                       float %d1, ptr addrspace(1) %xi0_1, ptr addrspace(1) %xs0_1,
+                                       i64 %b164, float %ac1)
+  %bi1_n = add i32 %bi1, 32
+  %m1    = icmp ult i32 %bi1_n, 128
+  br i1 %m1, label %k1_loop, label %k1_red
+
+k1_red:
+  %ts1  = call float @w32_sum(float %ac1_n)
+  br i1 %is_l0, label %k1_st, label %g_next
+
+k1_st:
+  %ts1h = fmul float %ts1, 0.5
+  %pew1 = getelementptr inbounds float, ptr addrspace(1) %ews, i64 %bk164
+  %ew1  = load float, ptr addrspace(1) %pew1, align 4
+  %dn1  = fmul float %ts1h, %ew1
+  %y1a  = mul i64 %bk164, 768
+  %y1o  = add i64 %y1a, %row64
+  %py1  = getelementptr inbounds float, ptr addrspace(1) %y_buf, i64 %y1o
+  store float %dn1, ptr addrspace(1) %py1, align 4
+  br label %g_next
+
+k4_prep:
+  %gnm1 = sub i32 %gn, 1
+  %c1  = icmp ult i32 1, %gn
+  %i1  = select i1 %c1, i32 1, i32 %gnm1
+  %c2  = icmp ult i32 2, %gn
+  %i2  = select i1 %c2, i32 2, i32 %gnm1
+  %c3  = icmp ult i32 3, %gn
+  %i3  = select i1 %c3, i32 3, i32 %gnm1
+
+  %a0i = zext i32 %base to i64
+  %pb0 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a0i
+  %bk0 = load i32, ptr addrspace(1) %pb0, align 4
+  %a1r = add i32 %base, %i1
+  %a1i = zext i32 %a1r to i64
+  %pb1 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a1i
+  %bk1 = load i32, ptr addrspace(1) %pb1, align 4
+  %a2r = add i32 %base, %i2
+  %a2i = zext i32 %a2r to i64
+  %pb2 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a2i
+  %bk2 = load i32, ptr addrspace(1) %pb2, align 4
+  %a3r = add i32 %base, %i3
+  %a3i = zext i32 %a3r to i64
+  %pb3 = getelementptr inbounds i32, ptr addrspace(1) %plan_bks, i64 %a3i
+  %bk3 = load i32, ptr addrspace(1) %pb3, align 4
+
+  %x0_64 = zext i32 %bk0 to i64
+  %xi0_o = shl i64 %x0_64, 12
+  %xs0_o = shl i64 %x0_64, 7
+  %xi0   = getelementptr inbounds i8,    ptr addrspace(1) %h_i8, i64 %xi0_o
+  %xs0   = getelementptr inbounds float, ptr addrspace(1) %h_sc, i64 %xs0_o
+
+  %x1_64 = zext i32 %bk1 to i64
+  %xi1_o = shl i64 %x1_64, 12
+  %xs1_o = shl i64 %x1_64, 7
+  %xi1   = getelementptr inbounds i8,    ptr addrspace(1) %h_i8, i64 %xi1_o
+  %xs1   = getelementptr inbounds float, ptr addrspace(1) %h_sc, i64 %xs1_o
+
+  %x2_64 = zext i32 %bk2 to i64
+  %xi2_o = shl i64 %x2_64, 12
+  %xs2_o = shl i64 %x2_64, 7
+  %xi2   = getelementptr inbounds i8,    ptr addrspace(1) %h_i8, i64 %xi2_o
+  %xs2   = getelementptr inbounds float, ptr addrspace(1) %h_sc, i64 %xs2_o
+
+  %x3_64 = zext i32 %bk3 to i64
+  %xi3_o = shl i64 %x3_64, 12
+  %xs3_o = shl i64 %x3_64, 7
+  %xi3   = getelementptr inbounds i8,    ptr addrspace(1) %h_i8, i64 %xi3_o
+  %xs3   = getelementptr inbounds float, ptr addrspace(1) %h_sc, i64 %xs3_o
+  br label %k4_loop
+
+k4_loop:
+  %bi = phi i32   [ %lane, %k4_prep ], [ %bi_n, %k4_loop ]
+  %a0 = phi float [ 0.0, %k4_prep ],   [ %a0_n, %k4_loop ]
+  %a1 = phi float [ 0.0, %k4_prep ],   [ %a1_n, %k4_loop ]
+  %a2 = phi float [ 0.0, %k4_prep ],   [ %a2_n, %k4_loop ]
+  %a3 = phi float [ 0.0, %k4_prep ],   [ %a3_n, %k4_loop ]
+  %bi64 = zext i32 %bi to i64
+  %pe   = getelementptr inbounds i8, ptr addrspace(1) %we_r, i64 %bi64
+  %eb   = load i8, ptr addrspace(1) %pe, align 1
+  %d0   = call float @e8m0_to_f32(i8 %eb)
+  %bo16 = shl i64 %bi64, 4
+  %pq   = getelementptr inbounds i8, ptr addrspace(1) %wq_r, i64 %bo16
+  %qv   = load <4 x i32>, ptr addrspace(1) %pq, align 16
+  %q0   = extractelement <4 x i32> %qv, i32 0
+  %q1   = extractelement <4 x i32> %qv, i32 1
+  %q2   = extractelement <4 x i32> %qv, i32 2
+  %q3   = extractelement <4 x i32> %qv, i32 3
+  %l0   = and i32 %q0, 252645135
+  %l1   = and i32 %q1, 252645135
+  %l2   = and i32 %q2, 252645135
+  %l3   = and i32 %q3, 252645135
+  %h0s  = lshr i32 %q0, 4
+  %h1s  = lshr i32 %q1, 4
+  %h2s  = lshr i32 %q2, 4
+  %h3s  = lshr i32 %q3, 4
+  %h0   = and i32 %h0s, 252645135
+  %h1   = and i32 %h1s, 252645135
+  %h2   = and i32 %h2s, 252645135
+  %h3   = and i32 %h3s, 252645135
+  %wl0  = call i32 @mxfp4_unpack4_i8(i32 %l0)
+  %wl1  = call i32 @mxfp4_unpack4_i8(i32 %l1)
+  %wl2  = call i32 @mxfp4_unpack4_i8(i32 %l2)
+  %wl3  = call i32 @mxfp4_unpack4_i8(i32 %l3)
+  %wh0  = call i32 @mxfp4_unpack4_i8(i32 %h0)
+  %wh1  = call i32 @mxfp4_unpack4_i8(i32 %h1)
+  %wh2  = call i32 @mxfp4_unpack4_i8(i32 %h2)
+  %wh3  = call i32 @mxfp4_unpack4_i8(i32 %h3)
+  %a0_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi0, ptr addrspace(1) %xs0, i64 %bi64, float %a0)
+  %a1_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi1, ptr addrspace(1) %xs1, i64 %bi64, float %a1)
+  %a2_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi2, ptr addrspace(1) %xs2, i64 %bi64, float %a2)
+  %a3_n = call float @mxfp4_dot_blk32(i32 %wl0, i32 %wl1, i32 %wl2, i32 %wl3, i32 %wh0, i32 %wh1, i32 %wh2, i32 %wh3, float %d0, ptr addrspace(1) %xi3, ptr addrspace(1) %xs3, i64 %bi64, float %a3)
+  %bi_n = add i32 %bi, 32
+  %more = icmp ult i32 %bi_n, 128
+  br i1 %more, label %k4_loop, label %k4_red
+
+k4_red:
+  %t0 = call float @w32_sum(float %a0_n)
+  %t1 = call float @w32_sum(float %a1_n)
+  %t2 = call float @w32_sum(float %a2_n)
+  %t3 = call float @w32_sum(float %a3_n)
+  br i1 %is_l0, label %wloop, label %g_next
+
+wloop:
+  %wi = phi i32 [ 0, %k4_red ], [ %wi_n, %wbody ]
+  %wc = icmp ult i32 %wi, %gn
+  br i1 %wc, label %wbody, label %g_next
+
+wbody:
+  %e1  = icmp eq i32 %wi, 1
+  %v01 = select i1 %e1, float %t1, float %t0
+  %k01 = select i1 %e1, i32 %bk1, i32 %bk0
+  %e2  = icmp eq i32 %wi, 2
+  %v02 = select i1 %e2, float %t2, float %v01
+  %k02 = select i1 %e2, i32 %bk2, i32 %k01
+  %e3  = icmp eq i32 %wi, 3
+  %wv  = select i1 %e3, float %t3, float %v02
+  %wbk_ok = select i1 %e3, i32 %bk3, i32 %k02
+  %wbk64 = zext i32 %wbk_ok to i64
+  %wvh   = fmul float %wv, 0.5
+  %peww  = getelementptr inbounds float, ptr addrspace(1) %ews, i64 %wbk64
+  %eww   = load float, ptr addrspace(1) %peww, align 4
+  %dnw   = fmul float %wvh, %eww
+  %ywa   = mul i64 %wbk64, 768
+  %yw    = add i64 %ywa, %row64
+  %pyw   = getelementptr inbounds float, ptr addrspace(1) %y_buf, i64 %yw
+  store float %dnw, ptr addrspace(1) %pyw, align 4
+  %wi_n  = add i32 %wi, 1
+  br label %wloop
+
+g_next:
+  %goff_n = add i32 %goff, 4
+  br label %g_outer
+
+exit:
+  ret void
+}
+
+; ============================================================================
+; T20. nano_hc_read_rms_fwht128_q8_w32 — Fused 3-stream HC Read + RMSNorm + FWHT-128 + Q8_128!
+;      D = 3072 (24 blocks of 128). 4 waves/WG x 6 blocks/wave. 16B LDS, 0 spills!
+;      Eliminates 73 k_fwht dispatches + d_cur DRAM round-trips per forward pass!
+;      Grid: B * 128, WG: 128
+; ============================================================================
+@lds_hcf_red4 = internal addrspace(3) global [4 x float] undef, align 4
+
+define amdgpu_kernel void @nano_hc_read_rms_fwht128_q8_w32(
+    ptr addrspace(1) noalias readonly %streams,
+    ptr addrspace(1) noalias readonly %hc_w,
+    ptr addrspace(1) noalias readonly %norm_w,
+    ptr addrspace(1) noalias readonly %su_f16,
+    ptr addrspace(1) noalias %out_f32,
+    ptr addrspace(1) noalias writeonly %out_i8,
+    ptr addrspace(1) noalias writeonly %out_sc,
+    ptr addrspace(1) noalias writeonly %out_sum8,
+    i32 %B,
+    float %eps,
+    i32 %save_f32) #0 {
+entry:
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %b   = call i32 @llvm.amdgcn.workgroup.id.x()
+  %ok  = icmp ult i32 %b, %B
+  br i1 %ok, label %prep, label %exit
+
+prep:
+  %wave = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %b64  = zext i32 %b to i64
+  %s0_o = mul i64 %b64, 9216 ; b * 3 * 3072
+  %s1_o = add i64 %s0_o, 3072
+  %s2_o = add i64 %s1_o, 3072
+  %sp0  = getelementptr inbounds float, ptr addrspace(1) %streams, i64 %s0_o
+  %sp1  = getelementptr inbounds float, ptr addrspace(1) %streams, i64 %s1_o
+  %sp2  = getelementptr inbounds float, ptr addrspace(1) %streams, i64 %s2_o
+  %bo   = mul i64 %b64, 3072
+  %op   = getelementptr inbounds float, ptr addrspace(1) %out_f32, i64 %bo
+
+  %w0   = load float, ptr addrspace(1) %hc_w, align 4
+  %pw1  = getelementptr inbounds float, ptr addrspace(1) %hc_w, i64 1
+  %w1   = load float, ptr addrspace(1) %pw1, align 4
+  %pw2  = getelementptr inbounds float, ptr addrspace(1) %hc_w, i64 2
+  %w2   = load float, ptr addrspace(1) %pw2, align 4
+  br label %p1
+
+p1:
+  %i  = phi i32   [ %tid, %prep ], [ %in, %p1_body ]
+  %ss = phi float [ 0.0, %prep ],  [ %ssn, %p1_body ]
+  %c1 = icmp ult i32 %i, 3072
+  br i1 %c1, label %p1_body, label %red
+
+p1_body:
+  %i64 = zext i32 %i to i64
+  %p0  = getelementptr inbounds float, ptr addrspace(1) %sp0, i64 %i64
+  %p1p = getelementptr inbounds float, ptr addrspace(1) %sp1, i64 %i64
+  %p2p = getelementptr inbounds float, ptr addrspace(1) %sp2, i64 %i64
+  %v0  = load float, ptr addrspace(1) %p0,  align 4
+  %v1  = load float, ptr addrspace(1) %p1p, align 4
+  %v2  = load float, ptr addrspace(1) %p2p, align 4
+  %m0  = fmul float %w0, %v0
+  %m1  = call float @llvm.fma.f32(float %w1, float %v1, float %m0)
+  %m2  = call float @llvm.fma.f32(float %w2, float %v2, float %m1)
+  %po  = getelementptr inbounds float, ptr addrspace(1) %op, i64 %i64
+  store float %m2, ptr addrspace(1) %po, align 4
+  %ssn = call float @llvm.fma.f32(float %m2, float %m2, float %ss)
+  %in  = add i32 %i, 128
+  br label %p1
+
+red:
+  %ws  = call float @w32_sum(float %ss)
+  %l0  = icmp eq i32 %lane, 0
+  br i1 %l0, label %st_lds, label %sync1
+
+st_lds:
+  %w64 = zext i32 %wave to i64
+  %pl  = getelementptr inbounds [4 x float], ptr addrspace(3) @lds_hcf_red4, i64 0, i64 %w64
+  store float %ws, ptr addrspace(3) %pl, align 4
+  br label %sync1
+
+sync1:
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r0  = load float, ptr addrspace(3) @lds_hcf_red4, align 4
+  %pr1 = getelementptr inbounds [4 x float], ptr addrspace(3) @lds_hcf_red4, i64 0, i64 1
+  %r1  = load float, ptr addrspace(3) %pr1, align 4
+  %pr2 = getelementptr inbounds [4 x float], ptr addrspace(3) @lds_hcf_red4, i64 0, i64 2
+  %r2  = load float, ptr addrspace(3) %pr2, align 4
+  %pr3 = getelementptr inbounds [4 x float], ptr addrspace(3) @lds_hcf_red4, i64 0, i64 3
+  %r3  = load float, ptr addrspace(3) %pr3, align 4
+  %t01 = fadd float %r0, %r1
+  %t23 = fadd float %r2, %r3
+  %tot = fadd float %t01, %t23
+  %ms  = fdiv float %tot, 3072.0
+  %mse = fadd float %ms, %eps
+  %sq  = call float @llvm.sqrt.f32(float %mse)
+  %inv = fdiv float 1.0, %sq
+
+  %l4     = shl i32 %lane, 2
+  %l4_64  = zext i32 %l4 to i64
+  %wb0    = mul i32 %wave, 6
+  %gb_b   = mul i64 %b64, 24
+  %do_sf  = icmp ne i32 %save_f32, 0
+  %t0b    = and i32 %lane, 1
+  %n0     = icmp ne i32 %t0b, 0
+  %t1b    = and i32 %lane, 2
+  %n1     = icmp ne i32 %t1b, 0
+  %t2b    = and i32 %lane, 4
+  %n2     = icmp ne i32 %t2b, 0
+  %t3b    = and i32 %lane, 8
+  %n3     = icmp ne i32 %t3b, 0
+  %t4b    = and i32 %lane, 16
+  %n4     = icmp ne i32 %t4b, 0
+  br label %bloop
+
+bloop:
+  %j   = phi i32 [ 0, %sync1 ], [ %j_n, %bnext ]
+  %jc  = icmp ult i32 %j, 6
+  br i1 %jc, label %bbody, label %exit
+
+bbody:
+  %blk    = add i32 %wb0, %j
+  %blk64  = zext i32 %blk to i64
+  %gblk64 = add i64 %gb_b, %blk64
+  %off0   = shl i64 %blk64, 7
+  %off    = add i64 %off0, %l4_64
+
+  %pmv = getelementptr inbounds float, ptr addrspace(1) %op, i64 %off
+  %mv  = load <4 x float>, ptr addrspace(1) %pmv, align 16
+  %pnw = getelementptr inbounds float, ptr addrspace(1) %norm_w, i64 %off
+  %nw  = load <4 x float>, ptr addrspace(1) %pnw, align 16
+
+  %mv0 = extractelement <4 x float> %mv, i32 0
+  %mv1 = extractelement <4 x float> %mv, i32 1
+  %mv2 = extractelement <4 x float> %mv, i32 2
+  %mv3 = extractelement <4 x float> %mv, i32 3
+  %nw0 = extractelement <4 x float> %nw, i32 0
+  %nw1 = extractelement <4 x float> %nw, i32 1
+  %nw2 = extractelement <4 x float> %nw, i32 2
+  %nw3 = extractelement <4 x float> %nw, i32 3
+
+  %x0a = fmul float %mv0, %inv
+  %x0  = fmul float %x0a, %nw0
+  %x1a = fmul float %mv1, %inv
+  %x1  = fmul float %x1a, %nw1
+  %x2a = fmul float %mv2, %inv
+  %x2  = fmul float %x2a, %nw2
+  %x3a = fmul float %mv3, %inv
+  %x3  = fmul float %x3a, %nw3
+
+  br i1 %do_sf, label %st_f32, label %do_fwht
+
+st_f32:
+  %fv0 = insertelement <4 x float> undef, float %x0, i32 0
+  %fv1 = insertelement <4 x float> %fv0,  float %x1, i32 1
+  %fv2 = insertelement <4 x float> %fv1,  float %x2, i32 2
+  %fv3 = insertelement <4 x float> %fv2,  float %x3, i32 3
+  store <4 x float> %fv3, ptr addrspace(1) %pmv, align 16
+  br label %do_fwht
+
+do_fwht:
+  %ps  = getelementptr inbounds half, ptr addrspace(1) %su_f16, i64 %off
+  %sh4 = load <4 x half>, ptr addrspace(1) %ps, align 8
+  %sf4 = fpext <4 x half> %sh4 to <4 x float>
+  %s0f = extractelement <4 x float> %sf4, i32 0
+  %s1f = extractelement <4 x float> %sf4, i32 1
+  %s2f = extractelement <4 x float> %sf4, i32 2
+  %s3f = extractelement <4 x float> %sf4, i32 3
+  %a0  = fmul float %x0, %s0f
+  %a1  = fmul float %x1, %s1f
+  %a2  = fmul float %x2, %s2f
+  %a3  = fmul float %x3, %s3f
+
+  %b0 = fadd float %a0, %a1
+  %b1 = fsub float %a0, %a1
+  %b2 = fadd float %a2, %a3
+  %b3 = fsub float %a2, %a3
+  %c0 = fadd float %b0, %b2
+  %c1f = fadd float %b1, %b3
+  %c2 = fsub float %b0, %b2
+  %c3 = fsub float %b1, %b3
+
+  %p00 = call float @w32_xor(float %c0, i32 1055)
+  %p01 = call float @w32_xor(float %c1f, i32 1055)
+  %p02 = call float @w32_xor(float %c2, i32 1055)
+  %p03 = call float @w32_xor(float %c3, i32 1055)
+  %d0a = fadd float %c0, %p00
+  %d0s = fsub float %p00, %c0
+  %d0  = select i1 %n0, float %d0s, float %d0a
+  %d1a = fadd float %c1f, %p01
+  %d1s = fsub float %p01, %c1f
+  %d1  = select i1 %n0, float %d1s, float %d1a
+  %d2a = fadd float %c2, %p02
+  %d2s = fsub float %p02, %c2
+  %d2  = select i1 %n0, float %d2s, float %d2a
+  %d3a = fadd float %c3, %p03
+  %d3s = fsub float %p03, %c3
+  %d3  = select i1 %n0, float %d3s, float %d3a
+
+  %p10 = call float @w32_xor(float %d0, i32 2079)
+  %p11 = call float @w32_xor(float %d1, i32 2079)
+  %p12 = call float @w32_xor(float %d2, i32 2079)
+  %p13 = call float @w32_xor(float %d3, i32 2079)
+  %e0a = fadd float %d0, %p10
+  %e0s = fsub float %p10, %d0
+  %e0  = select i1 %n1, float %e0s, float %e0a
+  %e1a = fadd float %d1, %p11
+  %e1s = fsub float %p11, %d1
+  %e1  = select i1 %n1, float %e1s, float %e1a
+  %e2a = fadd float %d2, %p12
+  %e2s = fsub float %p12, %d2
+  %e2  = select i1 %n1, float %e2s, float %e2a
+  %e3a = fadd float %d3, %p13
+  %e3s = fsub float %p13, %d3
+  %e3  = select i1 %n1, float %e3s, float %e3a
+
+  %p20 = call float @w32_xor(float %e0, i32 4127)
+  %p21 = call float @w32_xor(float %e1, i32 4127)
+  %p22 = call float @w32_xor(float %e2, i32 4127)
+  %p23 = call float @w32_xor(float %e3, i32 4127)
+  %f0a = fadd float %e0, %p20
+  %f0s = fsub float %p20, %e0
+  %f0  = select i1 %n2, float %f0s, float %f0a
+  %f1a = fadd float %e1, %p21
+  %f1s = fsub float %p21, %e1
+  %f1  = select i1 %n2, float %f1s, float %f1a
+  %f2a = fadd float %e2, %p22
+  %f2s = fsub float %p22, %e2
+  %f2  = select i1 %n2, float %f2s, float %f2a
+  %f3a = fadd float %e3, %p23
+  %f3s = fsub float %p23, %e3
+  %f3  = select i1 %n2, float %f3s, float %f3a
+
+  %p30 = call float @w32_xor(float %f0, i32 8223)
+  %p31 = call float @w32_xor(float %f1, i32 8223)
+  %p32 = call float @w32_xor(float %f2, i32 8223)
+  %p33 = call float @w32_xor(float %f3, i32 8223)
+  %g0a = fadd float %f0, %p30
+  %g0s = fsub float %p30, %f0
+  %g0  = select i1 %n3, float %g0s, float %g0a
+  %g1a = fadd float %f1, %p31
+  %g1s = fsub float %p31, %f1
+  %g1  = select i1 %n3, float %g1s, float %g1a
+  %g2a = fadd float %f2, %p32
+  %g2s = fsub float %p32, %f2
+  %g2  = select i1 %n3, float %g2s, float %g2a
+  %g3a = fadd float %f3, %p33
+  %g3s = fsub float %p33, %f3
+  %g3  = select i1 %n3, float %g3s, float %g3a
+
+  %p40 = call float @w32_xor16(float %g0)
+  %p41 = call float @w32_xor16(float %g1)
+  %p42 = call float @w32_xor16(float %g2)
+  %p43 = call float @w32_xor16(float %g3)
+  %h0a = fadd float %g0, %p40
+  %h0s = fsub float %p40, %g0
+  %h0r = select i1 %n4, float %h0s, float %h0a
+  %h1a = fadd float %g1, %p41
+  %h1s = fsub float %p41, %g1
+  %h1r = select i1 %n4, float %h1s, float %h1a
+  %h2a = fadd float %g2, %p42
+  %h2s = fsub float %p42, %g2
+  %h2r = select i1 %n4, float %h2s, float %h2a
+  %h3a = fadd float %g3, %p43
+  %h3s = fsub float %p43, %g3
+  %h3r = select i1 %n4, float %h3s, float %h3a
+
+  %y0 = fmul float %h0r, 0x3FB6A09E60000000
+  %y1 = fmul float %h1r, 0x3FB6A09E60000000
+  %y2 = fmul float %h2r, 0x3FB6A09E60000000
+  %y3 = fmul float %h3r, 0x3FB6A09E60000000
+
+  %ay0 = call float @llvm.fabs.f32(float %y0)
+  %ay1 = call float @llvm.fabs.f32(float %y1)
+  %ay2 = call float @llvm.fabs.f32(float %y2)
+  %ay3 = call float @llvm.fabs.f32(float %y3)
+  %m01 = call float @llvm.maxnum.f32(float %ay0, float %ay1)
+  %m23 = call float @llvm.maxnum.f32(float %ay2, float %ay3)
+  %ml  = call float @llvm.maxnum.f32(float %m01, float %m23)
+  %amax = call float @w32_max(float %ml)
+
+  %sc   = fmul float %amax, 0x3F80204080000000
+  %nz   = fcmp ogt float %amax, 0.0
+  %rcp  = call float @llvm.amdgcn.rcp.f32(float %amax)
+  %inv0 = fmul float 127.0, %rcp
+  %invq = select i1 %nz, float %inv0, float 0.0
+
+  %yf0 = fmul float %y0, %invq
+  %yf1 = fmul float %y1, %invq
+  %yf2 = fmul float %y2, %invq
+  %yf3 = fmul float %y3, %invq
+  %qr0 = call float @llvm.rint.f32(float %yf0)
+  %qr1 = call float @llvm.rint.f32(float %yf1)
+  %qr2 = call float @llvm.rint.f32(float %yf2)
+  %qr3 = call float @llvm.rint.f32(float %yf3)
+  %qc0a = call float @llvm.maxnum.f32(float %qr0, float -127.0)
+  %qc0  = call float @llvm.minnum.f32(float %qc0a, float 127.0)
+  %qc1a = call float @llvm.maxnum.f32(float %qr1, float -127.0)
+  %qc1  = call float @llvm.minnum.f32(float %qc1a, float 127.0)
+  %qc2a = call float @llvm.maxnum.f32(float %qr2, float -127.0)
+  %qc2  = call float @llvm.minnum.f32(float %qc2a, float 127.0)
+  %qc3a = call float @llvm.maxnum.f32(float %qr3, float -127.0)
+  %qc3  = call float @llvm.minnum.f32(float %qc3a, float 127.0)
+  %qi0 = fptosi float %qc0 to i32
+  %qi1 = fptosi float %qc1 to i32
+  %qi2 = fptosi float %qc2 to i32
+  %qi3 = fptosi float %qc3 to i32
+
+  %b0m = and i32 %qi0, 255
+  %b1m = and i32 %qi1, 255
+  %b2m = and i32 %qi2, 255
+  %b3m = and i32 %qi3, 255
+  %b1s = shl i32 %b1m, 8
+  %b2s = shl i32 %b2m, 16
+  %b3s = shl i32 %b3m, 24
+  %pk01 = or i32 %b0m, %b1s
+  %pk23 = or i32 %b2s, %b3s
+  %pk   = or i32 %pk01, %pk23
+  %xoff0 = shl i64 %gblk64, 7
+  %xoff  = add i64 %xoff0, %l4_64
+  %pi8   = getelementptr inbounds i8, ptr addrspace(1) %out_i8, i64 %xoff
+  store i32 %pk, ptr addrspace(1) %pi8, align 4
+
+  %s01 = add i32 %qi0, %qi1
+  %s23 = add i32 %qi2, %qi3
+  %sl  = add i32 %s01, %s23
+  %sg  = call i32 @w32_sum_i32(i32 %sl)
+  br i1 %l0, label %st_meta, label %bnext
+
+st_meta:
+  %psc = getelementptr inbounds float, ptr addrspace(1) %out_sc, i64 %gblk64
+  store float %sc, ptr addrspace(1) %psc, align 4
+  %sgf = sitofp i32 %sg to float
+  %sm8 = fmul float %sgf, 8.0
+  %psm = getelementptr inbounds float, ptr addrspace(1) %out_sum8, i64 %gblk64
+  store float %sm8, ptr addrspace(1) %psm, align 4
+  br label %bnext
+
+bnext:
+  %j_n = add i32 %j, 1
+  br label %bloop
 
 exit:
   ret void

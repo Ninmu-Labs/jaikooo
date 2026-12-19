@@ -75,9 +75,9 @@ $(HSACO_NANO): src/kernels/gfx1151/nano_kernels.ll src/kernels/gfx1151/nano_turb
 $(HSACO_NANO_ZST): $(HSACO_NANO)
 	zstd -22 --ultra -q -f $< -o $@
 
-$(NANO): $(HSACO_NANO_ZST) src/nano/nano_assets.c src/nano/nano_engine.c src/nano/nano_main.c src/nano/nano_engine.h src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c src/jaikooo.h
+$(NANO): $(HSACO_NANO_ZST) src/nano/nano_assets.c src/nano/nano_engine.c src/nano/nano_server.c src/nano/nano_main.c src/nano/nano_engine.h src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c src/jaikooo.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS_SIZE) src/nano/nano_assets.c src/nano/nano_engine.c src/nano/nano_main.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c -o $@ $(LDFLAGS)
+	$(CC) $(CFLAGS_SIZE) -DJKO_NANO_TOK src/nano/nano_assets.c src/nano/nano_engine.c src/nano/nano_server.c src/nano/nano_main.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c -o $@ $(LDFLAGS)
 	@ls -lh $@
 
 $(HSACO_DS41): src/kernels/gfx1151/ds41_kernels.ll src/kernels/gfx1151/ds41_phase2.ll src/kernels/gfx1151/ds41_wave4.ll src/kernels/gfx1151/ds41_wave5.ll src/kernels/gfx1151/ds41_wave6.ll src/kernels/gfx1151/ds41_wave7.ll src/kernels/gfx1151/ds41_wave8.ll src/kernels/gfx1151/ds41_wave8c.ll src/kernels/gfx1151/ds41_wave9.ll src/kernels/gfx1151/ds41_wave10.ll src/kernels/gfx1151/ds41_wave11.ll src/kernels/gfx1151/ds41_wave12.ll tools/gfx1151_build.py
@@ -141,7 +141,7 @@ $(STLIB): $(LIB_OBJS)
 
 $(PKGCFG): Makefile FORCE
 	@mkdir -p $(BUILD)
-	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: jaikooo\nDescription: Bare-metal Linux LLM engine for AMD Strix Halo (Ninmu Labs)\nVersion: 2.12.0\nLibs: -L$${libdir} -ljaikooo\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
+	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: jaikooo\nDescription: Bare-metal Linux LLM engine for AMD Strix Halo (Ninmu Labs)\nVersion: 2.13.0\nLibs: -L$${libdir} -ljaikooo\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
 
 OMARCHY_DIR := packaging/omarchy
 STAGE := $(DESTDIR)$(PREFIX)

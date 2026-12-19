@@ -55,15 +55,21 @@ typedef struct {
 
 typedef struct {
     int      prompt_tokens;
+    int      prefix_cached_toks;// Prefix KV+GDP tokens reused from checkpoint cache
     int      generated_tokens;
     double   load_s;
     double   prefill_ms;
     double   prefill_tps;
     double   decode_s;
     double   decode_tps;
-    double   spec_accept_len;
-    uint64_t spec_steps;
-    uint64_t spec_accepted;
+    double   spec_accept_len;   // Inclusive: actual emitted tokens / ALL decode rounds (incl. B=1)
+    uint64_t spec_steps;        // Total decode rounds (spec + B=1 fallback)
+    uint64_t spec_accepted;     // Total verified draft tokens accepted (excluding bonus)
+    uint64_t spec_drafted;      // Total draft tokens submitted to verifier
+    uint64_t mtp_calls;         // Total MTP forward calls (draft steps)
+    uint64_t plu_rounds;        // Rounds using suffix/PLU (including MTP->Suffix chains)
+    uint64_t mtp_pos_att[4];    // Per-step MTP attempts (steps 0..3)
+    uint64_t mtp_pos_acc[4];    // Per-step MTP accepts  (steps 0..3)
     double   watts;
     double   rss_mib;
     double   gpu_gib;
@@ -86,8 +92,12 @@ int  nano_assets_unpack(uint8_t **out_hsaco, size_t *out_sz);
 nano_engine_t *nano_open(const char *gguf_path, const char *mtp_path, const nano_config_t *cfg);
 void           nano_close(nano_engine_t *e);
 void           nano_reset(nano_engine_t *e);
+void           nano_sessions_reset(nano_engine_t *e);
+const char    *nano_model_name(const nano_engine_t *e);
+uint32_t       nano_max_ctx(const nano_engine_t *e);
 
 int      nano_encode(const nano_engine_t *e, const char *text, bool add_bos, uint32_t *out, int max_out);
+int      nano_encode_plain(const nano_engine_t *e, const char *text, uint32_t *out, int max_out);
 int      nano_decode(const nano_engine_t *e, uint32_t tok_id, char *buf, size_t buf_sz);
 uint32_t nano_eos_id(const nano_engine_t *e);
 uint32_t nano_bos_id(const nano_engine_t *e);
@@ -107,6 +117,17 @@ int nano_generate(
     void                *cb_user,
     nano_stats_t        *out_stats);
 
+int nano_generate_cached(
+    nano_engine_t       *e,
+    const uint32_t      *prompt_toks,
+    uint32_t             n_prompt,
+    uint32_t             ckpt_hint_pos,
+    int                  max_tokens,
+    const nano_sample_t *sp,
+    nano_tok_cb_t        cb,
+    void                *cb_user,
+    nano_stats_t        *out_stats);
+
 // Concurrent multi-session continuous-batching benchmark (S = 1..8)
 int nano_bench_concurrent(
     nano_engine_t  *e,
@@ -119,6 +140,7 @@ int nano_bench_concurrent(
     double         *out_watts);
 
 int nano_serve_http(nano_engine_t *e, const char *bind_addr, int port);
+int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl);
 
 #ifdef __cplusplus
 }

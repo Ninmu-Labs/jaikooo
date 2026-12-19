@@ -292,6 +292,7 @@ static inline bool is_ascii_space(unsigned char c) { return c == ' ' || c == '\t
 static inline bool is_newline(unsigned char c)     { return c == '\n' || c == '\r'; }
 static inline bool is_ws(unsigned char c)          { return is_ascii_space(c) || is_newline(c); }
 
+#ifndef JKO_NANO_TOK
 static bool is_special_at(const jko_tokenizer_t *t, const char *text, size_t i, size_t len, uint32_t *out_id, size_t *out_len) {
     size_t sl = 0;
 #ifdef JKO_BRAID_TOK
@@ -372,13 +373,70 @@ static size_t o200k_match_word(const jko_tokenizer_t *t, const char *s, size_t i
     }
     return 0;
 }
+#endif
+
+#ifdef JKO_NANO_TOK
+// Mistral Tekken-num3 word matcher: CamelCase-aware, no English contractions!
+static size_t tekken_match_word(const char *s, size_t i, size_t len) {
+    size_t p = i;
+    unsigned char c = (unsigned char)s[p];
+    if (!is_newline(c) && !is_ascii_letter(c) && !is_ascii_digit(c) && c < 0x80) {
+        if (p + 1 < len && (is_ascii_letter((unsigned char)s[p + 1]) || (unsigned char)s[p + 1] >= 0x80)) p++;
+        else return 0;
+    }
+    size_t u0 = p;
+    while (p < len && is_ascii_upper((unsigned char)s[p])) p++;
+    if (p < len && is_ascii_lower_or_utf8((unsigned char)s[p])) {
+        while (p < len && is_ascii_lower_or_utf8((unsigned char)s[p])) p++;
+        return p;
+    }
+    if (p > u0) return p;
+    return 0;
+}
+#endif
 
 int jko_tokenizer_encode(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out) {
-    // Qwen2/Qwen4 GPT-2 byte-level BPE pre-tokenizer, plus o200k / inkling2 pre-tokenizer!
+    // Qwen2/Qwen4 GPT-2 byte-level BPE pre-tokenizer, plus o200k / inkling2 / tekken-num3 pre-tokenizer!
     size_t len = strlen(text);
     int total = 0;
     size_t i = 0;
     while (i < len && total < max_out) {
+#ifdef JKO_NANO_TOK
+        // Tekken-num3 pre-tokenizer (Mistral 5 Nano): plain text only (control tokens emitted by template!)
+        size_t start = i;
+        unsigned char c0 = (unsigned char)text[i];
+        size_t we = (!is_ascii_digit(c0)) ? tekken_match_word(text, i, len) : 0;
+        if (we > i) {
+            i = we;
+        } else if (is_ascii_digit(c0)) {
+            // Right-aligned groups of 3 digits (\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})))
+            size_t d_end = i;
+            while (d_end < len && is_ascii_digit((unsigned char)text[d_end])) d_end++;
+            size_t rem = (d_end - i) % 3;
+            i += (rem ? rem : 3);
+        } else if ((!is_ws(c0) && !is_ascii_letter(c0) && !is_ascii_digit(c0)) ||
+                   (c0 == ' ' && i + 1 < len && !is_ws((unsigned char)text[i + 1]) &&
+                    !is_ascii_letter((unsigned char)text[i + 1]) && !is_ascii_digit((unsigned char)text[i + 1]))) {
+            if (c0 == ' ') i++;
+            while (i < len && !is_ws((unsigned char)text[i]) &&
+                   !is_ascii_letter((unsigned char)text[i]) && !is_ascii_digit((unsigned char)text[i])) i++;
+            while (i < len && (is_newline((unsigned char)text[i]) || text[i] == '/')) i++;
+        } else if (is_ws(c0)) {
+            size_t j = i;
+            size_t last_nl = SIZE_MAX;
+            while (j < len && is_ws((unsigned char)text[j])) {
+                if (is_newline((unsigned char)text[j])) last_nl = j;
+                j++;
+            }
+            if (last_nl != SIZE_MAX) i = last_nl + 1;
+            else if (j < len && j - i > 1) i = j - 1;
+            else i = j;
+        } else {
+            i++;
+        }
+        if (i == start) i++;
+        total += bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total);
+#else
         uint32_t sp_id = 0;
         size_t   sp_len = 0;
         if (is_special_at(t, text, i, len, &sp_id, &sp_len)) {
@@ -476,6 +534,7 @@ int jko_tokenizer_encode(const jko_tokenizer_t *t, const char *text, uint32_t *o
 
         if (i == start) i++;
         total += bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total);
+#endif
     }
     return total;
 }

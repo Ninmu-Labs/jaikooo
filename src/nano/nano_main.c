@@ -15,13 +15,15 @@
 
 static void print_usage(const char *argv0) {
     fprintf(stderr,
-        "jaikooo-nano v1.0 — Bare-Metal Mistral 5 Nano (95B-A7B) Engine for AMD Strix Halo (gfx1151)\n"
+        "jaikooo-nano v2.13.0 — Bare-Metal Mistral 5 Nano (95B-A7B) Engine for AMD Strix Halo (gfx1151)\n"
         "Usage:\n"
         "  %s verify -m <model.gguf> [-p <prompt>] [--trunk q8|i4|i4-all]\n"
         "  %s run    -m <model.gguf> [--mtp <mtp.gguf>] [-p <prompt>] [-n <toks>] [--trunk q8|i4|i4-all] [--temp <t>] [--no-plu] [--no-mtp] [--chat]\n"
         "  %s bench  -m <model.gguf> [--mtp <mtp.gguf>] [--pp <len>] [--tg <len>] [--runs <r>] [--sessions <1..8>] [--workload prose|code|edit] [--trunk q8|i4|i4-all] [--no-plu] [--no-mtp]\n"
-        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all]\n",
-        argv0, argv0, argv0, argv0);
+        "  %s suite  -m <model.gguf> [--mtp <mtp.gguf>] [--trunk q8|i4|i4-all] [--long] [--profile]\n"
+        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all] [--telemetry-jsonl <path>]\n"
+        "Default --trunk is q8 (100%% lossless stock GGUF, proven 90%% vs 69.5%% on long-horizon coding; use --trunk i4-all for max raw/cold speed).\n",
+        argv0, argv0, argv0, argv0, argv0);
 }
 
 static int parse_trunk_mode(const char *s) {
@@ -75,7 +77,7 @@ static int cmd_verify(int argc, char **argv) {
 static int cmd_run(int argc, char **argv) {
     const char *model = NULL, *mtp = NULL;
     const char *prompt = "The capital of France is";
-    int max_toks = 128, trunk_mode = NANO_TRUNK_I4_ALL, mtp_steps = 3, mtp_sl = NANO_VOCAB;
+    int max_toks = 128, trunk_mode = NANO_TRUNK_Q8, mtp_steps = 3, mtp_sl = NANO_VOCAB;
     float temp = 0.0f;
     bool chat = false, use_plu = true, use_mtp = true;
     uint32_t max_ctx = 32768;
@@ -135,7 +137,7 @@ static int cmd_run(int argc, char **argv) {
 static int cmd_bench(int argc, char **argv) {
     const char *model = NULL, *mtp = NULL, *workload = "prose";
     int pp_len = 512, tg_len = 128, runs = 3, sessions = 1;
-    int trunk_mode = NANO_TRUNK_I4_ALL, mtp_steps = 3, mtp_sl = NANO_VOCAB;
+    int trunk_mode = NANO_TRUNK_Q8, mtp_steps = 3, mtp_sl = NANO_VOCAB;
     bool use_plu = true, use_mtp = true;
     uint32_t max_ctx = 32768;
 
@@ -259,7 +261,7 @@ static bool hash_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
 
 static int cmd_suite(int argc, char **argv) {
     const char *model = NULL, *mtp = NULL;
-    int trunk_mode = NANO_TRUNK_I4_ALL;
+    int trunk_mode = NANO_TRUNK_Q8;
     bool do_long = false, do_profile = false;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
@@ -332,36 +334,57 @@ static int cmd_suite(int argc, char **argv) {
     printf("[SUITE] Prefill pp512  (B=512  WMMA): %.1f tok/s (runs: %.1f, %.1f, %.1f)\n", pps[1], pps[0], pps[1], pps[2]);
 
     if (do_long) {
+        // Boundary parity check crossing pos=2048 sparse indexer threshold!
+        hash_cap_t bc_off = {14695981039346656037ULL, 0, {0}, 0};
+        hash_cap_t bc_on  = {14695981039346656037ULL, 0, {0}, 0};
+        nano_set_spec(e, false, false);
+        nano_generate(e, plong, 2044, 32, &sp, hash_tok_cb, &bc_off, &st);
+        nano_set_spec(e, (mtp != NULL), true);
+        nano_generate(e, plong, 2044, 32, &sp, hash_tok_cb, &bc_on, &st);
+        printf("[QUALITY] Sparse-2048 boundary parity: spec_off=%016llx (%d tok) vs spec_on=%016llx (%d tok) -> %s\n",
+               (unsigned long long)bc_off.hash, bc_off.count,
+               (unsigned long long)bc_on.hash, bc_on.count,
+               (bc_off.hash == bc_on.hash && bc_off.count == bc_on.count) ? "EXACT MATCH (PASS)" : "MISMATCH");
+
         nano_generate(e, plong, 3200, 64, &sp, NULL, NULL, &st);
         printf("[SUITE] Context 3.2k   (B=1024 WMMA): pp3200 = %7.1f tok/s | tg64 = %6.2f tok/s | AL = %.2f | %.1f W\n",
                st.prefill_tps, st.decode_tps, st.spec_accept_len, st.watts);
         nano_generate(e, plong, 30600, 64, &sp, NULL, NULL, &st);
-        printf("[SUITE] Context 30.6k  (Sparse Idx ): pp30.6k= %7.1f tok/s | tg64 = %6.2f tok/s | AL = %.2f | %.1f W\n",
+        printf("[SUITE] Context 30.6k  (GPU Top-2K ): pp30.6k= %7.1f tok/s | tg64 = %6.2f tok/s | AL = %.2f | %.1f W\n",
                st.prefill_tps, st.decode_tps, st.spec_accept_len, st.watts);
     }
 
-    // 6. Speculative (MTP + PLU) on prose, code, tables, and code-edit (median of 3!)
-    const char *prompts[4] = {
+    // 6. Speculative (MTP + PLU) on prose, code, tables, short edit, and held-out multi-hunk repo edit (median of 3!)
+    const char *prompts[5] = {
         "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Explain how modern unified memory architectures improve LLM inference bandwidth on APUs in two clear paragraphs.[/INST][THINK][/THINK]",
         "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Write a complete, clean C implementation of a lock-free ring buffer with init, push, pop, and size functions.[/INST][THINK][/THINK]```c\n",
         "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Create a clean Markdown comparison table of 10 sorting algorithms with columns: Algorithm, Best, Average, Worst, Space, Stable.[/INST][THINK][/THINK]\n| Algorithm |",
-        "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Rewrite the following C struct and functions verbatim, renaming `vec3` to `vec3f` and `float` to `double`:\n```c\ntypedef struct { float x, y, z; } vec3;\nstatic inline vec3 vec3_add(vec3 a, vec3 b) { return (vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }\nstatic inline vec3 vec3_sub(vec3 a, vec3 b) { return (vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }\nstatic inline vec3 vec3_mul(vec3 a, float s) { return (vec3){a.x * s, a.y * s, a.z * s}; }\nstatic inline float vec3_dot(vec3 a, vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }\nstatic inline vec3 vec3_cross(vec3 a, vec3 b) { return (vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }\nstatic inline float vec3_len(vec3 a) { return sqrtf(vec3_dot(a, a)); }\nstatic inline vec3 vec3_norm(vec3 a) { float l = vec3_len(a); return l > 0 ? vec3_mul(a, 1.0f / l) : a; }\n```\n[/INST][THINK][/THINK]```c\n"
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Rewrite the following C struct and functions verbatim, renaming `vec3` to `vec3f` and `float` to `double`:\n```c\ntypedef struct { float x, y, z; } vec3;\nstatic inline vec3 vec3_add(vec3 a, vec3 b) { return (vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }\nstatic inline vec3 vec3_sub(vec3 a, vec3 b) { return (vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }\nstatic inline vec3 vec3_mul(vec3 a, float s) { return (vec3){a.x * s, a.y * s, a.z * s}; }\nstatic inline float vec3_dot(vec3 a, vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }\nstatic inline vec3 vec3_cross(vec3 a, vec3 b) { return (vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }\nstatic inline float vec3_len(vec3 a) { return sqrtf(vec3_dot(a, a)); }\nstatic inline vec3 vec3_norm(vec3 a) { float l = vec3_len(a); return l > 0 ? vec3_mul(a, 1.0f / l) : a; }\n```\n[/INST][THINK][/THINK]```c\n",
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Update this C HTTP cache module to (1) add a `uint64_t hits` counter to `cache_entry_t`, (2) increment `hits` on `cache_get`, and (3) return `-ENOSPC` instead of `-1` when `cache_put` is full. Output the complete updated code verbatim:\n```c\ntypedef struct {\n    char key[64];\n    uint8_t *data;\n    size_t len;\n    uint64_t expires_ms;\n    bool valid;\n} cache_entry_t;\n\ntypedef struct {\n    cache_entry_t *slots;\n    size_t cap;\n    size_t count;\n} http_cache_t;\n\nint cache_init(http_cache_t *c, size_t cap) {\n    c->slots = calloc(cap, sizeof(cache_entry_t));\n    if (!c->slots) return -ENOMEM;\n    c->cap = cap;\n    c->count = 0;\n    return 0;\n}\n\nconst uint8_t *cache_get(http_cache_t *c, const char *key, size_t *out_len, uint64_t now_ms) {\n    for (size_t i = 0; i < c->cap; i++) {\n        cache_entry_t *e = &c->slots[i];\n        if (e->valid && strcmp(e->key, key) == 0) {\n            if (e->expires_ms > 0 && now_ms >= e->expires_ms) { e->valid = false; c->count--; return NULL; }\n            if (out_len) *out_len = e->len;\n            return e->data;\n        }\n    }\n    return NULL;\n}\n\nint cache_put(http_cache_t *c, const char *key, const uint8_t *data, size_t len, uint64_t ttl_ms, uint64_t now_ms) {\n    for (size_t i = 0; i < c->cap; i++) {\n        cache_entry_t *e = &c->slots[i];\n        if (!e->valid) {\n            strncpy(e->key, key, sizeof(e->key) - 1);\n            e->key[sizeof(e->key) - 1] = '\\0';\n            e->data = malloc(len);\n            if (!e->data) return -ENOMEM;\n            memcpy(e->data, data, len);\n            e->len = len;\n            e->expires_ms = ttl_ms ? (now_ms + ttl_ms) : 0;\n            e->valid = true;\n            c->count++;\n            return 0;\n        }\n    }\n    return -1;\n}\n```\n[/INST][THINK][/THINK]```c\n"
     };
-    const char *wlabels[4] = {"prose", "code", "table", "edit"};
-    uint32_t wtoks[1024];
-    for (int w = 0; w < 4; w++) {
-        int wn = nano_encode(e, prompts[w], true, wtoks, 1024);
+    const char *wlabels[5] = {"prose", "code", "table", "edit", "repo"};
+    uint32_t wtoks[2048];
+    for (int w = 0; w < 5; w++) {
+        int wn = nano_encode(e, prompts[w], true, wtoks, 2048);
         double tgs[3], als[3], ws[3];
         hash_cap_t pv = {0};
+        nano_stats_t last_st = {0};
         for (int r = 0; r < 3; r++) {
-            nano_generate(e, wtoks, (uint32_t)wn, 128, &sp, r == 0 ? hash_tok_cb : NULL, &pv, &st);
+            nano_generate(e, wtoks, (uint32_t)wn, 192, &sp, r == 0 ? hash_tok_cb : NULL, &pv, &st);
             tgs[r] = st.decode_tps; als[r] = st.spec_accept_len; ws[r] = st.watts;
+            if (r == 0) last_st = st;
         }
         qsort(tgs, 3, sizeof(double), cmp_dbl);
         qsort(als, 3, sizeof(double), cmp_dbl);
         qsort(ws,  3, sizeof(double), cmp_dbl);
-        printf("[SUITE] S=1 %-5s (MTP+PLU): tg128 = %6.2f tok/s | AL = %.2f | %.1f W (%.2f tok/J) | \"%s\"\n",
-               wlabels[w], tgs[1], als[1], ws[1], ws[1] > 0.1 ? tgs[1] / ws[1] : 0.0, pv.preview);
+        double p0 = last_st.mtp_pos_att[0] ? (100.0 * (double)last_st.mtp_pos_acc[0] / (double)last_st.mtp_pos_att[0]) : 0.0;
+        double p1 = last_st.mtp_pos_att[1] ? (100.0 * (double)last_st.mtp_pos_acc[1] / (double)last_st.mtp_pos_att[1]) : 0.0;
+        printf("[SUITE] S=1 %-5s (MTP+PLU): tg192 = %6.2f tok/s | AL = %.2f (p0=%.0f%%/%llu p1=%.0f%%/%llu plu=%llu/%llu) | %.1f W | \"%s\"\n",
+               wlabels[w], tgs[1], als[1],
+               p0, (unsigned long long)last_st.mtp_pos_att[0],
+               p1, (unsigned long long)last_st.mtp_pos_att[1],
+               (unsigned long long)last_st.plu_rounds, (unsigned long long)last_st.spec_steps,
+               ws[1], pv.preview);
     }
 
     // 7. Concurrent multi-session continuous batching: S=4 and S=8!
@@ -378,183 +401,11 @@ static int cmd_suite(int argc, char **argv) {
     return 0;
 }
 
-// ---------- Minimal OpenAI-Compatible HTTP Server ----------
-
-static volatile sig_atomic_t g_stop = 0;
-static void on_sig(int s) { (void)s; g_stop = 1; }
-
-static void json_escape_append(char *dst, size_t cap, size_t *len, const char *s) {
-    for (; *s && *len + 6 < cap; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') { dst[(*len)++] = '\\'; dst[(*len)++] = (char)c; }
-        else if (c == '\n') { dst[(*len)++] = '\\'; dst[(*len)++] = 'n'; }
-        else if (c == '\r') { dst[(*len)++] = '\\'; dst[(*len)++] = 'r'; }
-        else if (c == '\t') { dst[(*len)++] = '\\'; dst[(*len)++] = 't'; }
-        else if (c >= 0x20) { dst[(*len)++] = (char)c; }
-    }
-    dst[*len] = '\0';
-}
-
-typedef struct {
-    int fd; bool stream; char *out_buf; size_t out_len, out_cap; char req_id[40];
-} http_cb_ctx_t;
-
-static bool http_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
-    (void)tok_id;
-    http_cb_ctx_t *c = (http_cb_ctx_t *)user;
-    if (c->stream) {
-        char esc[512]; size_t el = 0; esc[0] = '\0';
-        json_escape_append(esc, sizeof(esc), &el, utf8);
-        char pkt[1024];
-        int n = snprintf(pkt, sizeof(pkt),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"mistral5-nano\","
-            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
-            c->req_id, esc);
-        return send(c->fd, pkt, (size_t)n, MSG_NOSIGNAL) > 0;
-    } else {
-        size_t sl = strlen(utf8);
-        if (c->out_len + sl + 1 > c->out_cap) {
-            c->out_cap = (c->out_cap + sl + 4096) * 2;
-            c->out_buf = realloc(c->out_buf, c->out_cap);
-        }
-        memcpy(c->out_buf + c->out_len, utf8, sl + 1);
-        c->out_len += sl;
-        return true;
-    }
-}
-
-static const char *find_json_str(const char *body, const char *key, char *out, size_t cap) {
-    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(body, pat);
-    if (!p) return NULL;
-    p += strlen(pat);
-    while (*p == ' ' || *p == ':' || *p == '\t' || *p == '\n') p++;
-    if (*p == '[') {
-        // Native OpenAI typed content array: [{"type":"text","text":"..."}]
-        const char *tp = strstr(p, "\"text\"");
-        if (!tp) return NULL;
-        p = tp + 6;
-        while (*p == ' ' || *p == ':' || *p == '\t' || *p == '\n') p++;
-    }
-    if (*p != '"') return NULL;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < cap) {
-        if (*p == '\\' && p[1]) {
-            p++;
-            if (*p == 'n') out[n++] = '\n';
-            else if (*p == 't') out[n++] = '\t';
-            else if (*p == 'r') out[n++] = '\r';
-            else out[n++] = *p;
-        } else out[n++] = *p;
-        p++;
-    }
-    out[n] = '\0';
-    return out;
-}
-
-int nano_serve_http(nano_engine_t *e, const char *bind_addr, int port) {
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) { perror("socket"); return 1; }
-    int one = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
-    inet_pton(AF_INET, bind_addr, &addr.sin_addr);
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); close(srv); return 1; }
-    listen(srv, 16);
-    fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d\n", bind_addr, port);
-
-    uint64_t req_seq = 0;
-    while (!g_stop) {
-        int fd = accept(srv, NULL, NULL);
-        if (fd < 0) continue;
-        char *buf = calloc(1, 131072);
-        ssize_t n = recv(fd, buf, 131071, 0);
-        if (n <= 0) { free(buf); close(fd); continue; }
-
-        if (strncmp(buf, "GET /health", 11) == 0) {
-            const char *r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}";
-            send(fd, r, strlen(r), MSG_NOSIGNAL);
-        } else if (strncmp(buf, "GET /v1/models", 14) == 0) {
-            const char *b = "{\"object\":\"list\",\"data\":[{\"id\":\"mistral5-nano\",\"object\":\"model\"}]}";
-            char hdr[256];
-            int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n", strlen(b));
-            send(fd, hdr, (size_t)hl, MSG_NOSIGNAL);
-            send(fd, b, strlen(b), MSG_NOSIGNAL);
-        } else if (strstr(buf, "POST /v1/chat/completions") || strstr(buf, "POST /v1/completions")) {
-            const char *body = strstr(buf, "\r\n\r\n");
-            body = body ? body + 4 : "";
-            char prompt[32768] = {0};
-            if (!find_json_str(body, "content", prompt, sizeof(prompt)))
-                find_json_str(body, "prompt", prompt, sizeof(prompt));
-            bool stream = (strstr(body, "\"stream\":true") != NULL || strstr(body, "\"stream\": true") != NULL);
-            int max_toks = 256;
-            const char *mt = strstr(body, "\"max_tokens\"");
-            if (mt) { mt = strchr(mt, ':'); if (mt) max_toks = atoi(mt + 1); }
-            float temp = 0.0f;
-            const char *tp = strstr(body, "\"temperature\"");
-            if (tp) { tp = strchr(tp, ':'); if (tp) temp = strtof(tp + 1, NULL); }
-
-            char formatted[34000];
-            snprintf(formatted, sizeof(formatted),
-                     "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]%s[/INST]", prompt);
-            uint32_t *toks = malloc(32768 * sizeof(uint32_t));
-            int nt = nano_encode(e, formatted, true, toks, 32768);
-
-            http_cb_ctx_t ctx = { .fd = fd, .stream = stream, .out_buf = calloc(1, 4096), .out_cap = 4096 };
-            snprintf(ctx.req_id, sizeof(ctx.req_id), "chatcmpl-nano-%llu", (unsigned long long)(++req_seq));
-
-            if (stream) {
-                const char *sh = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                send(fd, sh, strlen(sh), MSG_NOSIGNAL);
-            }
-
-            nano_sample_t sp = { .temperature = temp, .top_p = 0.95f, .top_k = 40, .repeat_penalty = 1.0f };
-            nano_stats_t st = {0};
-            nano_generate(e, toks, (uint32_t)nt, max_toks, &sp, http_tok_cb, &ctx, &st);
-            const char *fr = (st.hit_eos) ? "stop" : "length";
-
-            if (stream) {
-                char endp[512];
-                int el = snprintf(endp, sizeof(endp),
-                    "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"mistral5-nano\","
-                    "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}\n\n"
-                    "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"mistral5-nano\","
-                    "\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n\ndata: [DONE]\n\n",
-                    ctx.req_id, fr, ctx.req_id, st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens);
-                send(fd, endp, (size_t)el, MSG_NOSIGNAL);
-            } else {
-                size_t ecap = ctx.out_len * 2 + 1024;
-                char *esc = malloc(ecap); size_t el = 0; esc[0] = '\0';
-                json_escape_append(esc, ecap, &el, ctx.out_buf);
-                char *resp = malloc(el + 1024);
-                int rl = snprintf(resp, el + 1024,
-                    "{\"id\":\"%s\",\"object\":\"chat.completion\",\"model\":\"mistral5-nano\","
-                    "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
-                    "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                    ctx.req_id, esc, fr, st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens);
-                char hdr[256];
-                int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", rl);
-                send(fd, hdr, (size_t)hl, MSG_NOSIGNAL);
-                send(fd, resp, (size_t)rl, MSG_NOSIGNAL);
-                free(resp); free(esc);
-            }
-            free(ctx.out_buf); free(toks);
-        } else {
-            const char *r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-            send(fd, r, strlen(r), MSG_NOSIGNAL);
-        }
-        free(buf); close(fd);
-    }
-    close(srv);
-    return 0;
-}
+// HTTP Server lives in src/nano/nano_server.c (full Mistral 5 Nano template, raw tok_id streaming tool calls, prefix checkpoint cache!)
 
 static int cmd_serve(int argc, char **argv) {
-    const char *model = NULL, *mtp = NULL, *host = "127.0.0.1";
-    int port = 8080, trunk_mode = NANO_TRUNK_I4_ALL;
+    const char *model = NULL, *mtp = NULL, *host = "127.0.0.1", *telem = NULL;
+    int port = 8080, trunk_mode = NANO_TRUNK_Q8;
     uint32_t max_ctx = 32768;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
@@ -564,17 +415,18 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--trunk") == 0 && i + 1 < argc) trunk_mode = parse_trunk_mode(argv[++i]);
+        else if (strcmp(argv[i], "--telemetry-jsonl") == 0 && i + 1 < argc) telem = argv[++i];
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }
     nano_config_t cfg = {
         .max_ctx = max_ctx, .max_batch = 1024, .max_sessions = 1,
         .trunk_mode = trunk_mode, .use_f16_router = true,
         .enable_mtp = (mtp != NULL), .enable_plu = true,
-        .mtp_steps = 3, .mtp_shortlist = 32768, .plu_max_draft = 7
+        .mtp_steps = 3, .mtp_shortlist = NANO_VOCAB, .plu_max_draft = 7
     };
     nano_engine_t *e = nano_open(model, mtp, &cfg);
     if (!e) return 1;
-    int rc = nano_serve_http(e, host, port);
+    int rc = nano_serve_http_ex(e, host, port, telem);
     nano_close(e);
     return rc;
 }
