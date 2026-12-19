@@ -42,7 +42,10 @@ typedef struct {
 typedef struct {
     uint32_t prompt_tokens;
     uint32_t gen_tokens;
+    uint32_t context_pos;
+    uint32_t prefix_cached_toks;
     double   prefill_ms;
+    double   ttft_ms;
     double   decode_ms;
     double   prefill_tps;
     double   decode_tps;
@@ -51,11 +54,14 @@ typedef struct {
     uint64_t engram_reads;
     double   nvme_wait_ms;
     double   resident_pct;
+    double   vram_gib;
     uint64_t draft_steps;
     uint64_t draft_accepted;
     double   draft_ms;
     uint64_t tree_steps;
     uint64_t tree_b_wins;
+    bool     hit_max_tokens;
+    bool     context_exhausted;
 } ds41_stats_t;
 
 ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cfg);
@@ -83,6 +89,8 @@ const char  *ds41_model_name(const ds41_engine_t *e);
 ds41_stats_t ds41_last_stats(const ds41_engine_t *e);
 bool         ds41_has_draft(const ds41_engine_t *e);
 double       ds41_tp_comm_ms(const ds41_engine_t *e);
+uint32_t     ds41_max_ctx(const ds41_engine_t *e);
+void         ds41_reset_all_slots(ds41_engine_t *e);
 
 // Wave 12D: Multi-session C=1..4 zero-copy KV slot switching + quantum-steppable concurrent generation
 #define DS41_MAX_SLOTS 4U

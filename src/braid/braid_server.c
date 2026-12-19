@@ -1,14 +1,18 @@
 // jaikooo-braid — Interactive Multi-Turn REPL (chat) & OpenAI-Compatible HTTP/SSE Server (serve)
 // Ninmu Labs (London, UK) — MIT License
 
+#include "../jaikooo.h"
 #include "ds41_engine.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -74,31 +78,92 @@ int braid_cmd_chat(ds41_engine_t *eng, uint32_t max_tok) {
     return 0;
 }
 
-// ---------- Minimal Zero-Dependency JSON & HTTP/1.1 + SSE Helpers ----------
+// ============================================================================
+// Dynamic String Buffer & Zero-Dependency Strict JSON Helpers
+// ============================================================================
 
-static void send_all(int fd, const char *buf, size_t len) {
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} sbuf_t;
+
+static void sbuf_free(sbuf_t *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len  = 0;
+    b->cap  = 0;
+}
+
+static bool sbuf_reserve(sbuf_t *b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) return true;
+    size_t ncap = b->cap ? b->cap * 2 : 256;
+    while (ncap < b->len + extra + 1) ncap *= 2;
+    char *nd = realloc(b->data, ncap);
+    if (!nd) return false;
+    b->data = nd;
+    b->cap  = ncap;
+    return true;
+}
+
+static bool sbuf_append(sbuf_t *b, const char *s, size_t n) {
+    if (n == 0) {
+        if (!b->data && !sbuf_reserve(b, 1)) return false;
+        if (b->data) b->data[b->len] = '\0';
+        return true;
+    }
+    if (!sbuf_reserve(b, n)) return false;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return true;
+}
+
+static bool sbuf_appends(sbuf_t *b, const char *s) {
+    return sbuf_append(b, s, strlen(s));
+}
+
+static bool sbuf_append_json_escaped(sbuf_t *b, const char *s, size_t len) {
+    if (!sbuf_reserve(b, len * 2 + 16)) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!sbuf_reserve(b, 8)) return false;
+        if      (c == '"')  { b->data[b->len++] = '\\'; b->data[b->len++] = '"'; }
+        else if (c == '\\') { b->data[b->len++] = '\\'; b->data[b->len++] = '\\'; }
+        else if (c == '\n') { b->data[b->len++] = '\\'; b->data[b->len++] = 'n'; }
+        else if (c == '\r') { b->data[b->len++] = '\\'; b->data[b->len++] = 'r'; }
+        else if (c == '\t') { b->data[b->len++] = '\\'; b->data[b->len++] = 't'; }
+        else if (c == '\b') { b->data[b->len++] = '\\'; b->data[b->len++] = 'b'; }
+        else if (c == '\f') { b->data[b->len++] = '\\'; b->data[b->len++] = 'f'; }
+        else if (c < 0x20)  { b->len += (size_t)snprintf(b->data + b->len, b->cap - b->len, "\\u%04x", c); }
+        else                { b->data[b->len++] = (char)c; }
+    }
+    b->data[b->len] = '\0';
+    return true;
+}
+
+static bool sbuf_appendf(sbuf_t *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) { va_end(ap2); return false; }
+    if (!sbuf_reserve(b, (size_t)need)) { va_end(ap2); return false; }
+    vsnprintf(b->data + b->len, b->cap - b->len, fmt, ap2);
+    va_end(ap2);
+    b->len += (size_t)need;
+    return true;
+}
+
+static bool send_all(int fd, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t w = send(fd, buf + off, len - off, MSG_NOSIGNAL);
-        if (w <= 0) break;
+        if (w <= 0) return false;
         off += (size_t)w;
     }
-}
-
-static size_t json_escape(const char *src, size_t len, char *dst, size_t cap) {
-    size_t o = 0;
-    for (size_t i = 0; i < len && o + 6 < cap; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c == '"')       { dst[o++] = '\\'; dst[o++] = '"'; }
-        else if (c == '\\') { dst[o++] = '\\'; dst[o++] = '\\'; }
-        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
-        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; }
-        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; }
-        else if (c < 0x20)  { o += (size_t)snprintf(dst + o, cap - o, "\\u%04x", c); }
-        else                { dst[o++] = (char)c; }
-    }
-    dst[o] = '\0';
-    return o;
+    return true;
 }
 
 static const char *skip_ws(const char *p) {
@@ -106,11 +171,92 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
-static const char *parse_json_str(const char *p, char *out, size_t cap) {
-    p = skip_ws(p);
-    if (*p != '"') return NULL;
+static const char *find_json_balanced(const char *p, char open_c, char close_c) {
+    if (!p || *p != open_c) return NULL;
     p++;
-    size_t o = 0;
+    bool in_str = false;
+    int depth = 1;
+    while (*p && depth > 0) {
+        if (*p == '\\' && in_str && p[1]) { p += 2; continue; }
+        if (*p == '"') in_str = !in_str;
+        else if (!in_str) {
+            if (*p == open_c) depth++;
+            else if (*p == close_c) depth--;
+        }
+        p++;
+    }
+    return (depth == 0) ? p : NULL;
+}
+
+static const char *json_value_end(const char *p) {
+    if (!p) return NULL;
+    if (*p == '{') return find_json_balanced(p, '{', '}');
+    if (*p == '[') return find_json_balanced(p, '[', ']');
+    if (*p == '"') {
+        for (p++; *p; p++) {
+            if (*p == '"') return p + 1;
+            if (*p == '\\' && p[1]) p++;
+        }
+        return NULL;
+    }
+    size_t n = strcspn(p, " \t\r\n,]}");
+    return n ? p + n : NULL;
+}
+
+static const char *json_member(const char *obj, const char *key) {
+    if (!obj || *obj != '{') return NULL;
+    const char *p = skip_ws(obj + 1);
+    size_t len = strlen(key);
+    while (*p == '"') {
+        const char *end = json_value_end(p);
+        if (!end) break;
+        bool match = ((size_t)(end - p) == len + 2) && (memcmp(p + 1, key, len) == 0);
+        p = skip_ws(end);
+        if (*p != ':') break;
+        p = skip_ws(p + 1);
+        if (match) return p;
+        end = json_value_end(p);
+        if (!end) break;
+        p = skip_ws(end);
+        if (*p != ',') break;
+        p = skip_ws(p + 1);
+    }
+    return NULL;
+}
+
+static bool json_find_bool(const char *obj, const char *key, bool def) {
+    const char *p = json_member(obj, key);
+    if (!p) return def;
+    size_t n = strcspn(p, " \t\r\n,]}");
+    if (n == 4 && memcmp(p, "true", 4) == 0) return true;
+    if (n == 5 && memcmp(p, "false", 5) == 0) return false;
+    return def;
+}
+
+static float json_find_float(const char *obj, const char *key, float def) {
+    const char *p = json_member(obj, key);
+    if (p && ((*p >= '0' && *p <= '9') || *p == '-' || *p == '.')) return strtof(p, NULL);
+    return def;
+}
+
+static int json_find_int(const char *obj, const char *key, int def) {
+    const char *p = json_member(obj, key);
+    if (!p || (*p != '-' && (*p < '0' || *p > '9'))) return def;
+    long n = strtol(p, NULL, 10);
+    if (n > INT_MAX) return INT_MAX;
+    if (n < INT_MIN) return INT_MIN;
+    return (int)n;
+}
+
+static uint64_t json_find_u64(const char *obj, const char *key, uint64_t def) {
+    const char *p = json_member(obj, key);
+    if (!p || *p < '0' || *p > '9') return def;
+    return (uint64_t)strtoull(p, NULL, 10);
+}
+
+static const char *parse_json_str_sbuf(const char *p, sbuf_t *out) {
+    if (!p || *p != '"') return NULL;
+    p++;
     while (*p && *p != '"') {
         if (*p == '\\' && p[1]) {
             p++;
@@ -122,223 +268,971 @@ static const char *parse_json_str(const char *p, char *out, size_t cap) {
             else if (ch == 'f')  ch = '\f';
             else if (ch == 'u' && p[1] && p[2] && p[3] && p[4]) {
                 unsigned cp = 0;
-                sscanf(p + 1, "%4x", &cp);
-                p += 4;
-                if (cp < 0x80 && o + 1 < cap) out[o++] = (char)cp;
-                else if (cp < 0x800 && o + 2 < cap) {
-                    out[o++] = (char)(0xC0 | (cp >> 6));
-                    out[o++] = (char)(0x80 | (cp & 0x3F));
-                } else if (o + 3 < cap) {
-                    out[o++] = (char)(0xE0 | (cp >> 12));
-                    out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    out[o++] = (char)(0x80 | (cp & 0x3F));
+                if (sscanf(p + 1, "%4x", &cp) == 1) {
+                    p += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p[1] == '\\' && p[2] == 'u' &&
+                        p[3] && p[4] && p[5] && p[6]) {
+                        unsigned low = 0;
+                        if (sscanf(p + 3, "%4x", &low) == 1 && low >= 0xDC00 && low <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                            p += 6;
+                        }
+                    }
+                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                    char u8[4];
+                    size_t w = 0;
+                    if (cp < 0x80)        { u8[w++] = (char)cp; }
+                    else if (cp < 0x800)  { u8[w++] = (char)(0xC0 | (cp >> 6)); u8[w++] = (char)(0x80 | (cp & 0x3F)); }
+                    else if (cp < 0x10000){ u8[w++] = (char)(0xE0 | (cp >> 12)); u8[w++] = (char)(0x80 | ((cp >> 6) & 0x3F)); u8[w++] = (char)(0x80 | (cp & 0x3F)); }
+                    else                  { u8[w++] = (char)(0xF0 | (cp >> 18)); u8[w++] = (char)(0x80 | ((cp >> 12) & 0x3F)); u8[w++] = (char)(0x80 | ((cp >> 6) & 0x3F)); u8[w++] = (char)(0x80 | (cp & 0x3F)); }
+                    sbuf_append(out, u8, w);
+                    p++;
+                    continue;
                 }
-                p++;
-                continue;
             }
-            if (o + 1 < cap) out[o++] = ch;
+            sbuf_append(out, &ch, 1);
             p++;
         } else {
-            if (o + 1 < cap) out[o++] = *p;
-            p++;
+            const char *run = p;
+            while (*p && *p != '"' && *p != '\\') p++;
+            sbuf_append(out, run, (size_t)(p - run));
         }
     }
-    out[o] = '\0';
     return (*p == '"') ? p + 1 : p;
 }
 
-// Build DeepSeek-V4.1 formatted prompt from OpenAI messages[] array + optional sampling params
-static bool parse_openai_request(const char *body, char *prompt_out, size_t pcap,
-                                 uint32_t *out_max_tok, bool *out_stream,
-                                 ds41_sampler_cfg_t *out_sampler) {
-    *out_max_tok = 512;
-    *out_stream  = false;
-    if (out_sampler) {
-        out_sampler->temp  = 0.0f;
-        out_sampler->top_p = 1.0f;
-        out_sampler->top_k = 0U;
-        out_sampler->min_p = 0.0f;
-        out_sampler->seed  = 0ULL;
+static const char *parse_json_str_buf(const char *p, char *out, size_t cap) {
+    if (!cap) return NULL;
+    out[0] = '\0';
+    sbuf_t tmp = {0};
+    const char *end = parse_json_str_sbuf(p, &tmp);
+    if (!end) { sbuf_free(&tmp); return NULL; }
+    if (tmp.data && tmp.len > 0) {
+        size_t cp = tmp.len < cap - 1 ? tmp.len : cap - 1;
+        memcpy(out, tmp.data, cp);
+        out[cp] = '\0';
     }
-    prompt_out[0] = '\0';
+    sbuf_free(&tmp);
+    return end;
+}
 
-    const char *ms = strstr(body, "\"max_tokens\"");
-    if (!ms) ms = strstr(body, "\"max_completion_tokens\"");
-    if (ms) {
-        const char *c = strchr(ms, ':');
-        if (c) {
-            int v = atoi(c + 1);
-            if (v > 0 && v <= 16384) *out_max_tok = (uint32_t)v;
-        }
+// Read OpenAI message content (plain string OR array of {"type":"text","text":"..."} parts)
+static bool read_message_content_sbuf(const char *p, sbuf_t *out) {
+    if (!p) return false;
+    if (*p == '"') {
+        size_t before = out->len;
+        if (!parse_json_str_sbuf(p, out)) return false;
+        return out->len > before;
     }
-    if (out_sampler) {
-        const char *f;
-        if ((f = strstr(body, "\"temperature\"")) != NULL) { const char *c = strchr(f, ':'); if (c) out_sampler->temp = (float)atof(c + 1); }
-        if ((f = strstr(body, "\"top_p\"")) != NULL)       { const char *c = strchr(f, ':'); if (c) out_sampler->top_p = (float)atof(c + 1); }
-        if ((f = strstr(body, "\"top_k\"")) != NULL)       { const char *c = strchr(f, ':'); if (c) { int v = atoi(c + 1); if (v > 0) out_sampler->top_k = (uint32_t)v; } }
-        if ((f = strstr(body, "\"min_p\"")) != NULL)       { const char *c = strchr(f, ':'); if (c) out_sampler->min_p = (float)atof(c + 1); }
-        if ((f = strstr(body, "\"seed\"")) != NULL)        { const char *c = strchr(f, ':'); if (c) out_sampler->seed = (uint64_t)strtoull(c + 1, NULL, 10); }
-    }
-    const char *st = strstr(body, "\"stream\"");
-    if (st) {
-        const char *c = strchr(st, ':');
-        if (c) {
-            c = skip_ws(c + 1);
-            if (strncmp(c, "true", 4) == 0) *out_stream = true;
-        }
-    }
-    bool want_think = false;
-    const char *th = strstr(body, "\"enable_thinking\"");
-    if (!th) th = strstr(body, "\"thinking\"");
-    if (th) {
-        const char *c = strchr(th, ':');
-        if (c) {
-            c = skip_ws(c + 1);
-            if (strncmp(c, "true", 4) == 0) want_think = true;
-        }
-    }
-
-    size_t po = (size_t)snprintf(prompt_out, pcap, "<｜begin▁of▁sentence｜>");
-    char *content = malloc(pcap);
-    if (!content) return false;
-    const char *arr = strstr(body, "\"messages\"");
-    if (!arr) {
-        // Fallback: support /v1/completions "prompt" field
-        const char *pr = strstr(body, "\"prompt\"");
-        if (!pr) { free(content); return false; }
-        const char *c = strchr(pr, ':');
-        if (!c) { free(content); return false; }
-        if (!parse_json_str(c + 1, content, pcap)) { free(content); return false; }
-        snprintf(prompt_out + po, pcap - po, "<｜User｜>%s<｜Assistant｜>%s",
-                 content, want_think ? "<think>" : "</think>");
-        free(content);
-        return true;
-    }
-    const char *p = strchr(arr, '[');
-    if (!p) { free(content); return false; }
-    p++;
-
-    bool has_any = false;
-    while (*p) {
-        p = skip_ws(p);
-        if (*p == ']' || *p == '\0') break;
-        if (*p == ',') { p++; continue; }
-        if (*p != '{') { p++; continue; }
-        p++;
-        char role[64] = {0};
-        content[0] = '\0';
-        int depth = 1;
-        while (*p && depth > 0) {
-            p = skip_ws(p);
-            if (*p == '}') { depth--; p++; break; }
-            if (*p == ',') { p++; continue; }
-            if (*p == '"') {
-                char key[64] = {0};
-                p = parse_json_str(p, key, sizeof(key));
-                if (!p) break;
-                p = skip_ws(p);
-                if (*p == ':') p++;
-                p = skip_ws(p);
-                if (strcmp(key, "role") == 0 && *p == '"') {
-                    p = parse_json_str(p, role, sizeof(role));
-                } else if (strcmp(key, "content") == 0 && *p == '"') {
-                    p = parse_json_str(p, content, pcap);
-                } else {
-                    // Skip arbitrary JSON value
-                    if (*p == '"') {
-                        char dummy[64];
-                        p = parse_json_str(p, dummy, sizeof(dummy));
-                    } else if (*p == '{' || *p == '[') {
-                        int d = 1; p++;
-                        while (*p && d > 0) {
-                            if (*p == '"') { char dm[32]; p = parse_json_str(p, dm, sizeof(dm)); continue; }
-                            if (*p == '{' || *p == '[') d++;
-                            else if (*p == '}' || *p == ']') d--;
-                            p++;
-                        }
-                    } else {
-                        while (*p && *p != ',' && *p != '}') p++;
-                    }
+    if (*p != '[') return false;
+    bool any = false;
+    p = skip_ws(p + 1);
+    while (*p && *p != ']') {
+        const char *end = json_value_end(p);
+        if (!end) break;
+        if (*p == '{') {
+            const char *type = json_member(p, "type");
+            if (type && strncmp(type, "\"text\"", 6) == 0) {
+                const char *tv = json_member(p, "text");
+                if (tv && *tv == '"') {
+                    parse_json_str_sbuf(tv, out);
+                    any = true;
                 }
-            } else {
-                p++;
             }
         }
-        if (role[0] && content[0] && po + 64 < pcap) {
-            has_any = true;
-            int w = 0;
-            if (strcmp(role, "system") == 0) {
-                w = snprintf(prompt_out + po, pcap - po, "<｜System｜>%s", content);
-            } else if (strcmp(role, "user") == 0) {
-                w = snprintf(prompt_out + po, pcap - po, "<｜User｜>%s", content);
-            } else if (strcmp(role, "assistant") == 0) {
-                w = snprintf(prompt_out + po, pcap - po, "<｜Assistant｜></think>%s<｜end▁of▁sentence｜>", content);
-            }
-            if (w > 0) po += ((size_t)w < pcap - po) ? (size_t)w : (pcap - po - 1);
-        }
+        p = skip_ws(end);
+        if (*p == ']') break;
+        if (*p != ',') break;
+        p = skip_ws(p + 1);
     }
-    free(content);
-    if (!has_any) return false;
-    snprintf(prompt_out + po, pcap - po, "<｜Assistant｜>%s", want_think ? "<think>" : "</think>");
-    return true;
+    return any;
+}
+
+// ============================================================================
+// DeepSeek-V4.1 Native Prompt & DSML Tool-Calling Formatter
+// Matches GGUF tokenizer.chat_template verbatim (including token 128825 ｜DSML｜)
+// ============================================================================
+
+static void append_ds41_tools_block(sbuf_t *out, const char *tools_arr) {
+    const char *te = find_json_balanced(tools_arr, '[', ']');
+    if (!te) return;
+    sbuf_appends(out,
+        "\n\n## Tools\n\n"
+        "You have access to a set of tools to help answer the user's question. "
+        "You can invoke tools by writing a \"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\" block like the following:\n\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"$TOOL_NAME\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "...\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"$TOOL_NAME2\">\n"
+        "...\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n\n"
+        "String parameters should be specified as is and set `string=\"true\"`. "
+        "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+        "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+        "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+        "### Available Tool Schemas\n\n");
+
+    const char *p = skip_ws(tools_arr + 1);
+    int n_tools = 0;
+    while (*p && *p != ']') {
+        const char *end = json_value_end(p);
+        if (!end) break;
+        if (*p == '{') {
+            const char *fn = json_member(p, "function");
+            const char *schema_s = (fn && *fn == '{') ? fn : p;
+            const char *schema_e = json_value_end(schema_s);
+            if (schema_s && schema_e) {
+                if (n_tools > 0) sbuf_append(out, "\n", 1);
+                sbuf_append(out, schema_s, (size_t)(schema_e - schema_s));
+                n_tools++;
+            }
+        }
+        p = skip_ws(end);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+    sbuf_appends(out, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+}
+
+// Serialize OpenAI assistant.tool_calls[] into DeepSeek-V4.1 native <｜DSML｜ calls> format
+static void append_ds41_assistant_tool_calls(sbuf_t *out, const char *tc_arr) {
+    if (!tc_arr || *tc_arr != '[') return;
+    const char *p = skip_ws(tc_arr + 1);
+    if (*p == ']') return;
+
+    sbuf_appends(out, "\n\n<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n");
+    while (*p && *p != ']') {
+        const char *end = json_value_end(p);
+        if (!end) break;
+        const char *fn = (*p == '{') ? json_member(p, "function") : NULL;
+        const char *name_v = fn ? json_member(fn, "name") : NULL;
+        const char *args_v = fn ? json_member(fn, "arguments") : NULL;
+        if (name_v && *name_v == '"') {
+            char fname[256] = {0};
+            parse_json_str_buf(name_v, fname, sizeof(fname));
+            sbuf_appendf(out, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"%s\">\n", fname);
+
+            // Decode arguments JSON object (may be JSON-encoded string or inline object)
+            sbuf_t args_obj = {0};
+            const char *obj_p = NULL;
+            if (args_v && *args_v == '"') {
+                parse_json_str_sbuf(args_v, &args_obj);
+                if (args_obj.data) obj_p = skip_ws(args_obj.data);
+            } else if (args_v && *args_v == '{') {
+                obj_p = args_v;
+            }
+            if (obj_p && *obj_p == '{') {
+                const char *kp = skip_ws(obj_p + 1);
+                while (*kp == '"') {
+                    sbuf_t kbuf = {0};
+                    const char *kend = parse_json_str_sbuf(kp, &kbuf);
+                    if (!kend) { sbuf_free(&kbuf); break; }
+                    kp = skip_ws(kend);
+                    if (*kp != ':') { sbuf_free(&kbuf); break; }
+                    kp = skip_ws(kp + 1);
+                    const char *vend = json_value_end(kp);
+                    if (!vend) { sbuf_free(&kbuf); break; }
+
+                    if (*kp == '"') {
+                        sbuf_t vbuf = {0};
+                        parse_json_str_sbuf(kp, &vbuf);
+                        sbuf_appendf(out, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"%s\" string=\"true\">",
+                                     kbuf.data ? kbuf.data : "");
+                        if (vbuf.data && vbuf.len > 0) sbuf_append(out, vbuf.data, vbuf.len);
+                        sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
+                        sbuf_free(&vbuf);
+                    } else {
+                        sbuf_appendf(out, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"%s\" string=\"false\">",
+                                     kbuf.data ? kbuf.data : "");
+                        sbuf_append(out, kp, (size_t)(vend - kp));
+                        sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
+                    }
+                    sbuf_free(&kbuf);
+                    kp = skip_ws(vend);
+                    if (*kp == ',') kp = skip_ws(kp + 1);
+                    else break;
+                }
+            }
+            sbuf_free(&args_obj);
+            sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n");
+        }
+        p = skip_ws(end);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+    sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>");
 }
 
 typedef struct {
-    int        fd;
-    bool       stream;
-    const char *model;
-    long       created;
-    char      *acc;
-    size_t     acc_len;
-    size_t     acc_cap;
-    bool       aborted;
+    uint32_t           max_tok;
+    bool               stream;
+    bool               include_usage;
+    bool               want_think;
+    bool               has_tools;
+    bool               json_mode;
+    ds41_sampler_cfg_t samp;
+} braid_req_opts_t;
+
+static bool parse_openai_request(const char *raw_body, sbuf_t *prompt_out, braid_req_opts_t *opts) {
+    const char *body = skip_ws(raw_body);
+    if (*body != '{') return false;
+    const char *body_end = json_value_end(body);
+    if (!body_end) return false;
+
+    memset(opts, 0, sizeof(*opts));
+    opts->max_tok      = 4096;
+    opts->samp.temp    = 0.0f;
+    opts->samp.top_p   = 1.0f;
+    opts->samp.top_k   = 0U;
+    opts->samp.min_p   = 0.0f;
+    opts->samp.seed    = 0ULL;
+
+    int mt = json_find_int(body, "max_completion_tokens",
+                           json_find_int(body, "max_tokens", 4096));
+    if (mt < 1) mt = 1;
+    if (mt > 32768) mt = 32768;
+    opts->max_tok = (uint32_t)mt;
+
+    opts->samp.temp  = json_find_float(body, "temperature", 0.0f);
+    opts->samp.top_p = json_find_float(body, "top_p", 1.0f);
+    int tk           = json_find_int(body, "top_k", 0);
+    if (tk > 0) opts->samp.top_k = (uint32_t)tk;
+    opts->samp.min_p = json_find_float(body, "min_p", 0.0f);
+    opts->samp.seed  = json_find_u64(body, "seed", 0ULL);
+
+    opts->stream = json_find_bool(body, "stream", false);
+    const char *so = json_member(body, "stream_options");
+    if (so && *so == '{') {
+        opts->include_usage = json_find_bool(so, "include_usage", false);
+    }
+
+    opts->want_think = json_find_bool(body, "enable_thinking",
+                                      json_find_bool(body, "thinking", false));
+
+    const char *tools_arr = json_member(body, "tools");
+    const char *tc_choice = json_member(body, "tool_choice");
+    bool tc_none = (tc_choice && strncmp(tc_choice, "\"none\"", 6) == 0);
+    if (tools_arr && *tools_arr == '[' && !tc_none) {
+        const char *tp = skip_ws(tools_arr + 1);
+        if (*tp != ']') opts->has_tools = true;
+    }
+
+    const char *rf = json_member(body, "response_format");
+    const char *rf_schema = NULL;
+    size_t rf_schema_len = 0;
+    if (rf && *rf == '{') {
+        const char *rft = json_member(rf, "type");
+        if (rft && strncmp(rft, "\"json_object\"", 13) == 0) {
+            opts->json_mode = true;
+        } else if (rft && strncmp(rft, "\"json_schema\"", 13) == 0) {
+            const char *js = json_member(rf, "json_schema");
+            const char *sc = (js && *js == '{') ? json_member(js, "schema") : NULL;
+            const char *se = sc ? json_value_end(sc) : NULL;
+            if (sc && se) {
+                rf_schema = sc;
+                rf_schema_len = (size_t)(se - sc);
+                opts->json_mode = true;
+            }
+        }
+    }
+
+    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+
+    const char *arr = json_member(body, "messages");
+    if (!arr || *arr != '[') {
+        // Fallback: /v1/completions "prompt" field
+        const char *pr = json_member(body, "prompt");
+        if (!pr || *pr != '"') return false;
+        sbuf_t ptxt = {0};
+        if (!parse_json_str_sbuf(pr, &ptxt)) { sbuf_free(&ptxt); return false; }
+        sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+        if (ptxt.data) sbuf_append(prompt_out, ptxt.data, ptxt.len);
+        sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+        sbuf_appends(prompt_out, opts->want_think ? "<think>" : "</think>");
+        sbuf_free(&ptxt);
+        return true;
+    }
+
+    // Check if the first message is system/developer so tools & response_format attach cleanly to it
+    const char *first_p = skip_ws(arr + 1);
+    bool first_is_sys = false;
+    if (*first_p == '{') {
+        char r0[32] = {0};
+        parse_json_str_buf(json_member(first_p, "role"), r0, sizeof(r0));
+        first_is_sys = (strcmp(r0, "system") == 0 || strcmp(r0, "developer") == 0);
+    }
+
+    bool injected_sys_extras = false;
+    if (!first_is_sys && (opts->want_think || opts->has_tools || opts->json_mode)) {
+        sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
+        if (opts->want_think) {
+            sbuf_appends(prompt_out, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+        }
+        if (opts->has_tools) append_ds41_tools_block(prompt_out, tools_arr);
+        if (rf_schema) {
+            sbuf_appends(prompt_out, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+            sbuf_append(prompt_out, rf_schema, rf_schema_len);
+        } else if (opts->json_mode) {
+            sbuf_appends(prompt_out, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
+        }
+        injected_sys_extras = true;
+    }
+
+    const char *p = skip_ws(arr + 1);
+    bool has_any = false;
+    bool in_user_block = false;
+    int  msg_idx = 0;
+
+    while (*p && *p != ']') {
+        const char *obj_end = json_value_end(p);
+        if (!obj_end) break;
+        if (*p == '{') {
+            char role[32] = {0};
+            parse_json_str_buf(json_member(p, "role"), role, sizeof(role));
+            sbuf_t content = {0};
+            read_message_content_sbuf(json_member(p, "content"), &content);
+            const char *calls = (strcmp(role, "assistant") == 0) ? json_member(p, "tool_calls") : NULL;
+            const char *rc_v  = (strcmp(role, "assistant") == 0) ? json_member(p, "reasoning_content") : NULL;
+
+            if (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0) {
+                in_user_block = false;
+                sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
+                if (msg_idx == 0 && opts->want_think && !injected_sys_extras) {
+                    sbuf_appends(prompt_out, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+                }
+                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
+                if (!injected_sys_extras) {
+                    if (opts->has_tools) append_ds41_tools_block(prompt_out, tools_arr);
+                    if (rf_schema) {
+                        sbuf_appends(prompt_out, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                        sbuf_append(prompt_out, rf_schema, rf_schema_len);
+                    } else if (opts->json_mode) {
+                        sbuf_appends(prompt_out, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
+                    }
+                    injected_sys_extras = true;
+                }
+                has_any = true;
+            } else if (strcmp(role, "user") == 0) {
+                if (!in_user_block) {
+                    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+                    in_user_block = true;
+                } else {
+                    sbuf_appends(prompt_out, "\n\n");
+                }
+                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
+                has_any = true;
+            } else if (strcmp(role, "tool") == 0) {
+                if (!in_user_block) {
+                    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+                    in_user_block = true;
+                } else {
+                    sbuf_appends(prompt_out, "\n\n");
+                }
+                sbuf_appends(prompt_out, "<tool_result>");
+                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
+                sbuf_appends(prompt_out, "</tool_result>");
+                has_any = true;
+            } else if (strcmp(role, "assistant") == 0) {
+                in_user_block = false;
+                sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+                if (opts->want_think) {
+                    sbuf_appends(prompt_out, "<think>");
+                    if (rc_v && *rc_v == '"') {
+                        sbuf_t rcb = {0};
+                        parse_json_str_sbuf(rc_v, &rcb);
+                        if (rcb.data && rcb.len > 0) sbuf_append(prompt_out, rcb.data, rcb.len);
+                        sbuf_free(&rcb);
+                    }
+                    sbuf_appends(prompt_out, "</think>");
+                } else {
+                    sbuf_appends(prompt_out, "</think>");
+                }
+                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
+                if (calls && *calls == '[') append_ds41_assistant_tool_calls(prompt_out, calls);
+                sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+                has_any = true;
+            }
+            sbuf_free(&content);
+            msg_idx++;
+        }
+        p = skip_ws(obj_end);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+
+    if (!has_any) return false;
+    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+    sbuf_appends(prompt_out, opts->want_think ? "<think>" : "</think>");
+    return true;
+}
+
+// ============================================================================
+// Incremental Streaming & Non-Streaming DSML Tool-Call + Reasoning Parser
+// ============================================================================
+
+static _Atomic uint64_t g_braid_req_seq = 1;
+static _Atomic uint64_t g_braid_tc_seq  = 1;
+
+static size_t utf8_incomplete_tail(const unsigned char *buf, size_t len) {
+    if (len == 0) return 0;
+    size_t back = 0;
+    while (back < len && back < 3 && (buf[len - 1 - back] & 0xC0u) == 0x80u) back++;
+    if (back == len) return 0;
+    unsigned char lead = buf[len - 1 - back];
+    size_t need = 1;
+    if      ((lead & 0xE0u) == 0xC0u) need = 2;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4;
+    else return 0;
+    size_t have = back + 1;
+    return (have < need) ? have : 0;
+}
+
+typedef enum {
+    PST_TEXT = 0,
+    PST_DSML_IDLE,
+    PST_DSML_INVOKE,
+    PST_DSML_PARAM,
+} parse_state_t;
+
+typedef struct {
+    int           fd;
+    bool          stream;
+    bool          has_tools;
+    bool          in_think;
+    bool          include_usage;
+    bool          aborted;
+    bool          emitted_text_nonws;
+    char          req_id[48];
+    const char   *model;
+    long          created;
+
+    parse_state_t st;
+    sbuf_t        pend;
+    bool          param_is_str;
+    int           param_count;
+    int           n_tool_calls;
+    int           cur_tc_idx;
+    char          cur_tc_id[48];
+    char          cur_tc_name[256];
+    sbuf_t        cur_tc_args;     // for non-streaming accumulation (and streaming batching)
+    sbuf_t        arg_delta_buf;   // batched SSE tool_calls arguments fragment
+
+    // Non-streaming accumulators
+    sbuf_t        out_content;
+    sbuf_t        out_reasoning;
+    sbuf_t        out_tc_json;
 } sse_ctx_t;
+
+static void sbuf_consume(sbuf_t *b, size_t n) {
+    if (n >= b->len) {
+        b->len = 0;
+        if (b->data) b->data[0] = '\0';
+        return;
+    }
+    memmove(b->data, b->data + n, b->len - n);
+    b->len -= n;
+    b->data[b->len] = '\0';
+}
+
+static bool send_sse_delta_field(sse_ctx_t *c, const char *field, const char *raw, size_t len) {
+    if (len == 0 || c->aborted) return !c->aborted;
+    if (!c->stream) {
+        if (strcmp(field, "reasoning_content") == 0) sbuf_append(&c->out_reasoning, raw, len);
+        else sbuf_append(&c->out_content, raw, len);
+        return true;
+    }
+    sbuf_t chunk = {0};
+    sbuf_appendf(&chunk,
+                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                 "\"created\":%ld,\"model\":\"%s\","
+                 "\"choices\":[{\"index\":0,\"delta\":{\"%s\":\"",
+                 c->req_id, c->created, c->model, field);
+    sbuf_append_json_escaped(&chunk, raw, len);
+    sbuf_appends(&chunk, "\"},\"finish_reason\":null}]}\n\n");
+    bool ok = send_all(c->fd, chunk.data, chunk.len);
+    sbuf_free(&chunk);
+    if (!ok) c->aborted = true;
+    return ok;
+}
+
+static bool flush_sse_arg_delta(sse_ctx_t *c) {
+    if (c->arg_delta_buf.len == 0 || c->aborted) return !c->aborted;
+    if (c->stream) {
+        sbuf_t chunk = {0};
+        sbuf_appendf(&chunk,
+                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                     "\"created\":%ld,\"model\":\"%s\","
+                     "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":\"",
+                     c->req_id, c->created, c->model, c->cur_tc_idx);
+        sbuf_append_json_escaped(&chunk, c->arg_delta_buf.data, c->arg_delta_buf.len);
+        sbuf_appends(&chunk, "\"}}]},\"finish_reason\":null}]}\n\n");
+        bool ok = send_all(c->fd, chunk.data, chunk.len);
+        sbuf_free(&chunk);
+        if (!ok) { c->aborted = true; return false; }
+    }
+    c->arg_delta_buf.len = 0;
+    if (c->arg_delta_buf.data) c->arg_delta_buf.data[0] = '\0';
+    return true;
+}
+
+static bool emit_tc_args_raw(sse_ctx_t *c, const char *s, size_t len, bool force_flush) {
+    if (len > 0) {
+        if (c->stream) sbuf_append(&c->arg_delta_buf, s, len);
+        else           sbuf_append(&c->cur_tc_args, s, len);
+    }
+    if (c->stream && (force_flush || c->arg_delta_buf.len >= 48)) {
+        return flush_sse_arg_delta(c);
+    }
+    return true;
+}
+
+static bool emit_tc_args_escaped_str(sse_ctx_t *c, const char *s, size_t len, bool force_flush) {
+    if (len > 0) {
+        if (c->stream) sbuf_append_json_escaped(&c->arg_delta_buf, s, len);
+        else           sbuf_append_json_escaped(&c->cur_tc_args, s, len);
+    }
+    if (c->stream && (force_flush || c->arg_delta_buf.len >= 48)) {
+        return flush_sse_arg_delta(c);
+    }
+    return true;
+}
+
+static bool start_tool_call(sse_ctx_t *c, const char *name) {
+    c->cur_tc_idx  = c->n_tool_calls++;
+    c->param_count = 0;
+    snprintf(c->cur_tc_id, sizeof(c->cur_tc_id), "call_braid_%llu",
+             (unsigned long long)atomic_fetch_add(&g_braid_tc_seq, 1));
+    snprintf(c->cur_tc_name, sizeof(c->cur_tc_name), "%s", name);
+    c->cur_tc_args.len = 0;
+    if (c->cur_tc_args.data) c->cur_tc_args.data[0] = '\0';
+    c->arg_delta_buf.len = 0;
+    if (c->arg_delta_buf.data) c->arg_delta_buf.data[0] = '\0';
+
+    if (c->stream) {
+        sbuf_t chunk = {0};
+        sbuf_appendf(&chunk,
+                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                     "\"created\":%ld,\"model\":\"%s\","
+                     "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"",
+                     c->req_id, c->created, c->model, c->cur_tc_idx, c->cur_tc_id);
+        sbuf_append_json_escaped(&chunk, c->cur_tc_name, strlen(c->cur_tc_name));
+        sbuf_appends(&chunk, "\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n");
+        bool ok = send_all(c->fd, chunk.data, chunk.len);
+        sbuf_free(&chunk);
+        if (!ok) { c->aborted = true; return false; }
+    } else {
+        sbuf_append(&c->cur_tc_args, "{", 1);
+    }
+    return true;
+}
+
+static bool finish_tool_call(sse_ctx_t *c) {
+    if (!emit_tc_args_raw(c, "}", 1, true)) return false;
+    if (!c->stream) {
+        if (c->out_tc_json.len == 0) sbuf_append(&c->out_tc_json, "[", 1);
+        else sbuf_append(&c->out_tc_json, ",", 1);
+        sbuf_appendf(&c->out_tc_json, "{\"index\":%d,\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"",
+                     c->cur_tc_idx, c->cur_tc_id);
+        sbuf_append_json_escaped(&c->out_tc_json, c->cur_tc_name, strlen(c->cur_tc_name));
+        sbuf_appends(&c->out_tc_json, "\",\"arguments\":\"");
+        if (c->cur_tc_args.data) {
+            sbuf_append_json_escaped(&c->out_tc_json, c->cur_tc_args.data, c->cur_tc_args.len);
+        }
+        sbuf_appends(&c->out_tc_json, "\"}}");
+    }
+    return true;
+}
+
+// Parse XML-like attribute `attr="value"` inside [tag, tag_end)
+static bool extract_xml_attr(const char *tag, const char *tag_end, const char *attr, char *out, size_t cap) {
+    size_t alen = strlen(attr);
+    const char *p = tag;
+    while (p < tag_end) {
+        const char *hit = strstr(p, attr);
+        if (!hit || hit >= tag_end) return false;
+        const char *q = hit + alen;
+        if (q < tag_end && *q == '=') {
+            q++;
+            if (q < tag_end && (*q == '"' || *q == '\'')) {
+                char quote = *q++;
+                const char *ve = q;
+                while (ve < tag_end && *ve != quote) ve++;
+                size_t vl = (size_t)(ve - q);
+                if (vl >= cap) vl = cap - 1;
+                memcpy(out, q, vl);
+                out[vl] = '\0';
+                return true;
+            }
+        }
+        p = hit + 1;
+    }
+    return false;
+}
+
+static const char *find_tag_close(const char *buf, size_t blen) {
+    bool in_q = false;
+    char qch = 0;
+    for (size_t i = 0; i < blen; i++) {
+        char ch = buf[i];
+        if (in_q) {
+            if (ch == qch) in_q = false;
+        } else if (ch == '"' || ch == '\'') {
+            in_q = true;
+            qch = ch;
+        } else if (ch == '>') {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
+static const char *find_substr(const char *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || nlen > hlen) return NULL;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) return hay + i;
+    }
+    return NULL;
+}
+
+// Emit a completed non-string JSON parameter value (validating it starts like JSON; quoting if not)
+static bool emit_nonstring_param(sse_ctx_t *c, const char *s, size_t len) {
+    while (len > 0 && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) len--;
+    if (len == 0) return emit_tc_args_raw(c, "null", 4, false);
+    char c0 = s[0];
+    bool looks_json = (c0 == '{' || c0 == '[' || c0 == '"' || c0 == '-' || (c0 >= '0' && c0 <= '9') ||
+                       (len == 4 && memcmp(s, "true", 4) == 0) ||
+                       (len == 5 && memcmp(s, "false", 5) == 0) ||
+                       (len == 4 && memcmp(s, "null", 4) == 0));
+    if (looks_json) {
+        return emit_tc_args_raw(c, s, len, false);
+    }
+    if (!emit_tc_args_raw(c, "\"", 1, false)) return false;
+    if (!emit_tc_args_escaped_str(c, s, len, false)) return false;
+    return emit_tc_args_raw(c, "\"", 1, false);
+}
+
+static bool has_nonws(const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') return true;
+    }
+    return false;
+}
+
+static bool parser_step(sse_ctx_t *c, bool eof) {
+    static const char DSML_PFX[]   = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C";
+    static const char DSML_END_P[] = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>";
+    static const char DSML_END_I[] = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>";
+    static const char DSML_END_C[] = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    static const char ALT_END_P[]  = "</dsml:parameter>";
+    static const char ALT_END_I[]  = "</dsml:invoke>";
+    static const char ALT_END_C[]  = "</dsml:function_calls>";
+
+    for (;;) {
+        if (c->aborted) return false;
+        const char *buf = c->pend.data ? c->pend.data : "";
+        size_t blen = c->pend.len;
+
+        if (c->st == PST_TEXT) {
+            // Handle </think> transition first when reasoning mode is active
+            if (c->in_think) {
+                const char *te = find_substr(buf, blen, "</think>");
+                if (te) {
+                    size_t pre = (size_t)(te - buf);
+                    if (pre > 0) send_sse_delta_field(c, "reasoning_content", buf, pre);
+                    sbuf_consume(&c->pend, pre + 8);
+                    c->in_think = false;
+                    continue;
+                }
+                size_t hold = eof ? 0 : 8;
+                if (blen > hold) {
+                    size_t emit = blen - hold;
+                    if (!eof) emit -= utf8_incomplete_tail((const unsigned char *)buf, emit);
+                    if (emit > 0) {
+                        send_sse_delta_field(c, "reasoning_content", buf, emit);
+                        sbuf_consume(&c->pend, emit);
+                    }
+                }
+                return !c->aborted;
+            }
+
+            if (c->has_tools) {
+                const char *h1 = find_substr(buf, blen, DSML_PFX);
+                const char *h2 = find_substr(buf, blen, "<dsml:");
+                const char *h3 = find_substr(buf, blen, "<tool_call>");
+                const char *hit = NULL;
+                if (h1 && (!hit || h1 < hit)) hit = h1;
+                if (h2 && (!hit || h2 < hit)) hit = h2;
+                if (h3 && (!hit || h3 < hit)) hit = h3;
+                if (hit) {
+                    size_t pre = (size_t)(hit - buf);
+                    if (pre > 0 && (c->emitted_text_nonws || has_nonws(buf, pre))) {
+                        c->emitted_text_nonws = true;
+                        send_sse_delta_field(c, "content", buf, pre);
+                    }
+                    sbuf_consume(&c->pend, pre);
+                    c->st = PST_DSML_IDLE;
+                    continue;
+                }
+            }
+
+            size_t hold = eof ? 0 : (c->has_tools ? 20 : 4);
+            if (blen > hold) {
+                size_t emit = blen - hold;
+                if (!eof) emit -= utf8_incomplete_tail((const unsigned char *)buf, emit);
+                if (emit > 0) {
+                    if (c->has_tools && !c->emitted_text_nonws && !has_nonws(buf, emit)) {
+                        if (eof && c->n_tool_calls == 0) {
+                            send_sse_delta_field(c, "content", buf, emit);
+                        }
+                        if (eof) sbuf_consume(&c->pend, emit);
+                        return !c->aborted;
+                    }
+                    c->emitted_text_nonws = true;
+                    send_sse_delta_field(c, "content", buf, emit);
+                    sbuf_consume(&c->pend, emit);
+                }
+            }
+            return !c->aborted;
+        }
+
+        if (c->st == PST_DSML_IDLE) {
+            // Skip leading whitespace
+            size_t ws = 0;
+            while (ws < blen && (buf[ws] == ' ' || buf[ws] == '\t' || buf[ws] == '\r' || buf[ws] == '\n')) ws++;
+            if (ws > 0) { sbuf_consume(&c->pend, ws); continue; }
+            if (blen == 0) return true;
+
+            // Consume <｜DSML｜ calls> / <dsml:function_calls> wrapper
+            if (blen >= strlen(DSML_END_C) && memcmp(buf, DSML_END_C, strlen(DSML_END_C)) == 0) {
+                sbuf_consume(&c->pend, strlen(DSML_END_C));
+                c->st = PST_TEXT;
+                continue;
+            }
+            if (blen >= strlen(ALT_END_C) && memcmp(buf, ALT_END_C, strlen(ALT_END_C)) == 0) {
+                sbuf_consume(&c->pend, strlen(ALT_END_C));
+                c->st = PST_TEXT;
+                continue;
+            }
+
+            // Fallback: <tool_call>{"name":...,"arguments":...}</tool_call>
+            if (blen >= 11 && memcmp(buf, "<tool_call>", 11) == 0) {
+                const char *tc_end = find_substr(buf + 11, blen - 11, "</tool_call>");
+                if (!tc_end && !eof) return true;
+                const char *lim = tc_end ? tc_end : (buf + blen);
+                const char *obj = memchr(buf + 11, '{', (size_t)(lim - (buf + 11)));
+                if (obj) {
+                    char fname[256] = {0};
+                    parse_json_str_buf(json_member(obj, "name"), fname, sizeof(fname));
+                    const char *ap = json_member(obj, "arguments");
+                    const char *ae = ap ? json_value_end(ap) : NULL;
+                    if (fname[0]) {
+                        start_tool_call(c, fname);
+                        if (ap && ae && *ap == '{' && (size_t)(ae - ap) >= 2) {
+                            // Strip outer '{' and '}' since start_tool_call/finish_tool_call emit them
+                            emit_tc_args_raw(c, ap + 1, (size_t)(ae - ap - 2), true);
+                        } else if (ap && *ap == '"') {
+                            sbuf_t tmp = {0};
+                            parse_json_str_sbuf(ap, &tmp);
+                            const char *tp = tmp.data ? skip_ws(tmp.data) : "";
+                            size_t tlen = strlen(tp);
+                            while (tlen > 0 && (tp[tlen - 1] == ' ' || tp[tlen - 1] == '\n' || tp[tlen - 1] == '\r')) tlen--;
+                            if (tlen >= 2 && tp[0] == '{' && tp[tlen - 1] == '}') {
+                                emit_tc_args_raw(c, tp + 1, tlen - 2, true);
+                            }
+                            sbuf_free(&tmp);
+                        }
+                        finish_tool_call(c);
+                    }
+                }
+                sbuf_consume(&c->pend, tc_end ? (size_t)((tc_end + 12) - buf) : blen);
+                c->st = PST_TEXT;
+                continue;
+            }
+
+            // Look for closing '>' of current tag
+            const char *gt = find_tag_close(buf, blen);
+            if (!gt) {
+                if (eof) { sbuf_consume(&c->pend, blen); c->st = PST_TEXT; }
+                return true;
+            }
+            size_t tag_len = (size_t)(gt - buf) + 1;
+            if (find_substr(buf, tag_len, "invoke") != NULL && buf[1] != '/') {
+                char fname[256] = {0};
+                if (extract_xml_attr(buf, gt, "name", fname, sizeof(fname)) && fname[0]) {
+                    start_tool_call(c, fname);
+                    sbuf_consume(&c->pend, tag_len);
+                    c->st = PST_DSML_INVOKE;
+                    continue;
+                }
+            }
+            // Opening <｜DSML｜ calls> or unknown wrapper tag: consume and keep scanning
+            sbuf_consume(&c->pend, tag_len);
+            if (buf[0] != '<') c->st = PST_TEXT;
+            continue;
+        }
+
+        if (c->st == PST_DSML_INVOKE) {
+            size_t ws = 0;
+            while (ws < blen && (buf[ws] == ' ' || buf[ws] == '\t' || buf[ws] == '\r' || buf[ws] == '\n')) ws++;
+            if (ws > 0) { sbuf_consume(&c->pend, ws); continue; }
+            if (blen == 0) {
+                if (eof) { finish_tool_call(c); c->st = PST_TEXT; }
+                return true;
+            }
+
+            const char *gt = find_tag_close(buf, blen);
+            if (!gt) {
+                if (eof) { finish_tool_call(c); sbuf_consume(&c->pend, blen); c->st = PST_TEXT; }
+                return true;
+            }
+            size_t tag_len = (size_t)(gt - buf) + 1;
+            if ((blen >= strlen(DSML_END_I) && memcmp(buf, DSML_END_I, strlen(DSML_END_I)) == 0) ||
+                (blen >= strlen(ALT_END_I) && memcmp(buf, ALT_END_I, strlen(ALT_END_I)) == 0) ||
+                (buf[0] == '<' && buf[1] == '/' && find_substr(buf, tag_len, "invoke") != NULL)) {
+                finish_tool_call(c);
+                sbuf_consume(&c->pend, tag_len);
+                c->st = PST_DSML_IDLE;
+                continue;
+            }
+            if (find_substr(buf, tag_len, "parameter") != NULL && buf[1] != '/') {
+                char pname[256] = {0}, sflag[16] = {0};
+                if (extract_xml_attr(buf, gt, "name", pname, sizeof(pname)) && pname[0]) {
+                    bool is_str = true;
+                    if (extract_xml_attr(buf, gt, "string", sflag, sizeof(sflag)) && strcmp(sflag, "false") == 0) {
+                        is_str = false;
+                    }
+                    c->param_is_str = is_str;
+                    if (c->param_count > 0) emit_tc_args_raw(c, ",\"", 2, false);
+                    else                    emit_tc_args_raw(c, "\"", 1, false);
+                    emit_tc_args_escaped_str(c, pname, strlen(pname), false);
+                    emit_tc_args_raw(c, is_str ? "\":\"" : "\":", is_str ? 3 : 2, false);
+                    c->param_count++;
+                    sbuf_consume(&c->pend, tag_len);
+                    c->st = PST_DSML_PARAM;
+                    continue;
+                }
+            }
+            // Unexpected tag inside invoke (e.g., stray </calls>): close invoke cleanly
+            finish_tool_call(c);
+            c->st = PST_DSML_IDLE;
+            continue;
+        }
+
+        if (c->st == PST_DSML_PARAM) {
+            const char *ep1 = find_substr(buf, blen, DSML_END_P);
+            const char *ep2 = find_substr(buf, blen, ALT_END_P);
+            const char *ep  = NULL;
+            size_t ep_len   = 0;
+            if (ep1 && (!ep || ep1 < ep)) { ep = ep1; ep_len = strlen(DSML_END_P); }
+            if (ep2 && (!ep || ep2 < ep)) { ep = ep2; ep_len = strlen(ALT_END_P); }
+
+            if (ep) {
+                size_t vlen = (size_t)(ep - buf);
+                if (c->param_is_str) {
+                    emit_tc_args_escaped_str(c, buf, vlen, false);
+                    emit_tc_args_raw(c, "\"", 1, true);
+                } else {
+                    emit_nonstring_param(c, buf, vlen);
+                    flush_sse_arg_delta(c);
+                }
+                sbuf_consume(&c->pend, vlen + ep_len);
+                c->st = PST_DSML_INVOKE;
+                continue;
+            }
+            if (eof) {
+                if (c->param_is_str) {
+                    emit_tc_args_escaped_str(c, buf, blen, false);
+                    emit_tc_args_raw(c, "\"", 1, true);
+                } else {
+                    emit_nonstring_param(c, buf, blen);
+                }
+                sbuf_consume(&c->pend, blen);
+                finish_tool_call(c);
+                c->st = PST_TEXT;
+                return !c->aborted;
+            }
+            // Stream string parameter contents live while holding back closing-tag prefix + incomplete UTF-8!
+            if (c->param_is_str && blen > 24) {
+                size_t emit = blen - 24;
+                emit -= utf8_incomplete_tail((const unsigned char *)buf, emit);
+                if (emit > 0) {
+                    emit_tc_args_escaped_str(c, buf, emit, false);
+                    sbuf_consume(&c->pend, emit);
+                }
+            }
+            return !c->aborted;
+        }
+    }
+}
 
 static bool serve_stream_cb(const char *piece, size_t len, void *vctx) {
     sse_ctx_t *c = (sse_ctx_t *)vctx;
     if (g_braid_stop || c->aborted) return false;
-    if (c->stream) {
-        char esc[1024];
-        json_escape(piece, len, esc, sizeof(esc));
-        char chunk[1536];
-        int n = snprintf(chunk, sizeof(chunk),
-                         "data: {\"id\":\"chatcmpl-braid\",\"object\":\"chat.completion.chunk\","
-                         "\"created\":%ld,\"model\":\"%s\","
-                         "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
-                         c->created, c->model, esc);
-        if (n > 0) {
-            ssize_t w = send(c->fd, chunk, (size_t)n, MSG_NOSIGNAL);
-            if (w <= 0) { c->aborted = true; return false; }
-        }
-    } else {
-        if (c->acc_len + len + 1 > c->acc_cap) {
-            size_t ncap = (c->acc_cap ? c->acc_cap * 2 : 8192) + len;
-            char *nb = realloc(c->acc, ncap);
-            if (!nb) return false;
-            c->acc = nb;
-            c->acc_cap = ncap;
-        }
-        memcpy(c->acc + c->acc_len, piece, len);
-        c->acc_len += len;
-        c->acc[c->acc_len] = '\0';
-    }
-    return true;
+    if (!sbuf_append(&c->pend, piece, len)) { c->aborted = true; return false; }
+    return parser_step(c, false);
 }
 
-static void send_http_json(int fd, int code, const char *status, const char *json_body) {
+static void sse_ctx_free(sse_ctx_t *c) {
+    sbuf_free(&c->pend);
+    sbuf_free(&c->cur_tc_args);
+    sbuf_free(&c->arg_delta_buf);
+    sbuf_free(&c->out_content);
+    sbuf_free(&c->out_reasoning);
+    sbuf_free(&c->out_tc_json);
+}
+
+static void send_http_response(int fd, int code, const char *status, const char *ctype, const char *body, size_t blen) {
     char hdr[512];
-    size_t blen = strlen(json_body);
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 %d %s\r\n"
-                        "Content-Type: application/json\r\n"
+                        "Content-Type: %s\r\n"
                         "Access-Control-Allow-Origin: *\r\n"
                         "Access-Control-Allow-Headers: *\r\n"
                         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n\r\n",
-                        code, status, blen);
+                        code, status, ctype, blen);
     send_all(fd, hdr, (size_t)hlen);
-    send_all(fd, json_body, blen);
+    if (body && blen > 0) send_all(fd, body, blen);
+}
+
+static void send_http_json(int fd, int code, const char *status, const char *json_body) {
+    send_http_response(fd, code, status, "application/json", json_body, strlen(json_body));
+}
+
+static void append_braid_telemetry_jsonl(const char *path, const char *model, bool has_draft,
+                                         bool stream, const ds41_stats_t *st,
+                                         int n_tc, const char *finish_reason) {
+    if (!path || !path[0]) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    double spec_al = (st->draft_steps > 0) ? ((double)st->draft_accepted / (double)st->draft_steps) : 0.0;
+    uint64_t exp_tot = st->expert_hits + st->expert_misses;
+    double exp_pct = (exp_tot > 0) ? (100.0 * (double)st->expert_hits / (double)exp_tot) : 100.0;
+    double watts = jko_sys_read_watts();
+    double rss   = jko_sys_read_rss_mib();
+    fprintf(f,
+            "{\"ts\":%lld,\"engine\":\"jaikooo-braid\",\"model\":\"%s\",\"dspark\":%s,\"stream\":%s,"
+            "\"prompt_tokens\":%u,\"generated_tokens\":%u,\"context_pos\":%u,\"prefix_cached_toks\":%u,"
+            "\"prefill_ms\":%.2f,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"prefill_tps\":%.1f,\"decode_tps\":%.2f,"
+            "\"spec_al\":%.2f,\"spec_steps\":%llu,\"draft_ms\":%.2f,\"tree_steps\":%llu,\"tree_b_wins\":%llu,"
+            "\"expert_hits\":%llu,\"expert_misses\":%llu,\"expert_hit_pct\":%.2f,\"engram_reads\":%llu,"
+            "\"nvme_wait_ms\":%.2f,\"resident_pct\":%.1f,\"tool_calls\":%d,\"finish_reason\":\"%s\","
+            "\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"watts\":%.1f}\n",
+            (long long)ts.tv_sec, model, has_draft ? "true" : "false", stream ? "true" : "false",
+            st->prompt_tokens, st->gen_tokens, st->context_pos, st->prefix_cached_toks,
+            st->prefill_ms, st->ttft_ms, st->decode_ms, st->prefill_tps, st->decode_tps,
+            spec_al, (unsigned long long)st->draft_steps, st->draft_ms,
+            (unsigned long long)st->tree_steps, (unsigned long long)st->tree_b_wins,
+            (unsigned long long)st->expert_hits, (unsigned long long)st->expert_misses, exp_pct,
+            (unsigned long long)st->engram_reads, st->nvme_wait_ms, st->resident_pct,
+            n_tc, finish_reason, st->vram_gib, rss, watts > 0.0 ? watts : 0.0);
+    fclose(f);
 }
 
 typedef struct {
@@ -349,48 +1243,93 @@ typedef struct {
     ds41_session_t *sess;
 } serve_slot_t;
 
-static void finish_serve_slot(serve_slot_t *sl, const char *mname, uint32_t slot_id) {
+static void finish_serve_slot(serve_slot_t *sl, ds41_engine_t *eng, const char *mname,
+                              uint32_t slot_id, const char *telemetry_log_path) {
     if (!sl || !sl->active) return;
+    if (!sl->sctx.aborted) {
+        parser_step(&sl->sctx, true);
+        flush_sse_arg_delta(&sl->sctx);
+    }
     ds41_stats_t st = ds41_session_stats(sl->sess);
+    uint32_t cached = st.prefix_cached_toks;
+    if (cached > st.prompt_tokens) cached = st.prompt_tokens;
+    bool hit_len = st.hit_max_tokens || st.context_exhausted;
+    const char *reason = (sl->sctx.n_tool_calls > 0 && !hit_len) ? "tool_calls"
+                       : (hit_len ? "length" : "stop");
+    double spec_al = (st.draft_steps > 0) ? ((double)st.draft_accepted / (double)st.draft_steps) : 0.0;
+    uint64_t exp_tot = st.expert_hits + st.expert_misses;
+    double exp_pct = (exp_tot > 0) ? (100.0 * (double)st.expert_hits / (double)exp_tot) : 100.0;
+
     if (sl->sctx.stream) {
         if (!sl->sctx.aborted) {
-            char done[768];
-            snprintf(done, sizeof(done),
-                     "data: {\"id\":\"chatcmpl-braid\",\"object\":\"chat.completion.chunk\","
-                     "\"created\":%ld,\"model\":\"%s\","
-                     "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
-                     "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u},"
-                     "\"timings\":{\"prefill_tps\":%.1f,\"decode_tps\":%.2f}}\n\n"
-                     "data: [DONE]\n\n",
-                     sl->sctx.created, mname,
-                     st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens,
-                     st.prefill_tps, st.decode_tps);
-            send_all(sl->cfd, done, strlen(done));
+            sbuf_t fin = {0};
+            sbuf_appendf(&fin,
+                         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                         "\"created\":%ld,\"model\":\"%s\","
+                         "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}\n\n",
+                         sl->sctx.req_id, sl->sctx.created, mname, reason);
+            if (sl->sctx.include_usage) {
+                sbuf_appendf(&fin,
+                             "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                             "\"created\":%ld,\"model\":\"%s\",\"choices\":[],"
+                             "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,"
+                             "\"prompt_tokens_details\":{\"cached_tokens\":%u}}}\n\n",
+                             sl->sctx.req_id, sl->sctx.created, mname,
+                             st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens, cached);
+            }
+            sbuf_appends(&fin, "data: [DONE]\n\n");
+            send_all(sl->cfd, fin.data, fin.len);
+            sbuf_free(&fin);
         }
     } else if (!sl->sctx.aborted) {
-        size_t ecap = (sl->sctx.acc_len * 6) + 1024;
-        char *esc = malloc(ecap);
-        char *resp = malloc(ecap + 1024);
-        if (esc && resp) {
-            json_escape(sl->sctx.acc ? sl->sctx.acc : "", sl->sctx.acc_len, esc, ecap);
-            snprintf(resp, ecap + 1024,
-                     "{\"id\":\"chatcmpl-braid\",\"object\":\"chat.completion\","
+        sbuf_t resp = {0};
+        sbuf_appendf(&resp,
+                     "{\"id\":\"%s\",\"object\":\"chat.completion\","
                      "\"created\":%ld,\"model\":\"%s\","
-                     "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
-                     "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u},"
-                     "\"timings\":{\"prefill_tps\":%.1f,\"decode_tps\":%.2f}}",
-                     sl->sctx.created, mname, esc,
-                     st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens,
-                     st.prefill_tps, st.decode_tps);
-            send_http_json(sl->cfd, 200, "OK", resp);
+                     "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",",
+                     sl->sctx.req_id, sl->sctx.created, mname);
+        if (sl->sctx.out_reasoning.len > 0) {
+            sbuf_appends(&resp, "\"reasoning_content\":\"");
+            sbuf_append_json_escaped(&resp, sl->sctx.out_reasoning.data, sl->sctx.out_reasoning.len);
+            sbuf_appends(&resp, "\",");
         }
-        free(esc);
-        free(resp);
+        if (sl->sctx.n_tool_calls > 0 && sl->sctx.out_content.len == 0) {
+            sbuf_appends(&resp, "\"content\":null");
+        } else {
+            sbuf_appends(&resp, "\"content\":\"");
+            if (sl->sctx.out_content.data && sl->sctx.out_content.len > 0) {
+                sbuf_append_json_escaped(&resp, sl->sctx.out_content.data, sl->sctx.out_content.len);
+            }
+            sbuf_appends(&resp, "\"");
+        }
+        if (sl->sctx.n_tool_calls > 0 && sl->sctx.out_tc_json.len > 0) {
+            sbuf_appends(&resp, ",\"tool_calls\":");
+            sbuf_append(&resp, sl->sctx.out_tc_json.data, sl->sctx.out_tc_json.len);
+            sbuf_append(&resp, "]", 1);
+        }
+        sbuf_appendf(&resp,
+                     "},\"finish_reason\":\"%s\"}],"
+                     "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,"
+                     "\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
+                     "\"timings\":{\"prefill_ms\":%.1f,\"ttft_ms\":%.1f,\"prefill_tps\":%.1f,\"decode_tps\":%.2f},"
+                     "\"braid_stats\":{\"context_pos\":%u,\"prefix_cached_toks\":%u,\"spec_al\":%.2f,"
+                     "\"expert_hit_pct\":%.1f,\"nvme_wait_ms\":%.1f,\"resident_pct\":%.1f}}",
+                     reason,
+                     st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens, cached,
+                     st.prefill_ms, st.ttft_ms, st.prefill_tps, st.decode_tps,
+                     st.context_pos, cached, spec_al, exp_pct, st.nvme_wait_ms, st.resident_pct);
+        send_http_json(sl->cfd, 200, "OK", resp.data);
+        sbuf_free(&resp);
     }
-    fprintf(stderr, "  [serve slot=%u] POST %s | stream=%d | %u->%u tok | prefill=%.1f tok/s | decode=%.2f tok/s\n",
-            slot_id, sl->path, (int)sl->sctx.stream, st.prompt_tokens, st.gen_tokens, st.prefill_tps, st.decode_tps);
-    free(sl->sctx.acc);
-    sl->sctx.acc = NULL;
+
+    append_braid_telemetry_jsonl(telemetry_log_path, mname, ds41_has_draft(eng),
+                                 sl->sctx.stream, &st, sl->sctx.n_tool_calls, reason);
+    fprintf(stderr,
+            "  [serve slot=%u] POST %s | stream=%d | %u(%u cached)->%u tok | pf=%.1f tok/s | dec=%.2f tok/s | al=%.2f | exp=%.1f%% | tc=%d | %s\n",
+            slot_id, sl->path, (int)sl->sctx.stream, st.prompt_tokens, cached, st.gen_tokens,
+            st.prefill_tps, st.decode_tps, spec_al, exp_pct, sl->sctx.n_tool_calls, reason);
+
+    sse_ctx_free(&sl->sctx);
     ds41_session_free(sl->sess);
     sl->sess = NULL;
     close(sl->cfd);
@@ -398,7 +1337,8 @@ static void finish_serve_slot(serve_slot_t *sl, const char *mname, uint32_t slot
     sl->active = false;
 }
 
-int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions) {
+int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions,
+                    const char *telemetry_log_path) {
     if (max_sessions < 1U) max_sessions = 1U;
     if (max_sessions > DS41_MAX_SLOTS) max_sessions = DS41_MAX_SLOTS;
 
@@ -425,20 +1365,23 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
     const char *mname = ds41_model_name(eng);
     printf("========================================================================\n");
     printf("  jaikooo-braid HTTP/SSE Server — http://%s:%d (Ninmu Labs)\n", bind_host, port);
-    printf("  Model    : %s (DSpark=%s | Slots=1..%u Continuous Batching)\n",
-           mname, ds41_has_draft(eng) ? "active" : "off", max_sessions);
-    printf("  Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions\n");
+    printf("  Model    : %s (DSpark=%s | Ctx=%u | Slots=1..%u | Tools=DSML)\n",
+           mname, ds41_has_draft(eng) ? "active" : "off", ds41_max_ctx(eng), max_sessions);
+    printf("  Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/sessions/reset\n");
+    if (telemetry_log_path && telemetry_log_path[0]) {
+        printf("  Telemetry: %s\n", telemetry_log_path);
+    }
     printf("========================================================================\n");
     fflush(stdout);
 
-    size_t rbuf_cap   = 2 * 1024 * 1024;
-    size_t prompt_cap = 1 * 1024 * 1024;
+    size_t rbuf_cap = 4 * 1024 * 1024;
     char *rbuf = malloc(rbuf_cap);
-    char *prompt_buf = malloc(prompt_cap);
+    if (!rbuf) { close(sfd); return 1; }
     serve_slot_t slots[DS41_MAX_SLOTS];
     memset(slots, 0, sizeof(slots));
     for (uint32_t i = 0; i < DS41_MAX_SLOTS; i++) slots[i].cfd = -1;
     uint32_t rr_cursor = 0U;
+    uint64_t requests_total = 0;
 
     while (!g_braid_stop) {
         uint32_t n_active = 0U;
@@ -454,10 +1397,10 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
             int cfd = accept(sfd, NULL, NULL);
             if (cfd < 0) break;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            struct timeval rtv = { .tv_sec = 5, .tv_usec = 0 };
+            struct timeval rtv = { .tv_sec = 10, .tv_usec = 0 };
             setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
 
-            // Read HTTP headers + Content-Length body
+            // Read HTTP headers + Content-Length body (dynamically grows up to 16 MiB)
             size_t total = 0;
             char *hdr_end = NULL;
             size_t content_len = 0;
@@ -471,6 +1414,12 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
                     if (hdr_end) {
                         const char *cl = strcasestr(rbuf, "Content-Length:");
                         if (cl && cl < hdr_end) content_len = (size_t)atoll(cl + 15);
+                        size_t need = (size_t)((hdr_end + 4) - rbuf) + content_len + 1;
+                        if (need > rbuf_cap && need <= 16U * 1024U * 1024U) {
+                            size_t hdr_off = (size_t)(hdr_end - rbuf);
+                            char *nb = realloc(rbuf, need);
+                            if (nb) { rbuf = nb; rbuf_cap = need; hdr_end = rbuf + hdr_off; }
+                        }
                     }
                 }
                 if (hdr_end) {
@@ -484,18 +1433,44 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
             sscanf(rbuf, "%15s %255s", method, path);
 
             if (strcmp(method, "OPTIONS") == 0) {
-                send_http_json(cfd, 200, "OK", "{}");
+                send_http_response(cfd, 204, "No Content", "text/plain", "", 0);
                 close(cfd);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
                 ds41_stats_t s = ds41_last_stats(eng);
                 char j[1024];
                 snprintf(j, sizeof(j),
                          "{\"status\":\"ok\",\"engine\":\"jaikooo-braid\",\"model\":\"%s\","
-                         "\"dspark\":%s,\"resident_pct\":%.1f,\"decode_tps\":%.2f,\"prefill_tps\":%.1f,"
+                         "\"dspark\":%s,\"max_ctx\":%u,\"resident_pct\":%.1f,\"decode_tps\":%.2f,\"prefill_tps\":%.1f,"
                          "\"active_slots\":%u,\"max_slots\":%u}",
-                         mname, ds41_has_draft(eng) ? "true" : "false",
+                         mname, ds41_has_draft(eng) ? "true" : "false", ds41_max_ctx(eng),
                          s.resident_pct, s.decode_tps, s.prefill_tps, n_active, max_sessions);
                 send_http_json(cfd, 200, "OK", j);
+                close(cfd);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
+                ds41_stats_t s = ds41_last_stats(eng);
+                double watts = jko_sys_read_watts();
+                double rss   = jko_sys_read_rss_mib();
+                double al    = (s.draft_steps > 0) ? ((double)s.draft_accepted / (double)s.draft_steps) : 0.0;
+                char mb[1536];
+                int n = snprintf(mb, sizeof(mb),
+                                 "# TYPE jaikooo_braid_decode_tps gauge\njaikooo_braid_decode_tps %.2f\n"
+                                 "# TYPE jaikooo_braid_prefill_ms gauge\njaikooo_braid_prefill_ms %.2f\n"
+                                 "# TYPE jaikooo_braid_spec_al gauge\njaikooo_braid_spec_al %.2f\n"
+                                 "# TYPE jaikooo_braid_resident_pct gauge\njaikooo_braid_resident_pct %.1f\n"
+                                 "# TYPE jaikooo_braid_rss_mib gauge\njaikooo_braid_rss_mib %.1f\n"
+                                 "# TYPE jaikooo_braid_watts gauge\njaikooo_braid_watts %.1f\n"
+                                 "# TYPE jaikooo_braid_requests_total counter\njaikooo_braid_requests_total %llu\n",
+                                 s.decode_tps, s.prefill_ms, al, s.resident_pct, rss,
+                                 watts > 0.0 ? watts : 0.0, (unsigned long long)requests_total);
+                send_http_response(cfd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", mb, (size_t)n);
+                close(cfd);
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/sessions/reset") == 0) {
+                if (n_active == 0U) {
+                    ds41_reset_all_slots(eng);
+                    send_http_json(cfd, 200, "OK", "{\"status\":\"reset\"}");
+                } else {
+                    send_http_json(cfd, 409, "Conflict", "{\"error\":\"cannot reset while generation slots are active\"}");
+                }
                 close(cfd);
             } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0)) {
                 char j[1024];
@@ -517,36 +1492,46 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
                     continue;
                 }
                 const char *body = hdr_end ? hdr_end + 4 : "";
-                uint32_t max_tok = 512;
-                bool stream = false;
-                ds41_sampler_cfg_t samp = { .temp = 0.0f, .top_p = 1.0f, .top_k = 0U, .min_p = 0.0f, .seed = 0ULL };
-                if (!parse_openai_request(body, prompt_buf, prompt_cap, &max_tok, &stream, &samp)) {
+                sbuf_t prompt_sb = {0};
+                braid_req_opts_t opts;
+                if (!parse_openai_request(body, &prompt_sb, &opts) || !prompt_sb.data) {
+                    sbuf_free(&prompt_sb);
                     send_http_json(cfd, 400, "Bad Request", "{\"error\":\"missing messages or prompt\"}");
                     close(cfd);
                     continue;
                 }
                 if (ds41_switch_slot(eng, (uint32_t)free_slot) != 0) {
+                    sbuf_free(&prompt_sb);
                     send_http_json(cfd, 503, "Service Unavailable",
                                    "{\"error\":\"insufficient GPU/UMA memory to allocate concurrent KV slot\"}");
                     close(cfd);
                     continue;
                 }
-                ds41_session_t *sess = ds41_session_create(eng, (uint32_t)free_slot, prompt_buf, max_tok, true, &samp);
+                ds41_session_t *sess = ds41_session_create(eng, (uint32_t)free_slot, prompt_sb.data,
+                                                           opts.max_tok, true, &opts.samp);
+                sbuf_free(&prompt_sb);
                 if (!sess) {
                     send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"session allocation failed\"}");
                     close(cfd);
                     continue;
                 }
+                requests_total++;
                 serve_slot_t *sl = &slots[free_slot];
                 sl->active = true;
                 sl->cfd    = cfd;
                 snprintf(sl->path, sizeof(sl->path), "%s", path);
                 sl->sess   = sess;
-                sl->sctx   = (sse_ctx_t){
-                    .fd = cfd, .stream = stream, .model = mname, .created = (long)time(NULL),
-                    .acc = NULL, .acc_len = 0, .acc_cap = 0, .aborted = false
-                };
-                if (stream) {
+                memset(&sl->sctx, 0, sizeof(sl->sctx));
+                sl->sctx.fd            = cfd;
+                sl->sctx.stream        = opts.stream;
+                sl->sctx.has_tools     = opts.has_tools;
+                sl->sctx.in_think      = opts.want_think;
+                sl->sctx.include_usage = opts.include_usage;
+                sl->sctx.model         = mname;
+                sl->sctx.created       = (long)time(NULL);
+                snprintf(sl->sctx.req_id, sizeof(sl->sctx.req_id), "chatcmpl-braid-%llu",
+                         (unsigned long long)atomic_fetch_add(&g_braid_req_seq, 1));
+                if (opts.stream) {
                     const char *shdr =
                         "HTTP/1.1 200 OK\r\n"
                         "Content-Type: text/event-stream\r\n"
@@ -564,7 +1549,7 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
 
         if (n_active == 0U) continue;
 
-        // Round-robin step ONE active slot per outer loop so /health & new arrivals stay instant (<200ms)!
+        // Round-robin step ONE active slot per outer loop so /health & new arrivals stay instant!
         uint32_t chosen = UINT32_MAX;
         for (uint32_t k = 0; k < max_sessions; k++) {
             uint32_t idx = (rr_cursor + k) % max_sessions;
@@ -574,22 +1559,23 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
         rr_cursor = (chosen + 1U) % max_sessions;
 
         serve_slot_t *sl = &slots[chosen];
-        uint32_t quantum = (n_active == 1U) ? 32U : 12U;
+        uint32_t quantum = (n_active == 1U) ? 24U : 12U;
         ds41_session_step(eng, sl->sess, quantum, serve_stream_cb, &sl->sctx);
+        // Flush any pending tool_calls argument deltas at quantum boundaries so clients never idle-timeout!
+        if (sl->sctx.stream && !sl->sctx.aborted) flush_sse_arg_delta(&sl->sctx);
         if (ds41_session_done(sl->sess) || sl->sctx.aborted) {
-            finish_serve_slot(sl, mname, chosen);
+            finish_serve_slot(sl, eng, mname, chosen, telemetry_log_path);
         }
     }
 
     for (uint32_t i = 0; i < max_sessions; i++) {
         if (slots[i].active) {
-            free(slots[i].sctx.acc);
+            sse_ctx_free(&slots[i].sctx);
             ds41_session_free(slots[i].sess);
             close(slots[i].cfd);
             slots[i].active = false;
         }
     }
-    free(prompt_buf);
     free(rbuf);
     close(sfd);
     return 0;

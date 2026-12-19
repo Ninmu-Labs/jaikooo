@@ -293,28 +293,35 @@ static inline bool is_newline(unsigned char c)     { return c == '\n' || c == '\
 static inline bool is_ws(unsigned char c)          { return is_ascii_space(c) || is_newline(c); }
 
 static bool is_special_at(const jko_tokenizer_t *t, const char *text, size_t i, size_t len, uint32_t *out_id, size_t *out_len) {
-    if (text[i] != '<' || i + 3 >= len) return false;
-    bool cand = (text[i + 1] == '|') ||
-        ((unsigned char)text[i + 1] == 0xEF && (unsigned char)text[i + 2] == 0xBD && (unsigned char)text[i + 3] == 0x9C) ||
-        (i + 7 <= len && memcmp(text + i, "<think>", 7) == 0) ||
-        (i + 8 <= len && memcmp(text + i, "</think>", 8) == 0);
-    if (!cand) return false;
-    size_t max_sl = len - i;
-    if (max_sl > 40) max_sl = 40;
-    for (size_t sl = 4; sl <= max_sl; sl++) {
-        char c = text[i + sl - 1];
-        if (c == '<' || c == '\n' || c == '\r') break;
-        if (c == '>') {
-            uint32_t id = tok_lookup(t, text + i, sl);
-            if (id != UINT32_MAX) {
-                if (out_id)  *out_id  = id;
-                if (out_len) *out_len = sl;
-                return true;
-            }
-            break;
+    size_t sl = 0;
+#ifdef JKO_BRAID_TOK
+    static const char *const dsml_toks[] = { "\xEF\xBD\x9C" "DSML\xEF\xBD\x9C", "<dsml:", "</dsml:" };
+    for (int k = 0; k < 3; k++) {
+        size_t kl = strlen(dsml_toks[k]);
+        if (i + kl <= len && memcmp(text + i, dsml_toks[k], kl) == 0) { sl = kl; break; }
+    }
+#endif
+    if (!sl) {
+        if (text[i] != '<' || i + 3 >= len) return false;
+        bool cand = (text[i + 1] == '|') ||
+            ((unsigned char)text[i + 1] == 0xEF && (unsigned char)text[i + 2] == 0xBD && (unsigned char)text[i + 3] == 0x9C) ||
+            (i + 7 <= len && memcmp(text + i, "<think>", 7) == 0) ||
+            (i + 8 <= len && memcmp(text + i, "</think>", 8) == 0);
+        if (!cand) return false;
+        size_t max_sl = len - i;
+        if (max_sl > 40) max_sl = 40;
+        for (size_t s = 4; s <= max_sl; s++) {
+            char c = text[i + s - 1];
+            if (c == '<' || c == '\n' || c == '\r') break;
+            if (c == '>') { sl = s; break; }
         }
     }
-    return false;
+    if (!sl) return false;
+    uint32_t id = tok_lookup(t, text + i, sl);
+    if (id == UINT32_MAX) return false;
+    if (out_id)  *out_id  = id;
+    if (out_len) *out_len = sl;
+    return true;
 }
 
 static size_t match_contraction(const char *s, size_t i, size_t len) {

@@ -330,6 +330,21 @@ typedef struct {
     uint32_t  local_vocab;
 } ds41_dspark_t;
 
+// Stage 29: Exact lossless rolling KV prefix cache checkpoint (~10.8 MiB each: SWA-128 + DSpark SWA-128 + comp_pend)
+typedef struct {
+    uint32_t pos;
+    int32_t  next_tok;
+    bool     has_next_tok;
+    float   *kv_raw;                       /* [n_layers * DS41_SWA * d_head] */
+    float   *dspark_kv;                    /* [dspark_n_layers * DS41_SWA * d_head] */
+    uint32_t dspark_kv_len;
+    uint32_t kv_comp_len[DS41_MAX_LAYERS];
+    bool     comp_has_pend[DS41_MAX_LAYERS];
+    uint32_t comp_pend_pos[DS41_MAX_LAYERS];
+    float   *comp_pend_kv[DS41_MAX_LAYERS];
+    float   *comp_pend_sc[DS41_MAX_LAYERS];
+} ds41_ckpt_t;
+
 struct ds41_engine {
     // Hyperparameters
     uint32_t n_layers;
@@ -482,6 +497,10 @@ struct ds41_engine {
         int32_t *tok_hist;
         float   *dspark_kv[DS41_DSPARK_MAX_LAYERS];
         uint32_t dspark_kv_len;
+        uint32_t kv_valid_len;
+        ds41_ckpt_t ckpt_sys;
+        ds41_ckpt_t ckpt_prev;
+        ds41_ckpt_t ckpt_prev2;
     } kv_slots[DS41_MAX_SLOTS];
     uint32_t active_slot;
 
@@ -1935,6 +1954,7 @@ ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cf
     free(load_jobs);
     e->stats.resident_pct = 100.0 * (double)e->total_experts_resident /
                             (double)(e->total_experts_resident + e->total_experts_nvme);
+    e->stats.vram_gib = (double)(dense_bytes_loaded + t0_exp_bytes + t1_exp_bytes) / (1024.0 * 1024.0 * 1024.0);
     printf("\n  [Ready] Expert Residency: %.1f%% in 215 GB/s Unified GPU Pool (T0=%.1f + T1=%.1f GiB, NVMe=%.1f GiB + 103 GiB Engram)\n",
            e->stats.resident_pct,
            (double)t0_exp_bytes / (1024.0*1024.0*1024.0),
@@ -2122,8 +2142,90 @@ ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cf
     return e;
 }
 
+static void ds41_ckpt_free(ds41_ckpt_t *ck) {
+    if (!ck) return;
+    free(ck->kv_raw);
+    free(ck->dspark_kv);
+    for (uint32_t il = 0; il < DS41_MAX_LAYERS; il++) {
+        free(ck->comp_pend_kv[il]);
+        free(ck->comp_pend_sc[il]);
+    }
+    memset(ck, 0, sizeof(*ck));
+}
+
+static bool ds41_ckpt_save(ds41_engine_t *e, ds41_ckpt_t *ck, uint32_t pos, int32_t next_tok, bool has_next_tok) {
+    if (!e || !ck || pos == 0U) return false;
+    jko_gpu_flush_sync(e->gpu, NULL);
+    size_t raw_floats = (size_t)e->n_layers * DS41_SWA * e->d_head;
+    if (!ck->kv_raw) {
+        ck->kv_raw = malloc(raw_floats * sizeof(float));
+        if (!ck->kv_raw) return false;
+    }
+    size_t layer_bytes = (size_t)DS41_SWA * e->d_head * sizeof(float);
+    for (uint32_t il = 0; il < e->n_layers; il++) {
+        memcpy(ck->kv_raw + (size_t)il * DS41_SWA * e->d_head, e->kv_raw[il], layer_bytes);
+        ck->kv_comp_len[il]   = e->kv_comp_len[il];
+        ck->comp_has_pend[il] = e->comp_has_pend[il];
+        ck->comp_pend_pos[il] = e->comp_pend_pos[il];
+        if (e->kv_src[il] == (int32_t)il && e->comp_pend_kv[il] && e->comp_pend_sc[il]) {
+            if (!ck->comp_pend_kv[il]) ck->comp_pend_kv[il] = malloc((size_t)e->d_head * sizeof(float));
+            if (!ck->comp_pend_sc[il]) ck->comp_pend_sc[il] = malloc((size_t)e->d_head * sizeof(float));
+            if (!ck->comp_pend_kv[il] || !ck->comp_pend_sc[il]) return false;
+            if (e->comp_has_pend[il]) {
+                memcpy(ck->comp_pend_kv[il], e->comp_pend_kv[il], (size_t)e->d_head * sizeof(float));
+                memcpy(ck->comp_pend_sc[il], e->comp_pend_sc[il], (size_t)e->d_head * sizeof(float));
+            }
+        }
+    }
+    if (e->dspark) {
+        size_t ds_floats = (size_t)e->dspark->n_layers * DS41_SWA * e->d_head;
+        if (!ck->dspark_kv) {
+            ck->dspark_kv = malloc(ds_floats * sizeof(float));
+            if (!ck->dspark_kv) return false;
+        }
+        for (uint32_t dl = 0; dl < e->dspark->n_layers; dl++) {
+            memcpy(ck->dspark_kv + (size_t)dl * DS41_SWA * e->d_head, e->dspark->kv_raw[dl], layer_bytes);
+        }
+        ck->dspark_kv_len = e->dspark->kv_len;
+    }
+    ck->pos = pos;
+    ck->next_tok = next_tok;
+    ck->has_next_tok = has_next_tok;
+    return true;
+}
+
+static bool ds41_ckpt_restore(ds41_engine_t *e, const ds41_ckpt_t *ck) {
+    if (!e || !ck || ck->pos == 0U || !ck->kv_raw) return false;
+    jko_gpu_flush_sync(e->gpu, NULL);
+    size_t layer_bytes = (size_t)DS41_SWA * e->d_head * sizeof(float);
+    for (uint32_t il = 0; il < e->n_layers; il++) {
+        memcpy(e->kv_raw[il], ck->kv_raw + (size_t)il * DS41_SWA * e->d_head, layer_bytes);
+        e->kv_comp_len[il]   = ck->kv_comp_len[il];
+        e->comp_has_pend[il] = ck->comp_has_pend[il];
+        e->comp_pend_pos[il] = ck->comp_pend_pos[il];
+        e->s_topk_cnt[il]    = 0;
+        if (e->kv_src[il] == (int32_t)il && ck->comp_has_pend[il] &&
+            ck->comp_pend_kv[il] && ck->comp_pend_sc[il] &&
+            e->comp_pend_kv[il] && e->comp_pend_sc[il]) {
+            memcpy(e->comp_pend_kv[il], ck->comp_pend_kv[il], (size_t)e->d_head * sizeof(float));
+            memcpy(e->comp_pend_sc[il], ck->comp_pend_sc[il], (size_t)e->d_head * sizeof(float));
+        }
+    }
+    if (e->dspark && ck->dspark_kv) {
+        for (uint32_t dl = 0; dl < e->dspark->n_layers; dl++) {
+            memcpy(e->dspark->kv_raw[dl], ck->dspark_kv + (size_t)dl * DS41_SWA * e->d_head, layer_bytes);
+        }
+        e->dspark->kv_len = ck->dspark_kv_len;
+    }
+    jko_gpu_invalidate_gl2(e->gpu);
+    return true;
+}
+
 static void ds41_free_slot_storage(ds41_engine_t *e, uint32_t sl) {
     if (!e || sl == 0U || sl >= DS41_MAX_SLOTS) return;
+    ds41_ckpt_free(&e->kv_slots[sl].ckpt_sys);
+    ds41_ckpt_free(&e->kv_slots[sl].ckpt_prev);
+    ds41_ckpt_free(&e->kv_slots[sl].ckpt_prev2);
     for (uint32_t il = 0; il < e->n_layers; il++) {
         if (e->gpu) {
             if (e->kv_slots[sl].kv_raw[il])       jko_gpu_free(e->gpu, e->kv_slots[sl].kv_raw[il]);
@@ -2250,6 +2352,32 @@ void ds41_reset_kv(ds41_engine_t *e) {
         e->s_topk_cnt[il]    = 0;
     }
     if (e->dspark) e->dspark->kv_len = 0;
+    if (e->active_slot < DS41_MAX_SLOTS) {
+        e->kv_slots[e->active_slot].kv_valid_len   = 0;
+        e->kv_slots[e->active_slot].ckpt_sys.pos   = 0;
+        e->kv_slots[e->active_slot].ckpt_prev.pos  = 0;
+        e->kv_slots[e->active_slot].ckpt_prev2.pos = 0;
+    }
+}
+
+void ds41_reset_all_slots(ds41_engine_t *e) {
+    if (!e) return;
+    uint32_t orig = e->active_slot;
+    for (uint32_t sl = 0U; sl < DS41_MAX_SLOTS; sl++) {
+        if (!e->kv_slots[sl].allocated) continue;
+        if (ds41_switch_slot(e, sl) == 0) {
+            if (e->tp && e->tp_rank == 0U) {
+                braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV };
+                braid_tp_send_cmd(e->tp, &m);
+            }
+            ds41_reset_kv(e);
+        }
+    }
+    if (orig < DS41_MAX_SLOTS && e->kv_slots[orig].allocated) ds41_switch_slot(e, orig);
+}
+
+uint32_t ds41_max_ctx(const ds41_engine_t *e) {
+    return e ? e->max_ctx : 0U;
 }
 
 void ds41_free(ds41_engine_t *e) {
@@ -2265,6 +2393,9 @@ void ds41_free(ds41_engine_t *e) {
     }
     // Restore Slot 0 pointers so existing cleanup frees Slot 0 cleanly, then free lazily-allocated Slots 1..3!
     if (e->kv_slots[0].allocated) ds41_switch_slot_local(e, 0U);
+    ds41_ckpt_free(&e->kv_slots[0].ckpt_sys);
+    ds41_ckpt_free(&e->kv_slots[0].ckpt_prev);
+    ds41_ckpt_free(&e->kv_slots[0].ckpt_prev2);
     for (uint32_t sl = 1U; sl < DS41_MAX_SLOTS; sl++) {
         if (!e->kv_slots[sl].allocated) continue;
         ds41_free_slot_storage(e, sl);
@@ -8388,6 +8519,8 @@ struct ds41_session {
     int32_t            anchor;
     uint32_t           copy_streak;
     bool               prefill_done;
+    bool               prefix_checked;
+    bool               got_first_tok;
     bool               done;
     ds41_sampler_cfg_t samp;
     uint64_t           rng_state;
@@ -8432,6 +8565,7 @@ ds41_session_t *ds41_session_create(ds41_engine_t *e, uint32_t slot_id, const ch
     s->t_start_ns = jko_now_ns();
     s->stats.prompt_tokens = (uint32_t)s->n_prompt;
     s->stats.resident_pct  = e->stats.resident_pct;
+    s->stats.vram_gib      = e->stats.vram_gib;
     return s;
 }
 
@@ -8453,6 +8587,16 @@ void ds41_session_free(ds41_session_t *s) {
 static bool ds41_emit_tok(ds41_engine_t *e, ds41_session_t *s, int32_t tk, uint32_t eos,
                           ds41_stream_cb_t cb, void *cb_ctx) {
     if (tk < 0 || (uint32_t)tk == eos || tk == 1) { s->done = true; return false; }
+    if (!s->got_first_tok) {
+        s->got_first_tok = true;
+        s->stats.ttft_ms = (double)(jko_now_ns() - s->t_start_ns) * 1e-6;
+    }
+    if (tk == 0) {
+        fprintf(stderr, "  [jaikooo-braid/warn] suppressed stray BOS token 0 at gen=%u ctx=%u\n", s->gen, s->cur_pos);
+        s->gen++;
+        if (s->gen >= s->max_tokens) { s->stats.hit_max_tokens = true; s->done = true; return false; }
+        return true;
+    }
     char piece[256];
     int n = jko_tokenizer_decode(e->tok, (uint32_t)tk, piece, sizeof(piece));
     if (n > 0) {
@@ -8460,7 +8604,7 @@ static bool ds41_emit_tok(ds41_engine_t *e, ds41_session_t *s, int32_t tk, uint3
         if (cb && !cb(piece, (size_t)n, cb_ctx)) { s->done = true; return false; }
     }
     s->gen++;
-    if (s->gen >= s->max_tokens) { s->done = true; return false; }
+    if (s->gen >= s->max_tokens) { s->stats.hit_max_tokens = true; s->done = true; return false; }
     return true;
 }
 
@@ -8472,16 +8616,92 @@ int ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks
     e->rng_state = s->rng_state;
     if (e->sampler.temp > 0.0f) ds41_ensure_prob_bufs(e);
     const uint32_t eos = jko_tok_eos(e->tok);
+    uint64_t eh0 = e->stats.expert_hits;
+    uint64_t em0 = e->stats.expert_misses;
+    uint64_t er0 = e->stats.engram_reads;
+    double   nw0 = e->stats.nvme_wait_ms;
 
     // Phase 1: Prefill ONE chunk (<= DS41_PREFILL_MAX) per quantum so other concurrent slots keep streaming!
     if (!s->prefill_done) {
         uint64_t pf0 = jko_now_ns();
-        if (s->pf_cur == 0) {
-            if (e->tp && e->tp_rank == 0U) {
-                braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV };
-                braid_tp_send_cmd(e->tp, &m);
+        if (!s->prefix_checked) {
+            s->prefix_checked = true;
+            uint32_t cached = 0U;
+            if (!e->tp) {
+                uint32_t valid_len = e->kv_slots[s->slot_id].kv_valid_len;
+                uint32_t lim_full = (valid_len < (uint32_t)s->n_prompt) ? valid_len : (uint32_t)s->n_prompt;
+                uint32_t lcp_full = 0U;
+                while (lcp_full < lim_full && e->tok_hist[lcp_full] == (int32_t)s->ids[lcp_full]) lcp_full++;
+
+                // Exact 0ms greedy retry hit: identical prompt matches saved prefill checkpoint!
+                ds41_ckpt_t *ck_exact = NULL;
+                if (e->sampler.temp <= 0.0f && lcp_full == (uint32_t)s->n_prompt) {
+                    if (e->kv_slots[s->slot_id].ckpt_prev.pos == lcp_full && e->kv_slots[s->slot_id].ckpt_prev.has_next_tok)
+                        ck_exact = &e->kv_slots[s->slot_id].ckpt_prev;
+                    else if (e->kv_slots[s->slot_id].ckpt_prev2.pos == lcp_full && e->kv_slots[s->slot_id].ckpt_prev2.has_next_tok)
+                        ck_exact = &e->kv_slots[s->slot_id].ckpt_prev2;
+                    else if (e->kv_slots[s->slot_id].ckpt_sys.pos == lcp_full && e->kv_slots[s->slot_id].ckpt_sys.has_next_tok)
+                        ck_exact = &e->kv_slots[s->slot_id].ckpt_sys;
+                }
+                if (ck_exact && ds41_ckpt_restore(e, ck_exact)) {
+                    e->kv_slots[s->slot_id].kv_valid_len = ck_exact->pos;
+                    s->pf_cur = (int)ck_exact->pos;
+                    s->prefill_done = true;
+                    s->cur_pos = ck_exact->pos;
+                    s->anchor = ck_exact->next_tok;
+                    s->t_pf_end_ns = jko_now_ns();
+                    s->stats.prefix_cached_toks = ck_exact->pos;
+                    s->stats.prefill_ms = (double)(s->t_pf_end_ns - pf0) * 1e-6;
+                    s->stats.prefill_tps = 0.0;
+                    s->stats.context_pos = s->cur_pos;
+                    ds41_emit_tok(e, s, s->anchor, eos, cb, cb_ctx);
+                    s->rng_state = e->rng_state;
+                    s->stats.gen_tokens = s->gen;
+                    return 0;
+                }
+
+                uint32_t max_lcp = (s->n_prompt > 1) ? (uint32_t)(s->n_prompt - 1) : 0U;
+                uint32_t lcp = (lcp_full < max_lcp) ? lcp_full : max_lcp;
+
+                if (valid_len > 0U && lcp == valid_len) {
+                    // Exact live KV continuation (zero reset, zero memcpy!)
+                    cached = valid_len;
+                } else if (e->kv_slots[s->slot_id].ckpt_prev.pos > 0U &&
+                           lcp >= e->kv_slots[s->slot_id].ckpt_prev.pos &&
+                           ds41_ckpt_restore(e, &e->kv_slots[s->slot_id].ckpt_prev)) {
+                    cached = e->kv_slots[s->slot_id].ckpt_prev.pos;
+                    e->kv_slots[s->slot_id].kv_valid_len = cached;
+                } else if (e->kv_slots[s->slot_id].ckpt_prev2.pos > 0U &&
+                           lcp >= e->kv_slots[s->slot_id].ckpt_prev2.pos &&
+                           ds41_ckpt_restore(e, &e->kv_slots[s->slot_id].ckpt_prev2)) {
+                    cached = e->kv_slots[s->slot_id].ckpt_prev2.pos;
+                    e->kv_slots[s->slot_id].kv_valid_len = cached;
+                } else if (e->kv_slots[s->slot_id].ckpt_sys.pos > 0U &&
+                           lcp >= e->kv_slots[s->slot_id].ckpt_sys.pos &&
+                           ds41_ckpt_restore(e, &e->kv_slots[s->slot_id].ckpt_sys)) {
+                    cached = e->kv_slots[s->slot_id].ckpt_sys.pos;
+                    e->kv_slots[s->slot_id].kv_valid_len = cached;
+                } else {
+                    ds41_reset_kv(e);
+                    cached = 0U;
+                }
+            } else {
+                if (e->tp_rank == 0U) {
+                    braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV };
+                    braid_tp_send_cmd(e->tp, &m);
+                }
+                ds41_reset_kv(e);
             }
-            ds41_reset_kv(e);
+            s->pf_cur = (int)cached;
+            s->stats.prefix_cached_toks = cached;
+            int rem_pf = s->n_prompt - s->pf_cur;
+            if (e->ced_replay > 0U && rem_pf > (int)e->ced_replay) {
+                s->ced_enc_end   = s->n_prompt - (int)e->ced_replay;
+                s->dec_swa_start = (uint32_t)s->ced_enc_end;
+            } else {
+                s->ced_enc_end   = s->pf_cur;
+                s->dec_swa_start = 0U;
+            }
         }
         bool enc_only = (s->pf_cur < s->ced_enc_end);
         int seg_end   = enc_only ? s->ced_enc_end : s->n_prompt;
@@ -8572,12 +8792,42 @@ int ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks
             s->cur_pos      = (uint32_t)s->n_prompt;
             s->anchor       = next_tok;
             s->t_pf_end_ns  = jko_now_ns();
+            uint32_t new_pf = (uint32_t)s->n_prompt - s->stats.prefix_cached_toks;
             s->stats.prefill_ms  = s->prefill_ms;
-            s->stats.prefill_tps = (s->prefill_ms > 0.0) ? ((double)s->n_prompt * 1000.0 / s->prefill_ms) : 0.0;
+            s->stats.prefill_tps = (s->prefill_ms > 0.0) ? ((double)new_pf * 1000.0 / s->prefill_ms) : 0.0;
+            s->stats.context_pos = s->cur_pos;
+            if (!e->tp) {
+                e->kv_slots[s->slot_id].kv_valid_len = s->cur_pos;
+                bool greedy = (e->sampler.temp <= 0.0f);
+                if (e->kv_slots[s->slot_id].ckpt_prev.pos > 0U &&
+                    s->cur_pos > e->kv_slots[s->slot_id].ckpt_prev.pos) {
+                    ds41_ckpt_t tmp = e->kv_slots[s->slot_id].ckpt_prev2;
+                    e->kv_slots[s->slot_id].ckpt_prev2 = e->kv_slots[s->slot_id].ckpt_prev;
+                    e->kv_slots[s->slot_id].ckpt_prev  = tmp;
+                }
+                ds41_ckpt_save(e, &e->kv_slots[s->slot_id].ckpt_prev, s->cur_pos, next_tok, greedy);
+                if (s->stats.prefix_cached_toks == 0U) {
+                    ds41_ckpt_save(e, &e->kv_slots[s->slot_id].ckpt_sys, s->cur_pos, next_tok, greedy);
+                }
+            }
             ds41_emit_tok(e, s, s->anchor, eos, cb, cb_ctx);
         }
         s->rng_state = e->rng_state;
-        s->stats.gen_tokens = s->gen;
+        s->stats.gen_tokens    = s->gen;
+        s->stats.context_pos   = s->cur_pos;
+        s->stats.expert_hits  += (e->stats.expert_hits - eh0);
+        s->stats.expert_misses+= (e->stats.expert_misses - em0);
+        s->stats.engram_reads += (e->stats.engram_reads - er0);
+        s->stats.nvme_wait_ms += (e->stats.nvme_wait_ms - nw0);
+        if (s->done) {
+            e->stats.prompt_tokens      = s->stats.prompt_tokens;
+            e->stats.gen_tokens         = s->stats.gen_tokens;
+            e->stats.context_pos        = s->stats.context_pos;
+            e->stats.prefix_cached_toks = s->stats.prefix_cached_toks;
+            e->stats.prefill_ms         = s->stats.prefill_ms;
+            e->stats.ttft_ms            = s->stats.ttft_ms;
+            e->stats.prefill_tps        = s->stats.prefill_tps;
+        }
         return 0;
     }
 
@@ -8629,6 +8879,8 @@ int ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks
                     braid_tp_send_cmd(e->tp, &mi);
                 }
                 ds41_dspark_inject_prefill(e, s->cur_pos, n_acc);
+                s->stats.draft_steps++;
+                s->stats.draft_accepted += n_acc;
                 s->copy_streak = (n_acc >= 8U) ? (s->copy_streak + 1U) : 0U;
                 s->cur_pos += n_acc;
                 for (uint32_t a = 0; a < n_acc && !s->done; a++) ds41_emit_tok(e, s, vnext[a], eos, cb, cb_ctx);
@@ -8654,7 +8906,9 @@ int ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks
                                           .flags = can_tree ? 1U : 0U, .extra = tbits, .toks = { s->anchor } };
                     braid_tp_send_cmd(e->tp, &md);
                 }
+                uint64_t td0 = jko_now_ns();
                 n_draft = ds41_dspark_draft(e, s->anchor, s->cur_pos, draft, &use_tree, tree_toks, can_tree, e->sampler.temp);
+                s->stats.draft_ms += (double)(jko_now_ns() - td0) * 1e-6;
             }
             if (use_tree) {
                 int32_t vnext[5];
@@ -8684,6 +8938,10 @@ int ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks
                 }
                 ds41_commit_tree5(e, s->cur_pos, win_b, n_acc, tree_toks);
                 ds41_dspark_inject(e, s->cur_pos, n_acc);
+                s->stats.draft_steps++;
+                s->stats.draft_accepted += n_acc;
+                s->stats.tree_steps++;
+                if (win_b) s->stats.tree_b_wins++;
                 s->cur_pos += n_acc;
                 for (uint32_t a = 0; a < n_acc && !s->done; a++) ds41_emit_tok(e, s, emit[a], eos, cb, cb_ctx);
                 s->anchor = emit[n_acc - 1];
@@ -8756,11 +9014,16 @@ int ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks
                 braid_tp_send_cmd(e->tp, &mi);
             }
             ds41_dspark_inject(e, s->cur_pos, n_acc);
+            s->stats.draft_steps++;
+            s->stats.draft_accepted += n_acc;
             s->cur_pos += n_acc;
             for (uint32_t a = 0; a < n_acc && !s->done; a++) ds41_emit_tok(e, s, emit[a], eos, cb, cb_ctx);
             s->anchor = emit[n_acc - 1];
         }
-        if (s->cur_pos + DS41_BATCH_MAX > e->max_ctx) s->done = true;
+        if (!s->done && s->cur_pos + DS41_BATCH_MAX > e->max_ctx) {
+            s->stats.context_exhausted = true;
+            s->done = true;
+        }
     } else {
         while (!s->done && (s->gen - gen_start) < quantum_toks && s->cur_pos < e->max_ctx) {
             if (e->tp && e->tp_rank == 0U) {
@@ -8780,18 +9043,36 @@ int ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks
             s->cur_pos++;
             ds41_emit_tok(e, s, s->anchor, eos, cb, cb_ctx);
         }
-        if (s->cur_pos >= e->max_ctx) s->done = true;
+        if (!s->done && s->cur_pos >= e->max_ctx) {
+            s->stats.context_exhausted = true;
+            s->done = true;
+        }
+    }
+    if (!e->tp) {
+        if (s->done) jko_gpu_flush_sync(e->gpu, NULL);
+        e->kv_slots[s->slot_id].kv_valid_len = s->cur_pos;
     }
     s->decode_ms += (double)(jko_now_ns() - dq0) * 1e-6;
     s->rng_state = e->rng_state;
-    s->stats.gen_tokens = s->gen;
-    s->stats.decode_ms  = s->decode_ms;
-    s->stats.decode_tps = (s->decode_ms > 0.0 && s->gen > 1U) ? ((double)(s->gen - 1U) * 1000.0 / s->decode_ms) : 0.0;
-    e->stats.prompt_tokens = s->stats.prompt_tokens;
-    e->stats.gen_tokens    = s->stats.gen_tokens;
-    e->stats.prefill_ms    = s->stats.prefill_ms;
-    e->stats.decode_ms     = s->stats.decode_ms;
-    e->stats.prefill_tps   = s->stats.prefill_tps;
-    e->stats.decode_tps    = s->stats.decode_tps;
+    s->stats.gen_tokens     = s->gen;
+    s->stats.context_pos    = s->cur_pos;
+    s->stats.decode_ms      = s->decode_ms;
+    s->stats.decode_tps     = (s->decode_ms > 0.0 && s->gen > 1U) ? ((double)(s->gen - 1U) * 1000.0 / s->decode_ms) : 0.0;
+    s->stats.expert_hits   += (e->stats.expert_hits - eh0);
+    s->stats.expert_misses += (e->stats.expert_misses - em0);
+    s->stats.engram_reads  += (e->stats.engram_reads - er0);
+    s->stats.nvme_wait_ms  += (e->stats.nvme_wait_ms - nw0);
+    e->stats.prompt_tokens      = s->stats.prompt_tokens;
+    e->stats.gen_tokens         = s->stats.gen_tokens;
+    e->stats.context_pos        = s->stats.context_pos;
+    e->stats.prefix_cached_toks = s->stats.prefix_cached_toks;
+    e->stats.prefill_ms         = s->stats.prefill_ms;
+    e->stats.ttft_ms            = s->stats.ttft_ms;
+    e->stats.decode_ms          = s->stats.decode_ms;
+    e->stats.prefill_tps        = s->stats.prefill_tps;
+    e->stats.decode_tps         = s->stats.decode_tps;
+    e->stats.draft_steps        = s->stats.draft_steps;
+    e->stats.draft_accepted     = s->stats.draft_accepted;
+    e->stats.draft_ms           = s->stats.draft_ms;
     return 0;
 }

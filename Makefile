@@ -69,7 +69,7 @@ $(HSACO_DS41): src/kernels/gfx1151/ds41_kernels.ll src/kernels/gfx1151/ds41_phas
 
 $(BRAID): src/braid/braid_uring.c src/braid/braid_pool.c src/braid/braid_tp.c src/braid/ds41_engine.c src/braid/braid_server.c src/braid/braid_bench.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c src/braid/braid_format.h src/braid/braid_uring.h src/braid/braid_pool.h src/braid/braid_tp.h src/braid/ds41_engine.h src/braid/ds41_quants.h src/jaikooo.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS_HOT) src/braid/braid_uring.c src/braid/braid_pool.c src/braid/braid_tp.c src/braid/ds41_engine.c src/braid/braid_server.c src/braid/braid_bench.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c -o $@ $(LDFLAGS)
+	$(CC) $(CFLAGS_HOT) -DJKO_BRAID_TOK src/braid/braid_uring.c src/braid/braid_pool.c src/braid/braid_tp.c src/braid/ds41_engine.c src/braid/braid_server.c src/braid/braid_bench.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c -o $@ $(LDFLAGS)
 	@ls -lh $@
 
 $(HSACO0): src/kernels/gfx1151/phase0_kernels.ll tools/gfx1151_build.py

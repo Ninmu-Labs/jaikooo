@@ -559,11 +559,13 @@ static int cmd_info(const char *path) {
 }
 
 extern int braid_cmd_chat(ds41_engine_t *eng, uint32_t max_tok);
-extern int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions);
+extern int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions,
+                           const char *telemetry_log_path);
 
 static void parse_ds41_flags(int argc, char **argv, int start, ds41_config_t *cfg,
                              const char **prompt, uint32_t *max_tok, bool *raw_prompt,
-                             const char **bind_host, int *port, uint32_t *max_sessions) {
+                             const char **bind_host, int *port, uint32_t *max_sessions,
+                             const char **telemetry_log) {
     for (int i = start; i < argc; i++) {
         if (prompt && strcmp(argv[i], "-p") == 0 && i + 1 < argc) *prompt = argv[++i];
         else if (max_tok && strcmp(argv[i], "-n") == 0 && i + 1 < argc) *max_tok = (uint32_t)atoi(argv[++i]);
@@ -604,6 +606,7 @@ static void parse_ds41_flags(int argc, char **argv, int start, ds41_config_t *cf
         else if (bind_host && strcmp(argv[i], "--bind") == 0 && i + 1 < argc) *bind_host = argv[++i];
         else if (port && strcmp(argv[i], "--port") == 0 && i + 1 < argc) *port = atoi(argv[++i]);
         else if (max_sessions && strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) *max_sessions = (uint32_t)atoi(argv[++i]);
+        else if (telemetry_log && strcmp(argv[i], "--telemetry-log") == 0 && i + 1 < argc) *telemetry_log = argv[++i];
     }
 }
 
@@ -636,7 +639,7 @@ static int cmd_run(int argc, char **argv) {
     uint32_t max_tok   = 128;
     bool raw_prompt    = false;
     ds41_config_t cfg  = default_ds41_cfg();
-    parse_ds41_flags(argc, argv, 3, &cfg, &prompt, &max_tok, &raw_prompt, NULL, NULL, NULL);
+    parse_ds41_flags(argc, argv, 3, &cfg, &prompt, &max_tok, &raw_prompt, NULL, NULL, NULL, NULL);
     for (int i = 3; i + 1 < argc; i++) {
         if (strcmp(argv[i], "-f") == 0) {
             size_t fsz = 0;
@@ -690,7 +693,7 @@ static int cmd_chat(int argc, char **argv) {
     }
     uint32_t max_tok  = 512;
     ds41_config_t cfg = default_ds41_cfg();
-    parse_ds41_flags(argc, argv, 3, &cfg, NULL, &max_tok, NULL, NULL, NULL, NULL);
+    parse_ds41_flags(argc, argv, 3, &cfg, NULL, &max_tok, NULL, NULL, NULL, NULL, NULL);
     ds41_engine_t *eng = ds41_load(argv[2], &cfg);
     if (!eng) return 1;
     int rc = (cfg.tp_size == 2U && cfg.tp_rank == 1U) ? ds41_tp_worker_loop(eng) : braid_cmd_chat(eng, max_tok);
@@ -699,18 +702,21 @@ static int cmd_chat(int argc, char **argv) {
 }
 
 static int cmd_serve(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: jaikooo-braid serve <model_dir_or_shard0> [--bind 127.0.0.1] [--port 11434] [--sessions 1..4] [--vram-gib N] [--uma-gib auto|max|N] [--draft dspark.gguf] [--ctx N] [--tp 2 --rank 0|1 --listen|--peer host:port]\n");
-        return 1;
+    if (argc < 3 || strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0) {
+        fprintf(stderr, "Usage: jaikooo-braid serve <model_dir_or_shard0> [--bind 127.0.0.1] [--port 11434] [--sessions 1..4] [--vram-gib N] [--uma-gib auto|max|N] [--draft dspark.gguf] [--ctx N] [--telemetry-log path] [--tp 2 --rank 0|1 --listen|--peer host:port]\n");
+        return (argc >= 3) ? 0 : 1;
     }
     const char *bind_host = "127.0.0.1";
+    const char *telemetry_log = NULL;
     int port = 11434;
     uint32_t max_sessions = DS41_MAX_SLOTS;
     ds41_config_t cfg = default_ds41_cfg();
-    parse_ds41_flags(argc, argv, 3, &cfg, NULL, NULL, NULL, &bind_host, &port, &max_sessions);
+    parse_ds41_flags(argc, argv, 3, &cfg, NULL, NULL, NULL, &bind_host, &port, &max_sessions, &telemetry_log);
     ds41_engine_t *eng = ds41_load(argv[2], &cfg);
     if (!eng) return 1;
-    int rc = (cfg.tp_size == 2U && cfg.tp_rank == 1U) ? ds41_tp_worker_loop(eng) : braid_cmd_serve(eng, bind_host, port, max_sessions);
+    int rc = (cfg.tp_size == 2U && cfg.tp_rank == 1U)
+           ? ds41_tp_worker_loop(eng)
+           : braid_cmd_serve(eng, bind_host, port, max_sessions, telemetry_log);
     ds41_free(eng);
     return rc;
 }
