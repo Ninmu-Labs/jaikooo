@@ -24,7 +24,7 @@ prepare() {
 
 build() {
     cd "$srcdir/$pkgbase"
-    make all lib braid omarchy PREFIX=/usr
+    make all lib braid nano omarchy PREFIX=/usr
 }
 
 check() {
@@ -33,7 +33,7 @@ check() {
 }
 
 package_jaikooo() {
-    pkgdesc="Jaikooo and braid inference engines, C library and user service for AMD Strix Halo"
+    pkgdesc="Jaikooo, braid, and nano inference engines, C library and user service for AMD Strix Halo"
     depends=(glibc hsa-rocr zstd python curl bash)
     optdepends=('jaikooo-omarchy: Qt Quick chat, sanity checks and Omarchy bar widget')
     cd "$srcdir/$pkgbase"

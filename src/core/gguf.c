@@ -116,6 +116,7 @@ static const char *ggml_type_name(uint32_t t) {
         case 20: return "IQ4_NL";
         case 23: return "IQ4_XS";
         case 30: return "BF16";
+        case 39: return "MXFP4";
         case 40: return "NVFP4";
         case 64: return "I4R128";
         default: return "OTHER";
@@ -133,6 +134,7 @@ static uint64_t ggml_tensor_bytes(uint32_t type, uint64_t nelem) {
         case 13: return (nelem / 256) * 176;
         case 14: return (nelem / 256) * 210;
         case 20: return (nelem / 32) * 18;
+        case 39: return (nelem / 32) * 17; // MXFP4: 1 E8M0 scale + 16B packed FP4 E2M1 nibbles = 17B / 32
         case 40: return (nelem / 64) * 36; // NVFP4: 4 UE4M3 scales + 32B packed E2M1 nibbles = 36B / 64
         case 64: return (nelem / 128) * 66; // 4.125 bits/weight (128x4b + fp16 scale = 66B)
         default: return nelem;

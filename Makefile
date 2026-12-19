@@ -12,7 +12,8 @@ LDFLAGS       := -flto=auto -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,nosepar
 BUILD   := build
 OBJ     := $(BUILD)/obj
 TARGET  := $(BUILD)/jaikooo
-BRAID  := $(BUILD)/jaikooo-braid
+BRAID   := $(BUILD)/jaikooo-braid
+NANO    := $(BUILD)/jaikooo-nano
 SHLIB   := $(BUILD)/libjaikooo.so
 STLIB   := $(BUILD)/libjaikooo.a
 PKGCFG  := $(BUILD)/jaikooo.pc
@@ -20,6 +21,8 @@ HSACO0  := $(BUILD)/phase0_kernels.hsaco
 HSACO1  := $(BUILD)/qwen4_gemv.hsaco
 HSACO2  := $(BUILD)/qwen4_ops.hsaco
 HSACO_DS41 := $(BUILD)/ds41_kernels.hsaco
+HSACO_NANO := $(BUILD)/nano_kernels.hsaco
+HSACO_NANO_ZST := $(BUILD)/nano_kernels.hsaco.zst
 ASSETS     := $(BUILD)/assets.zst
 ASSETS_LIB := $(BUILD)/assets_lib.zst
 
@@ -55,13 +58,27 @@ LIB_API_OBJS   := $(patsubst src/%.c,$(OBJ)/%.o,$(LIB_API_SRCS))
 CLI_OBJS := $(HOT_OBJS) $(CORE_SIZE_OBJS) $(CLI_SIZE_OBJS)
 LIB_OBJS := $(HOT_OBJS) $(filter-out $(OBJ)/core/jko_assets.o,$(CORE_SIZE_OBJS)) $(OBJ)/core/jko_assets_lib.o $(LIB_API_OBJS)
 
-.PHONY: all lib braid install omarchy install-omarchy verify-omarchy verify clean test FORCE
+.PHONY: all lib braid nano install omarchy install-omarchy verify-omarchy verify clean test FORCE
 
 all: $(TARGET)
 
 lib: $(SHLIB) $(STLIB) $(PKGCFG)
 
 braid: $(BRAID) $(HSACO0) $(HSACO_DS41)
+
+nano: $(NANO)
+
+$(HSACO_NANO): src/kernels/gfx1151/nano_kernels.ll src/kernels/gfx1151/nano_turbo.ll tools/gfx1151_build.py
+	@mkdir -p $(BUILD)
+	python3 tools/gfx1151_build.py src/kernels/gfx1151/nano_kernels.ll,src/kernels/gfx1151/nano_turbo.ll $@ $(BUILD)/nano_kernels.s
+
+$(HSACO_NANO_ZST): $(HSACO_NANO)
+	zstd -22 --ultra -q -f $< -o $@
+
+$(NANO): $(HSACO_NANO_ZST) src/nano/nano_assets.c src/nano/nano_engine.c src/nano/nano_main.c src/nano/nano_engine.h src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c src/jaikooo.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS_SIZE) src/nano/nano_assets.c src/nano/nano_engine.c src/nano/nano_main.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c -o $@ $(LDFLAGS)
+	@ls -lh $@
 
 $(HSACO_DS41): src/kernels/gfx1151/ds41_kernels.ll src/kernels/gfx1151/ds41_phase2.ll src/kernels/gfx1151/ds41_wave4.ll src/kernels/gfx1151/ds41_wave5.ll src/kernels/gfx1151/ds41_wave6.ll src/kernels/gfx1151/ds41_wave7.ll src/kernels/gfx1151/ds41_wave8.ll src/kernels/gfx1151/ds41_wave8c.ll src/kernels/gfx1151/ds41_wave9.ll src/kernels/gfx1151/ds41_wave10.ll src/kernels/gfx1151/ds41_wave11.ll src/kernels/gfx1151/ds41_wave12.ll tools/gfx1151_build.py
 	@mkdir -p $(BUILD)
@@ -130,8 +147,8 @@ OMARCHY_DIR := packaging/omarchy
 STAGE := $(DESTDIR)$(PREFIX)
 UNITDIR ?= $(if $(filter /usr,$(PREFIX)),lib,share)/systemd/user
 
-install: all lib braid
-	install -Dm755 -t "$(STAGE)/bin" $(TARGET) $(BRAID) tools/jaikooo-hub tools/jaikooo-braid-pack
+install: all lib braid nano
+	install -Dm755 -t "$(STAGE)/bin" $(TARGET) $(BRAID) $(NANO) tools/jaikooo-hub tools/jaikooo-braid-pack
 	install -Dm644 -t "$(STAGE)/share/jaikooo" $(HSACO_DS41) $(HSACO0)
 	install -Dm755 $(SHLIB) "$(STAGE)/lib/libjaikooo.so.1"
 	ln -sf libjaikooo.so.1 "$(STAGE)/lib/libjaikooo.so"

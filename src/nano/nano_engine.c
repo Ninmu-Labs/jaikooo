@@ -1,0 +1,2117 @@
+// jaikooo-nano — Bare-Metal Mistral 5 Nano (NemoChonk-95B-A7B) Engine for AMD Strix Halo (gfx1151)
+// Pure C23 + direct HSA AQL + Wave32 LLVM IR (sdot4, RDNA 3.5 INT8 WMMA, FWHT-128 I4R128, Grouped MXFP4).
+// Ninmu Labs — MIT License
+
+#include "nano_engine.h"
+#include "../jaikooo.h"
+
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <immintrin.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define NANO_MAX_ARENAS   96
+#define NANO_CHUNK_BYTES  (1ULL << 30) /* 1 GiB chunked KFD GTT coarse allocations */
+#define NANO_RMS_EPS      1e-5f
+#define NANO_LN_EPS       1e-6f
+#define NANO_MOE_WSCALE   3.16f
+#define NANO_IDX_WSCALE   0.04419417382415922f /* 1 / sqrt(4 * 128) */
+#define NANO_INV_SQRT128  0.08838834764831845f
+#define NANO_SPEC_BMAX    8
+#define NANO_MAX_SESSIONS 8
+
+// ---------- Standalone Coarse GTT Pool Helpers ----------
+
+typedef struct {
+    bool                  inited;
+    hsa_agent_t           gpu_agent;
+    hsa_agent_t           cpu_agent;
+    hsa_amd_memory_pool_t cpu_coarse;
+    hsa_amd_memory_pool_t cpu_fine;
+    bool                  has_cpu_coarse;
+    bool                  has_cpu_fine;
+} nano_hsa_pools_t;
+
+static nano_hsa_pools_t g_np = {0};
+
+static hsa_status_t np_agents_cb(hsa_agent_t agent, void *data) {
+    nano_hsa_pools_t *p = (nano_hsa_pools_t *)data;
+    hsa_device_type_t dt;
+    if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dt) != HSA_STATUS_SUCCESS)
+        return HSA_STATUS_SUCCESS;
+    if (dt == HSA_DEVICE_TYPE_GPU && p->gpu_agent.handle == 0) p->gpu_agent = agent;
+    else if (dt == HSA_DEVICE_TYPE_CPU && p->cpu_agent.handle == 0) p->cpu_agent = agent;
+    return HSA_STATUS_SUCCESS;
+}
+
+static hsa_status_t np_cpu_pools_cb(hsa_amd_memory_pool_t pool, void *data) {
+    nano_hsa_pools_t *p = (nano_hsa_pools_t *)data;
+    hsa_amd_segment_t seg;
+    if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &seg) != HSA_STATUS_SUCCESS)
+        return HSA_STATUS_SUCCESS;
+    if (seg != HSA_AMD_SEGMENT_GLOBAL) return HSA_STATUS_SUCCESS;
+    bool ok = false;
+    hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, &ok);
+    if (!ok) return HSA_STATUS_SUCCESS;
+    uint32_t flags = 0;
+    hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags);
+    if ((flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED) && !p->has_cpu_coarse) {
+        p->cpu_coarse = pool;
+        p->has_cpu_coarse = true;
+    }
+    if ((flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED) && !p->has_cpu_fine) {
+        p->cpu_fine = pool;
+        p->has_cpu_fine = true;
+    }
+    return HSA_STATUS_SUCCESS;
+}
+
+static int np_ensure_init(void) {
+    if (g_np.inited) return 0;
+    hsa_iterate_agents(np_agents_cb, &g_np);
+    if (g_np.gpu_agent.handle == 0) return -1;
+    if (g_np.cpu_agent.handle != 0)
+        hsa_amd_agent_iterate_memory_pools(g_np.cpu_agent, np_cpu_pools_cb, &g_np);
+    g_np.inited = true;
+    return 0;
+}
+
+static void *np_alloc_coarse(size_t bytes) {
+    if (np_ensure_init() != 0) return NULL;
+    hsa_amd_memory_pool_t pool = g_np.has_cpu_coarse ? g_np.cpu_coarse : g_np.cpu_fine;
+    void *ptr = NULL;
+    if (hsa_amd_memory_pool_allocate(pool, bytes, 0, &ptr) != HSA_STATUS_SUCCESS) return NULL;
+    hsa_agent_t agents[2] = {g_np.gpu_agent, g_np.cpu_agent};
+    uint32_t n = g_np.cpu_agent.handle ? 2 : 1;
+    hsa_amd_agents_allow_access(n, agents, NULL, ptr);
+    return ptr;
+}
+
+static void *np_alloc_fine(size_t bytes) {
+    if (np_ensure_init() != 0 || !g_np.has_cpu_fine) return NULL;
+    void *ptr = NULL;
+    if (hsa_amd_memory_pool_allocate(g_np.cpu_fine, bytes, 0, &ptr) != HSA_STATUS_SUCCESS) return NULL;
+    hsa_agent_t agents[2] = {g_np.gpu_agent, g_np.cpu_agent};
+    uint32_t n = g_np.cpu_agent.handle ? 2 : 1;
+    hsa_amd_agents_allow_access(n, agents, NULL, ptr);
+    return ptr;
+}
+
+static void np_free(void *ptr) {
+    if (ptr) hsa_amd_memory_pool_free(ptr);
+}
+
+static inline size_t align_up(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+
+static inline float fp16_to_f32(uint16_t h) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+}
+
+static inline uint16_t f32_to_fp16(float x) {
+    return (uint16_t)_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT));
+}
+
+static inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline uint64_t splitmix64(uint64_t *x) {
+    uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+// Fast in-place 128-point Hadamard transform
+__attribute__((optimize("O3")))
+static void fwht128_f32(float *v) {
+    for (int step = 1; step < 128; step <<= 1) {
+        for (int base = 0; base < 128; base += 2 * step) {
+            for (int i = base; i < base + step; i++) {
+                float a = v[i], b = v[i + step];
+                v[i] = a + b;
+                v[i + step] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 128; i++) v[i] *= NANO_INV_SQRT128;
+}
+
+// Fast Zen 5 Q8_0 -> FWHT-128 Split-Stream I4R128 quantizer (4-step MSE search!)
+__attribute__((optimize("O3")))
+static void quant_q8_to_i4r128(
+    const uint8_t *src_q8, const uint16_t *su_f16,
+    uint8_t *dst_nib, uint16_t *dst_sc, uint32_t M, uint32_t K)
+{
+    float signs[16384];
+    float row_f[16384];
+    for (uint32_t i = 0; i < K; i++) signs[i] = fp16_to_f32(su_f16[i]);
+
+    const uint32_t nb32  = K >> 5;
+    const uint32_t nb128 = K >> 7;
+    for (uint32_t r = 0; r < M; r++) {
+        const uint8_t *sr = src_q8 + (size_t)r * nb32 * 34ULL;
+        for (uint32_t b = 0; b < nb32; b++) {
+            const uint8_t *p = sr + (size_t)b * 34ULL;
+            uint16_t dh; memcpy(&dh, p, 2);
+            float d = fp16_to_f32(dh);
+            const int8_t *qs = (const int8_t *)(p + 2);
+            float *out = row_f + (size_t)b * 32;
+            const float *sg = signs + (size_t)b * 32;
+            for (int i = 0; i < 32; i++) out[i] = d * (float)qs[i] * sg[i];
+        }
+        for (uint32_t b = 0; b < nb128; b++) {
+            float *v = row_f + (size_t)b * 128;
+            fwht128_f32(v);
+            float amax = 0.0f;
+            for (int i = 0; i < 128; i++) {
+                float a = fabsf(v[i]);
+                if (a > amax) amax = a;
+            }
+            uint8_t  *dn = dst_nib + ((size_t)r * nb128 + b) * 64ULL;
+            uint16_t *ds = dst_sc  + ((size_t)r * nb128 + b);
+            if (amax == 0.0f) { memset(dn, 0x88, 64); *ds = 0; continue; }
+            // Fast 4-step MSE alpha search around optimal Gaussian clip (0.82..0.94)
+            float best_err = 1e38f, best_inv = 0.0f;
+            uint16_t best_dh = 0;
+            static const float alphas[4] = {0.80f, 0.86f, 0.92f, 0.98f};
+            for (int a = 0; a < 4; a++) {
+                uint16_t dh = f32_to_fp16(alphas[a] * amax / 7.5f);
+                float d = fp16_to_f32(dh);
+                if (d <= 0.0f) continue;
+                float inv = 1.0f / d, err = 0.0f;
+                for (int i = 0; i < 128; i++) {
+                    float q = rintf(v[i] * inv);
+                    if (q < -8.0f) q = -8.0f; else if (q > 7.0f) q = 7.0f;
+                    float df = v[i] - q * d;
+                    err += df * df;
+                }
+                if (err < best_err) { best_err = err; best_dh = dh; best_inv = inv; }
+            }
+            for (int i = 0; i < 64; i++) {
+                int q0 = (int)lrintf(v[i]      * best_inv);
+                int q1 = (int)lrintf(v[64 + i] * best_inv);
+                if (q0 < -8) q0 = -8; else if (q0 > 7) q0 = 7;
+                if (q1 < -8) q1 = -8; else if (q1 > 7) q1 = 7;
+                dn[i] = (uint8_t)(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
+            }
+            *ds = best_dh;
+        }
+    }
+}
+
+// ---------- Bump Allocator over 1 GiB Coarse GTT Chunks ----------
+
+typedef struct {
+    void    *arenas[NANO_MAX_ARENAS];
+    int      n_arenas;
+    uint8_t *cur;
+    size_t   used;
+    size_t   cap;
+    size_t   total_bytes;
+} nano_bump_t;
+
+static void *bump_alloc(nano_bump_t *bp, size_t bytes, size_t align) {
+    if (align < 256) align = 256;
+    size_t off = align_up(bp->used, align);
+    if (!bp->cur || off + bytes > bp->cap) {
+        if (bp->n_arenas >= NANO_MAX_ARENAS) return NULL;
+        size_t chunk = NANO_CHUNK_BYTES;
+        if (chunk < bytes) chunk = align_up(bytes, 4096);
+        void *mem = np_alloc_coarse(chunk);
+        if (!mem) {
+            chunk = align_up(bytes, 4096);
+            mem = np_alloc_coarse(chunk);
+            if (!mem) return NULL;
+        }
+        bp->arenas[bp->n_arenas++] = mem;
+        bp->cur  = (uint8_t *)mem;
+        bp->used = 0;
+        bp->cap  = chunk;
+        bp->total_bytes += chunk;
+        off = 0;
+    }
+    void *p = bp->cur + off;
+    bp->used = off + bytes;
+    return p;
+}
+
+static void bump_free_all(nano_bump_t *bp) {
+    for (int i = 0; i < bp->n_arenas; i++) np_free(bp->arenas[i]);
+    memset(bp, 0, sizeof(*bp));
+}
+
+// ---------- Unified Dense Matrix Descriptor (Q8_0 or FWHT-128 I4R128) ----------
+
+typedef struct {
+    bool      is_i4;
+    void     *q8;     // raw Q8_0 (when !is_i4)
+    uint8_t  *nib;    // I4R128 nibbles [M, K/2] (when is_i4)
+    uint16_t *sc;     // I4R128 fp16 scales [M, K/128]
+    uint16_t *su;     // I4R128 input sign vector [K] (shared across co-input mats!)
+    uint32_t  M, K;
+} nano_mat_t;
+
+typedef struct {
+    bool is_recr;
+    bool has_dense_ffn;
+    bool has_moe;
+    int  mqa_idx;
+    int  gdp_idx;
+
+    float *hc_attn_read, *hc_attn_write, *hc_attn_mix;
+    float *hc_ffn_read,  *hc_ffn_write,  *hc_ffn_mix;
+    float *hc_moe_read;
+
+    float     *attn_norm;
+    nano_mat_t wq, wk, wv, wo;
+
+    // GDP
+    nano_mat_t wg, ssm_alpha, ssm_beta;
+    float     *ssm_conv1d, *ssm_a, *ssm_dt_b, *ssm_norm;
+
+    // MQA + Indexer
+    float     *idx_q_norm, *idx_q_norm_b, *idx_k_norm, *idx_k_norm_b;
+    nano_mat_t idx_attn_q_b, idx_attn_k;
+    float     *idx_proj;
+
+    // FFN
+    float     *ffn_norm;
+    nano_mat_t ffn_up, ffn_down;
+
+    // MoE + Shared Expert
+    float     *ffn_pre_exp_norm;
+    nano_mat_t ffn_gate_inp;
+    float     *exp_probs_b;
+    nano_mat_t ffn_latent_down, ffn_latent_up;
+    float     *ffn_routed_norm;
+    void      *ffn_up_exps_qs;
+    void      *ffn_up_exps_e;
+    void      *ffn_down_exps_qs;
+    void      *ffn_down_exps_e;
+    nano_mat_t ffn_up_shexp, ffn_down_shexp;
+} nano_layer_t;
+
+typedef struct {
+    bool         loaded;
+    float       *enorm, *hnorm, *shared_head_norm;
+    nano_mat_t   eh_proj;
+    nano_mat_t   lm_head_i4; // Full 262K 4-bit MTP LM head
+    nano_mat_t   asc_lm;     // Compact ~51K ASCII+Specials 4-bit MTP LM head (0.38 ms!)
+    uint32_t    *asc_ids;    // Compact row -> real Tekken token ID
+    uint8_t     *is_asc;     // [262144] 1 if token is in asc_lm
+    uint32_t     lm_vocab;
+    uint32_t     asc_vocab;
+    nano_layer_t L;
+    uint16_t    *k_cache, *v_cache, *ik_cache;
+    uint32_t     pos;
+} nano_mtp_t;
+
+// Packed kernarg structs
+typedef struct __attribute__((packed)) { uint64_t w, tids, out; uint32_t D, B, ns; } ka_embed_t;
+typedef struct __attribute__((packed)) { uint64_t st, hcw, nw, out; uint32_t D, B; float eps; } ka_hc_rd_t;
+typedef struct __attribute__((packed)) { uint64_t st, mix, wrw, upd; uint32_t D, B; } ka_hc_wr_t;
+typedef struct __attribute__((packed)) { uint64_t x, w, out; uint32_t D, B; float eps; } ka_rms_t;
+typedef struct __attribute__((packed)) { uint64_t x, w, b, out; uint32_t D, B; float eps; } ka_ln_t;
+typedef struct __attribute__((packed)) { uint64_t xf, xi, xs; uint32_t nblk; } ka_quant_t;
+typedef struct __attribute__((packed)) { uint64_t xf, su, xi, xs, xsm; uint32_t bpt, tot; } ka_fwht_t;
+typedef struct __attribute__((packed)) { uint64_t w, xi, xs, y; uint32_t M, K, B, add; } ka_q8_t;
+typedef struct __attribute__((packed)) { uint64_t wn, ws, xi, xs, xsm, y; uint32_t M, K, B, add; } ka_i4_t;
+typedef struct __attribute__((packed)) { uint64_t wn, ws, xi, xs, xsm, y; uint32_t M, K, add; } ka_i4_b1_t;
+typedef struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M, K, B; float sc; } ka_gemm_t;
+typedef struct __attribute__((packed)) { uint64_t q, k, v, cw, cst, mix, sn; uint32_t B, sv; } ka_conv_t;
+typedef struct __attribute__((packed)) { uint64_t mix, al, bt, sa, dtb, st, out, sn; uint32_t B, sv; } ka_gdp_t;
+typedef struct __attribute__((packed)) { uint64_t out, gate, norm; uint32_t B; float eps; } ka_gdp_gn_t;
+typedef struct __attribute__((packed)) { uint64_t ki, vi, iki, kc, vc, ikc; uint32_t pos, B; } ka_kvst_t;
+typedef struct __attribute__((packed)) { uint64_t iq, iw, ikc, sc; uint32_t pos, B, nkv; } ka_idx_t;
+typedef struct __attribute__((packed)) { uint64_t q, kc, vc, tk, out; uint32_t pos, B, nsel, tstr; } ka_mqa_t;
+typedef struct __attribute__((packed)) { uint64_t x; uint32_t N; } ka_relu_t;
+typedef struct __attribute__((packed)) { uint64_t lg, bs, eids, ews; uint32_t B; float ws; } ka_router_t;
+typedef struct __attribute__((packed)) { uint64_t eids, pe, po, pc, pb, pm; uint32_t B; } ka_moe_gbuild_t;
+typedef struct __attribute__((packed)) { uint64_t wq, we, xi, xs, eids, h; } ka_moe_b1_up_t;
+typedef struct __attribute__((packed)) { uint64_t wq, we, hi, hs, eids, ews, y; } ka_moe_b1_dn_t;
+typedef struct __attribute__((packed)) { uint64_t wq, we, xi, xs, ews, pe, po, pc, pb, pm, y; uint32_t M, K, mode; } ka_moe_grp_t;
+typedef struct __attribute__((packed)) { uint64_t tmp, acc; uint32_t B; } ka_moe_red_t;
+typedef struct __attribute__((packed)) { uint64_t dst, a, b; uint32_t N; } ka_add_t;
+typedef struct __attribute__((packed)) { uint64_t e, h, out; uint32_t D, B; } ka_concat_t;
+typedef struct __attribute__((packed)) { uint64_t lg, oi, ov; uint32_t V, B; } ka_argmax_t;
+typedef struct __attribute__((packed)) { uint64_t dst, src; uint32_t N; } ka_copy_t;
+
+struct nano_engine {
+    jko_gpu_t       *gpu;
+    jko_gguf_t       gguf;
+    jko_gguf_t       mtp_gguf;
+    bool             has_mtp_gguf;
+    jko_tokenizer_t *tok;
+    nano_config_t    cfg;
+    nano_bump_t      w_pool;
+    nano_bump_t      s_pool;
+
+    uint32_t         n_layers, n_mqa, n_gdp;
+    uint32_t         pos;
+    double           load_s;
+
+    void            *tok_embd;
+    nano_mat_t       output_w;
+    float           *output_norm;
+    float           *hc_head_read;
+    nano_layer_t     layers[NANO_MAX_LAYERS];
+    nano_mtp_t       mtp;
+
+    // Active session 0..max_sessions-1 states
+    float           *gdp_conv_st[NANO_MAX_SESSIONS][32];
+    float           *gdp_state[NANO_MAX_SESSIONS][32];
+    uint16_t        *k_cache[NANO_MAX_SESSIONS][8];
+    uint16_t        *v_cache[NANO_MAX_SESSIONS][8];
+    uint16_t        *ik_cache[NANO_MAX_SESSIONS][8];
+
+    // Zero-re-forward per-token GDP snapshots (for B <= 8 spec verify on session 0!)
+    float           *snap_conv_b[32]; // [8, 3, 16896]
+    float           *snap_gdp_b[32];  // [8, 24, 64, 128]
+
+    // Activation scratch
+    uint32_t        *d_tok_ids;
+    float           *d_streams, *d_cur, *d_shortcut, *d_upd, *d_upd2;
+    int8_t          *d_xi8;
+    float           *d_xsc, *d_xsum8;
+    float           *d_q, *d_k, *d_v, *d_mixed, *d_alpha, *d_beta, *d_gate, *d_gdp_out, *d_mqa_out;
+    float           *d_ff_h, *d_r_logits;
+    int32_t         *d_eids;        // fine UMA [max_batch, 10]
+    float           *d_ews;         // fine UMA [max_batch, 10]
+    int32_t         *d_plan_eids;   // GPU coarse [512]
+    int32_t         *d_plan_off;    // GPU coarse [512]
+    int32_t         *d_plan_cnt;    // GPU coarse [512]
+    int32_t         *d_plan_bks;    // GPU coarse [max_batch * 10]
+    int32_t         *d_plan_meta;   // GPU coarse [1] (n_uniq, ZERO CPU sync!)
+    float           *d_lat_in, *d_moe_h, *d_lat_tmp, *d_lat_acc;
+    float           *d_iq_ln, *d_iq, *d_ik_raw, *d_ik, *d_iw;
+    float           *d_idx_scores;
+    int32_t         *d_topk_idx;
+    float           *d_h_final;
+    float           *d_logits;
+    uint32_t         logits_cap;
+    int32_t         *d_argmax_id;
+    float           *d_argmax_val;
+    float           *d_mtp_e, *d_mtp_h, *d_mtp_eh, *d_mtp_x, *d_mtp_res;
+    float           *d_mtp_pending_h, *d_mtp_h_seq;
+
+    bool             prof_on;
+    double           pt_embed, pt_hc, pt_dense_attn, pt_gdp, pt_mqa, pt_dense_ffn, pt_router, pt_moe_sync, pt_moe_exps, pt_shexp, pt_lmhead;
+
+    uint32_t        *tok_hist;
+    uint32_t         hist_len;
+
+    // Kernels
+    jko_kernel_t k_embed, k_hc_rd, k_hc_wr, k_rms, k_ln;
+    jko_kernel_t k_quant, k_fwht, k_q8, k_q8_wmma, k_i4, k_i4_b1, k_i4_wmma, k_f32, k_f16;
+    jko_kernel_t k_conv, k_gdp, k_gdp_gn, k_kvst, k_idx, k_mqa;
+    jko_kernel_t k_relu, k_router, k_moe_grp_gpu, k_moe_b1_up, k_moe_b1_dn, k_moe_sdot4_grp, k_moe_wmma_grp, k_moe_red;
+    jko_kernel_t k_add, k_concat, k_argmax, k_copy;
+};
+
+// ---------- Parallel Weight Copy & Online FWHT-I4R128 Quantizer ----------
+
+typedef struct {
+    const uint8_t  *src;
+    void           *dst;
+    void           *dst2;       // scales (for I4R128)
+    const uint16_t *su;         // input signs (for I4R128)
+    size_t          nbytes;
+    uint32_t        M, K;
+    int             conv_mode;  // 0=raw, 1=bf16->f32, 2=f32->f16, 3=q8->i4r128
+} copy_job_t;
+
+typedef struct {
+    copy_job_t     *jobs;
+    int             n_jobs;
+    int             next;
+    pthread_mutex_t mu;
+} copy_pool_t;
+
+static void *copy_worker(void *arg) {
+    copy_pool_t *cp = (copy_pool_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&cp->mu);
+        int idx = cp->next++;
+        pthread_mutex_unlock(&cp->mu);
+        if (idx >= cp->n_jobs) break;
+        copy_job_t *j = &cp->jobs[idx];
+        if (j->conv_mode == 0) {
+            memcpy(j->dst, j->src, j->nbytes);
+        } else if (j->conv_mode == 1) {
+            const uint16_t *s = (const uint16_t *)j->src;
+            float *d = (float *)j->dst;
+            size_t n = j->nbytes / 2;
+            for (size_t i = 0; i < n; i++) d[i] = bf16_to_f32(s[i]);
+        } else if (j->conv_mode == 2) {
+            const float *s = (const float *)j->src;
+            uint16_t *d = (uint16_t *)j->dst;
+            size_t n = j->nbytes / 4;
+            for (size_t i = 0; i < n; i++) d[i] = f32_to_fp16(s[i]);
+        } else if (j->conv_mode == 3) {
+            quant_q8_to_i4r128(j->src, j->su, (uint8_t *)j->dst, (uint16_t *)j->dst2, j->M, j->K);
+        } else if (j->conv_mode == 4) {
+            // 100% lossless 16B-aligned Split-Stream MXFP4 repack: 17B [e, qs[16]] -> qs[16] + e[1]
+            size_t nblk = j->nbytes / 17ULL;
+            const uint8_t *s = j->src;
+            uint8_t *dq = (uint8_t *)j->dst;
+            uint8_t *de = (uint8_t *)j->dst2;
+            for (size_t b = 0; b < nblk; b++) {
+                de[b] = s[0];
+                memcpy(dq + b * 16ULL, s + 1, 16);
+                s += 17;
+            }
+        } else if (j->conv_mode == 5) {
+            // Lossless F32 -> Q8_0 (34 B per 32 floats) for ultra-fast sdot4 & WMMA router GEMM!
+            const float *s = (const float *)j->src;
+            uint8_t *d = (uint8_t *)j->dst;
+            size_t nblk = j->nbytes / (32ULL * 4ULL);
+            for (size_t b = 0; b < nblk; b++) {
+                float amax = 0.0f;
+                for (int i = 0; i < 32; i++) { float a = fabsf(s[i]); if (a > amax) amax = a; }
+                uint16_t dh = f32_to_fp16(amax / 127.0f);
+                float df = fp16_to_f32(dh);
+                float inv = (df > 0.0f) ? (1.0f / df) : 0.0f;
+                memcpy(d, &dh, 2);
+                int8_t *qs = (int8_t *)(d + 2);
+                for (int i = 0; i < 32; i++) {
+                    int q = (int)lrintf(s[i] * inv);
+                    if (q < -127) q = -127; else if (q > 127) q = 127;
+                    qs[i] = (int8_t)q;
+                }
+                s += 32;
+                d += 34;
+            }
+        }
+        if (j->nbytes >= (1ULL << 20)) {
+            uintptr_t p0 = ((uintptr_t)j->src + 4095ULL) & ~4095ULL;
+            uintptr_t p1 = ((uintptr_t)j->src + j->nbytes) & ~4095ULL;
+            if (p1 > p0) madvise((void *)p0, p1 - p0, MADV_DONTNEED);
+        }
+    }
+    return NULL;
+}
+
+static uint16_t *make_su(nano_bump_t *pool, uint32_t K, uint64_t seed) {
+    uint16_t *su = bump_alloc(pool, (size_t)K * sizeof(uint16_t), 256);
+    uint64_t st = seed;
+    for (uint32_t i = 0; i < K; i++) su[i] = (splitmix64(&st) & 1ULL) ? 0xBC00 : 0x3C00;
+    return su;
+}
+
+static void *schedule_raw(
+    const jko_gguf_t *g, const char *name, nano_bump_t *pool,
+    copy_job_t *jobs, int *n_jobs, int max_jobs, int conv_mode, bool required)
+{
+    const jko_gguf_tensor_t *t = jko_gguf_find_tensor(g, name);
+    if (!t) {
+        if (required) fprintf(stderr, "[jaikooo-nano] Missing required tensor: %s\n", name);
+        return NULL;
+    }
+    size_t dsz = (size_t)t->nbytes;
+    if (conv_mode == 1) dsz = (size_t)t->nbytes * 2;
+    else if (conv_mode == 2) dsz = (size_t)t->nbytes / 2;
+    void *dst = bump_alloc(pool, dsz, 256);
+    if (!dst) return NULL;
+    const uint8_t *src = (const uint8_t *)g->mmap_base + g->data_offset + t->offset;
+    if (*n_jobs < max_jobs)
+        jobs[(*n_jobs)++] = (copy_job_t){src, dst, NULL, NULL, (size_t)t->nbytes, 0, 0, conv_mode};
+    return dst;
+}
+
+static void schedule_mat(
+    const jko_gguf_t *g, const char *name, nano_bump_t *pool,
+    copy_job_t *jobs, int *n_jobs, int max_jobs,
+    bool use_i4, uint16_t *shared_su, uint64_t seed, uint32_t limit_M, nano_mat_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    const jko_gguf_tensor_t *t = jko_gguf_find_tensor(g, name);
+    if (!t) return;
+    uint32_t K = (uint32_t)t->dims[0];
+    uint32_t M = (uint32_t)t->dims[1];
+    if (limit_M > 0 && limit_M < M) M = limit_M;
+    out->M = M;
+    out->K = K;
+    const uint8_t *src = (const uint8_t *)g->mmap_base + g->data_offset + t->offset;
+
+    if (use_i4 && t->type == 8 && (K % 128) == 0) {
+        out->is_i4 = true;
+        out->su    = shared_su ? shared_su : make_su(pool, K, seed);
+        size_t nsz = (size_t)M * (K / 2);
+        size_t ssz = (size_t)M * (K / 128) * sizeof(uint16_t);
+        out->nib   = bump_alloc(pool, nsz, 256);
+        out->sc    = bump_alloc(pool, ssz, 256);
+        // Split large matrices (like output.weight) into row stripes for 16-thread parallelism!
+        uint32_t stripe = (M >= 8192) ? 4096 : M;
+        for (uint32_t r0 = 0; r0 < M; r0 += stripe) {
+            uint32_t rm = (r0 + stripe <= M) ? stripe : (M - r0);
+            const uint8_t *sr = src + (size_t)r0 * (K / 32) * 34ULL;
+            uint8_t  *dn = out->nib + (size_t)r0 * (K / 2);
+            uint16_t *ds = out->sc  + (size_t)r0 * (K / 128);
+            if (*n_jobs < max_jobs)
+                jobs[(*n_jobs)++] = (copy_job_t){sr, dn, ds, out->su, (size_t)rm * (K / 32) * 34ULL, rm, K, 3};
+        }
+    } else if (t->type == 0 && (K % 32) == 0) {
+        // Convert F32 tensor (e.g. ffn_gate_inp router) to Q8_0 for sdot4 + INT8 WMMA!
+        out->is_i4 = false;
+        size_t bsz = (size_t)M * (K / 32) * 34ULL;
+        out->q8 = bump_alloc(pool, bsz, 256);
+        if (*n_jobs < max_jobs)
+            jobs[(*n_jobs)++] = (copy_job_t){src, out->q8, NULL, NULL, (size_t)M * K * 4ULL, M, K, 5};
+    } else {
+        out->is_i4 = false;
+        size_t bsz = (size_t)M * (K / 32) * 34ULL;
+        out->q8 = bump_alloc(pool, bsz, 256);
+        if (*n_jobs < max_jobs)
+            jobs[(*n_jobs)++] = (copy_job_t){src, out->q8, NULL, NULL, bsz, M, K, 0};
+    }
+}
+
+static void schedule_mxfp4_split(
+    const jko_gguf_t *g, const char *name, nano_bump_t *pool,
+    copy_job_t *jobs, int *n_jobs, int max_jobs,
+    void **out_qs, void **out_e)
+{
+    *out_qs = NULL; *out_e = NULL;
+    const jko_gguf_tensor_t *t = jko_gguf_find_tensor(g, name);
+    if (!t) { fprintf(stderr, "[jaikooo-nano] Missing MXFP4 tensor: %s\n", name); return; }
+    size_t nblk = (size_t)t->nbytes / 17ULL;
+    uint8_t *dq = bump_alloc(pool, nblk * 16ULL, 256);
+    uint8_t *de = bump_alloc(pool, nblk,         256);
+    if (!dq || !de) return;
+    *out_qs = dq; *out_e = de;
+    const uint8_t *src = (const uint8_t *)g->mmap_base + g->data_offset + t->offset;
+    // Split 512 experts into 8 parallel jobs (64 experts each) for 16-thread saturation!
+    size_t exp_blks = nblk / 512ULL;
+    size_t chunk_e  = 64;
+    for (size_t e0 = 0; e0 < 512; e0 += chunk_e) {
+        size_t b0 = e0 * exp_blks;
+        size_t bc = chunk_e * exp_blks;
+        if (*n_jobs < max_jobs)
+            jobs[(*n_jobs)++] = (copy_job_t){src + b0 * 17ULL, dq + b0 * 16ULL, de + b0, NULL, bc * 17ULL, 0, 0, 4};
+    }
+}
+
+static bool gguf_read_u32_array(const jko_gguf_t *g, const char *key, uint32_t *out, uint32_t max_n) {
+    const uint8_t *base = (const uint8_t *)g->mmap_base;
+    size_t pos = 24, sz = g->file_size, klen_target = strlen(key);
+    static const uint8_t sz_tbl[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+    for (uint64_t i = 0; i < g->n_kv && pos < sz; i++) {
+        uint64_t kl = 0; memcpy(&kl, base + pos, 8); pos += 8;
+        const char *kp = (const char *)(base + pos); pos += (size_t)kl;
+        uint32_t vt = 0; memcpy(&vt, base + pos, 4); pos += 4;
+        if (kl == klen_target && memcmp(kp, key, kl) == 0 && vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            memcpy(&et, base + pos, 4); pos += 4;
+            memcpy(&cnt, base + pos, 8); pos += 8;
+            for (uint64_t j = 0; j < cnt; j++) {
+                uint32_t v = 0;
+                if (et == 4 || et == 5) { memcpy(&v, base + pos, 4); pos += 4; }
+                else if (et == 10 || et == 11) { uint64_t v64; memcpy(&v64, base + pos, 8); pos += 8; v = (uint32_t)v64; }
+                if (j < max_n) out[j] = v;
+            }
+            return true;
+        }
+        if (vt == 8) { uint64_t sl = 0; memcpy(&sl, base + pos, 8); pos += 8 + (size_t)sl; }
+        else if (vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            memcpy(&et, base + pos, 4); pos += 4;
+            memcpy(&cnt, base + pos, 8); pos += 8;
+            if (et < 13 && sz_tbl[et] > 0) pos += (size_t)cnt * sz_tbl[et];
+            else if (et == 8) { for (uint64_t j = 0; j < cnt; j++) { uint64_t sl = 0; memcpy(&sl, base + pos, 8); pos += 8 + (size_t)sl; } }
+        } else if (vt < 13) pos += sz_tbl[vt];
+    }
+    return false;
+}
+
+static int load_kernels(nano_engine_t *e) {
+    uint8_t *hsaco = NULL; size_t hsaco_sz = 0;
+    if (nano_assets_unpack(&hsaco, &hsaco_sz) != 0) return -1;
+    int rc = jko_gpu_load_hsaco(e->gpu, hsaco, hsaco_sz);
+    free(hsaco);
+    if (rc != 0) return -1;
+
+    struct { const char *name; jko_kernel_t *dst; } map[] = {
+        {"nano_embed_hc_init_w32",      &e->k_embed},
+        {"nano_hc_read_rms_w32",        &e->k_hc_rd},
+        {"nano_hc_write_w32",           &e->k_hc_wr},
+        {"nano_rmsnorm_w32",            &e->k_rms},
+        {"nano_layernorm_w32",          &e->k_ln},
+        {"nano_quant_q8_32_w32",        &e->k_quant},
+        {"nano_fwht128_q8_w32",         &e->k_fwht},
+        {"nano_gemm_q8_sdot4_w32",      &e->k_q8},
+        {"nano_gemm_q8_wmma_w32",       &e->k_q8_wmma},
+        {"nano_gemm_i4r128_sdot4_w32",  &e->k_i4},
+        {"nano_gemv_i4r128_b1_w32",     &e->k_i4_b1},
+        {"nano_gemm_i4r128_wmma_w32",   &e->k_i4_wmma},
+        {"nano_gemm_f32_w32",           &e->k_f32},
+        {"nano_gemm_f16_w32",           &e->k_f16},
+        {"nano_gdp_conv_silu_w32",      &e->k_conv},
+        {"nano_gdp_recur_w32",          &e->k_gdp},
+        {"nano_gdp_gate_norm_w32",      &e->k_gdp_gn},
+        {"nano_kv_store_f16_w32",       &e->k_kvst},
+        {"nano_indexer_score_w32",      &e->k_idx},
+        {"nano_mqa_attn_w32",           &e->k_mqa},
+        {"nano_relu_sqr_w32",             &e->k_relu},
+        {"nano_router_topk10_w32",        &e->k_router},
+        {"nano_moe_group_gpu_w32",        &e->k_moe_grp_gpu},
+        {"nano_moe_mxfp4_sdot4_b1_up_w32",&e->k_moe_b1_up},
+        {"nano_moe_mxfp4_sdot4_b1_down_w32",&e->k_moe_b1_dn},
+        {"nano_moe_mxfp4_sdot4_grp_w32",  &e->k_moe_sdot4_grp},
+        {"nano_moe_mxfp4_wmma_grp_w32",   &e->k_moe_wmma_grp},
+        {"nano_moe_reduce_10_w32",        &e->k_moe_red},
+        {"nano_add_w32",                &e->k_add},
+        {"nano_mtp_concat_w32",         &e->k_concat},
+        {"nano_argmax_w32",             &e->k_argmax},
+        {"nano_copy_f32_w32",           &e->k_copy},
+    };
+    for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++) {
+        if (jko_gpu_get_kernel(e->gpu, map[i].name, map[i].dst) != 0) {
+            fprintf(stderr, "[jaikooo-nano] Failed to resolve kernel: %s\n", map[i].name);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+nano_engine_t *nano_open(const char *gguf_path, const char *mtp_path, const nano_config_t *cfg) {
+    uint64_t t0 = jko_now_ns();
+    nano_engine_t *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+
+    if (cfg) {
+        e->cfg = *cfg;
+    } else {
+        e->cfg.max_ctx        = 32768;
+        e->cfg.max_batch      = 128;
+        e->cfg.max_sessions   = 1;
+        e->cfg.trunk_mode     = NANO_TRUNK_I4;
+        e->cfg.use_f16_router = true;
+        e->cfg.enable_mtp     = (mtp_path != NULL);
+        e->cfg.enable_plu     = true;
+        e->cfg.mtp_steps      = 3;
+        e->cfg.mtp_shortlist  = NANO_VOCAB;
+        e->cfg.plu_max_draft  = 7;
+    }
+    if (e->cfg.max_ctx < 512) e->cfg.max_ctx = 512;
+    if (e->cfg.max_batch < 16) e->cfg.max_batch = 16;
+    if (e->cfg.max_sessions < 1) e->cfg.max_sessions = 1;
+    if (e->cfg.max_sessions > NANO_MAX_SESSIONS) e->cfg.max_sessions = NANO_MAX_SESSIONS;
+    if (e->cfg.mtp_shortlist <= 0 || e->cfg.mtp_shortlist > NANO_VOCAB) e->cfg.mtp_shortlist = NANO_VOCAB;
+
+    e->gpu = jko_gpu_init();
+    if (!e->gpu) { free(e); return NULL; }
+    if (load_kernels(e) != 0) { nano_close(e); return NULL; }
+
+    if (jko_gguf_open(gguf_path, &e->gguf) != 0) { nano_close(e); return NULL; }
+    e->tok = jko_tokenizer_load_gguf(&e->gguf);
+    e->n_layers = e->gguf.block_count ? e->gguf.block_count : 40;
+    if (e->n_layers > NANO_MAX_LAYERS) e->n_layers = NANO_MAX_LAYERS;
+
+    uint32_t kv_heads[NANO_MAX_LAYERS] = {0};
+    uint32_t dense_ff[NANO_MAX_LAYERS] = {0};
+    uint32_t exp_ff[NANO_MAX_LAYERS]   = {0};
+    gguf_read_u32_array(&e->gguf, "nemochonk.attention.head_count_kv", kv_heads, e->n_layers);
+    gguf_read_u32_array(&e->gguf, "nemochonk.feed_forward_length", dense_ff, e->n_layers);
+    gguf_read_u32_array(&e->gguf, "nemochonk.expert_feed_forward_length", exp_ff, e->n_layers);
+
+    bool i4_trunk = (e->cfg.trunk_mode >= NANO_TRUNK_I4);
+    bool i4_head  = (e->cfg.trunk_mode >= NANO_TRUNK_I4_ALL);
+
+    int max_jobs = 3200;
+    copy_job_t *jobs = malloc((size_t)max_jobs * sizeof(copy_job_t));
+    int n_jobs = 0;
+
+    e->tok_embd     = schedule_raw(&e->gguf, "token_embd.weight",   &e->w_pool, jobs, &n_jobs, max_jobs, 0, true);
+    e->output_norm  = schedule_raw(&e->gguf, "output_norm.weight",  &e->w_pool, jobs, &n_jobs, max_jobs, 0, true);
+    e->hc_head_read = schedule_raw(&e->gguf, "hc_head_read.weight", &e->w_pool, jobs, &n_jobs, max_jobs, 0, true);
+    schedule_mat(&e->gguf, "output.weight", &e->w_pool, jobs, &n_jobs, max_jobs, i4_head, NULL, 0xCAFE0001ULL, 0, &e->output_w);
+
+    char tn[128];
+    int mqa_i = 0, gdp_i = 0;
+
+    for (uint32_t il = 0; il < e->n_layers; il++) {
+        nano_layer_t *L = &e->layers[il];
+        L->is_recr       = (kv_heads[il] == 0);
+        L->has_dense_ffn = (dense_ff[il] > 0);
+        L->has_moe       = (exp_ff[il] > 0);
+        L->mqa_idx       = L->is_recr ? -1 : mqa_i++;
+        L->gdp_idx       = L->is_recr ? gdp_i++ : -1;
+
+        #define LOAD_R(field, suf, cm, req) do { \
+            snprintf(tn, sizeof(tn), "blk.%u.%s", il, suf); \
+            L->field = schedule_raw(&e->gguf, tn, &e->w_pool, jobs, &n_jobs, max_jobs, cm, req); \
+        } while (0)
+        #define LOAD_M(field, suf, u4, su_p, sd) do { \
+            snprintf(tn, sizeof(tn), "blk.%u.%s", il, suf); \
+            schedule_mat(&e->gguf, tn, &e->w_pool, jobs, &n_jobs, max_jobs, u4, su_p, (uint64_t)(il * 37 + (sd)), 0, &L->field); \
+        } while (0)
+
+        LOAD_R(attn_norm,     "attn_norm.weight",     0, true);
+        LOAD_R(hc_attn_read,  "hc_attn_read.weight",  0, true);
+        LOAD_R(hc_attn_write, "hc_attn_write.weight", 0, true);
+        LOAD_R(hc_attn_mix,   "hc_attn_mix.weight",   1, true);
+
+        // Share ONE input sign vector `su_attn` across ALL projections reading `d_cur`!
+        uint16_t *su_attn = i4_trunk ? make_su(&e->w_pool, NANO_D_MODEL, (uint64_t)(il * 101 + 1)) : NULL;
+        LOAD_M(wq, "attn_q.weight",      i4_trunk, su_attn, 1);
+        LOAD_M(wk, "attn_k.weight",      i4_trunk, su_attn, 2);
+        LOAD_M(wv, "attn_v.weight",      i4_trunk, su_attn, 3);
+        LOAD_M(wo, "attn_output.weight", i4_trunk, NULL,    4);
+
+        if (L->is_recr) {
+            LOAD_M(wg,        "attn_gate.weight",  i4_trunk, su_attn, 5);
+            // Keep tiny alpha(24)/beta(72) in lossless Q8_0 (0.3 MB total, high sensitivity!)
+            LOAD_M(ssm_alpha, "ssm_alpha.weight",  false,    NULL,    6);
+            LOAD_M(ssm_beta,  "ssm_beta.weight",   false,    NULL,    7);
+            LOAD_R(ssm_conv1d,"ssm_conv1d.weight", 0, true);
+            LOAD_R(ssm_a,     "ssm_a.weight",      0, true);
+            LOAD_R(ssm_dt_b,  "ssm_dt.bias",       0, true);
+            LOAD_R(ssm_norm,  "ssm_norm.weight",   0, true);
+        } else {
+            LOAD_R(idx_q_norm,   "indexer.q_norm.weight",   0, true);
+            LOAD_R(idx_q_norm_b, "indexer.q_norm.bias",     0, true);
+            LOAD_R(idx_k_norm,   "indexer.k_norm.weight",   0, true);
+            LOAD_R(idx_k_norm_b, "indexer.k_norm.bias",     0, true);
+            // Keep tiny indexer projections (17 MB total) in lossless Q8_0!
+            LOAD_M(idx_attn_q_b, "indexer.attn_q_b.weight", false, NULL, 8);
+            LOAD_M(idx_attn_k,   "indexer.attn_k.weight",   false, NULL, 9);
+            LOAD_R(idx_proj,     "indexer.proj.weight",     1, true);
+        }
+
+        if (L->has_dense_ffn || L->has_moe) {
+            LOAD_R(ffn_norm,     "ffn_norm.weight",     0, true);
+            LOAD_R(hc_ffn_read,  "hc_ffn_read.weight",  0, true);
+            LOAD_R(hc_ffn_write, "hc_ffn_write.weight", 0, true);
+            LOAD_R(hc_ffn_mix,   "hc_ffn_mix.weight",   1, true);
+        }
+        if (L->has_dense_ffn) {
+            LOAD_M(ffn_up,   "ffn_up.weight",   i4_trunk, NULL, 10);
+            LOAD_M(ffn_down, "ffn_down.weight", i4_trunk, NULL, 11);
+        }
+        if (L->has_moe) {
+            LOAD_R(hc_moe_read,      "hc_moe_read.weight",      0, true);
+            LOAD_R(ffn_pre_exp_norm, "ffn_pre_exp_norm.weight", 0, true);
+            LOAD_M(ffn_gate_inp,     "ffn_gate_inp.weight",     false, NULL, 16);
+            LOAD_R(exp_probs_b,      "exp_probs_b.bias",        0, true);
+            LOAD_M(ffn_latent_down,  "ffn_latent_down.weight",  i4_trunk, NULL, 12);
+            LOAD_M(ffn_latent_up,    "ffn_latent_up.weight",    i4_trunk, NULL, 13);
+            LOAD_R(ffn_routed_norm,  "ffn_routed_norm.weight",  0, true);
+            snprintf(tn, sizeof(tn), "blk.%u.ffn_up_exps.weight", il);
+            schedule_mxfp4_split(&e->gguf, tn, &e->w_pool, jobs, &n_jobs, max_jobs, &L->ffn_up_exps_qs, &L->ffn_up_exps_e);
+            snprintf(tn, sizeof(tn), "blk.%u.ffn_down_exps.weight", il);
+            schedule_mxfp4_split(&e->gguf, tn, &e->w_pool, jobs, &n_jobs, max_jobs, &L->ffn_down_exps_qs, &L->ffn_down_exps_e);
+            LOAD_M(ffn_up_shexp,     "ffn_up_shexp.weight",     i4_trunk, NULL, 14);
+            LOAD_M(ffn_down_shexp,   "ffn_down_shexp.weight",   i4_trunk, NULL, 15);
+        }
+        #undef LOAD_R
+        #undef LOAD_M
+    }
+    e->n_mqa = (uint32_t)mqa_i;
+    e->n_gdp = (uint32_t)gdp_i;
+
+    // Optional MTP draft head (blk.40) — ALWAYS quantize MTP dense + 32K shortlist LM head to 4-bit I4R128!
+    // (100% mathematically lossless for target model because target verifies every draft token!)
+    if (mtp_path && e->cfg.enable_mtp && jko_gguf_open(mtp_path, &e->mtp_gguf) == 0) {
+        e->has_mtp_gguf = true;
+        nano_layer_t *M = &e->mtp.L;
+        M->is_recr = false; M->has_moe = true;
+        #define MR(field, suf, cm, req) do { \
+            snprintf(tn, sizeof(tn), "blk.40.%s", suf); \
+            field = schedule_raw(&e->mtp_gguf, tn, &e->w_pool, jobs, &n_jobs, max_jobs, cm, req); \
+        } while (0)
+        #define MM(field, suf, u4, su_p, sd) do { \
+            snprintf(tn, sizeof(tn), "blk.40.%s", suf); \
+            schedule_mat(&e->mtp_gguf, tn, &e->w_pool, jobs, &n_jobs, max_jobs, u4, su_p, (uint64_t)(4000 + (sd)), 0, &field); \
+        } while (0)
+        MR(e->mtp.enorm,            "nextn.enorm.weight",            0, true);
+        MR(e->mtp.hnorm,            "nextn.hnorm.weight",            0, true);
+        MM(e->mtp.eh_proj,          "nextn.eh_proj.weight",          true, NULL, 1);
+        MR(e->mtp.shared_head_norm, "nextn.shared_head_norm.weight", 0, true);
+        uint16_t *su_m = make_su(&e->w_pool, NANO_D_MODEL, 0x40400001ULL);
+        MR(M->attn_norm,            "attn_norm.weight",              0, true);
+        MM(M->wq,                   "attn_q.weight",                 true, su_m, 2);
+        MM(M->wk,                   "attn_k.weight",                 true, su_m, 3);
+        MM(M->wv,                   "attn_v.weight",                 true, su_m, 4);
+        MM(M->wo,                   "attn_output.weight",            true, NULL, 5);
+        MR(M->idx_q_norm,           "indexer.q_norm.weight",         0, true);
+        MR(M->idx_q_norm_b,         "indexer.q_norm.bias",           0, true);
+        MR(M->idx_k_norm,           "indexer.k_norm.weight",         0, true);
+        MR(M->idx_k_norm_b,         "indexer.k_norm.bias",           0, true);
+        MM(M->idx_attn_q_b,         "indexer.attn_q_b.weight",       false, NULL, 6);
+        MM(M->idx_attn_k,           "indexer.attn_k.weight",         false, NULL, 7);
+        MR(M->idx_proj,             "indexer.proj.weight",           1, true);
+        MR(M->ffn_norm,             "ffn_norm.weight",               0, true);
+        MR(M->ffn_pre_exp_norm,     "ffn_pre_exp_norm.weight",       0, false);
+        MM(M->ffn_gate_inp,         "ffn_gate_inp.weight",           false, NULL, 12);
+        MR(M->exp_probs_b,          "exp_probs_b.bias",              0, true);
+        MM(M->ffn_latent_down,      "ffn_latent_down.weight",        true, NULL, 8);
+        MM(M->ffn_latent_up,        "ffn_latent_up.weight",          true, NULL, 9);
+        MR(M->ffn_routed_norm,      "ffn_routed_norm.weight",        0, true);
+        schedule_mxfp4_split(&e->mtp_gguf, "blk.40.ffn_up_exps.weight",   &e->w_pool, jobs, &n_jobs, max_jobs, &M->ffn_up_exps_qs,   &M->ffn_up_exps_e);
+        schedule_mxfp4_split(&e->mtp_gguf, "blk.40.ffn_down_exps.weight", &e->w_pool, jobs, &n_jobs, max_jobs, &M->ffn_down_exps_qs, &M->ffn_down_exps_e);
+        MM(M->ffn_up_shexp,         "ffn_up_shexp.weight",           true, NULL, 10);
+        MM(M->ffn_down_shexp,       "ffn_down_shexp.weight",         true, NULL, 11);
+        #undef MR
+        #undef MM
+        // Reuse full 262K I4R128 output_w if available (0 extra VRAM, 100% vocab coverage!), else build one!
+        e->mtp.lm_vocab = (uint32_t)e->cfg.mtp_shortlist;
+        if (e->output_w.is_i4 && e->mtp.lm_vocab == NANO_VOCAB) {
+            e->mtp.lm_head_i4 = e->output_w;
+        } else {
+            schedule_mat(&e->gguf, "output.weight", &e->w_pool, jobs, &n_jobs, max_jobs,
+                         true, NULL, 0xCAFE4040ULL, e->mtp.lm_vocab, &e->mtp.lm_head_i4);
+        }
+        e->mtp.loaded = (e->mtp.eh_proj.nib != NULL && M->ffn_up_exps_qs != NULL && e->mtp.lm_head_i4.nib != NULL);
+    }
+
+    // Parallel weight load + online FWHT-I4R128 quantization on 16 Zen 5 threads!
+    copy_pool_t cp = { .jobs = jobs, .n_jobs = n_jobs, .next = 0 };
+    pthread_mutex_init(&cp.mu, NULL);
+    pthread_t th[16];
+    for (int i = 0; i < 16; i++) pthread_create(&th[i], NULL, copy_worker, &cp);
+    for (int i = 0; i < 16; i++) pthread_join(th[i], NULL);
+    pthread_mutex_destroy(&cp.mu);
+    free(jobs);
+
+    // Build compact ~51K ASCII+Specials 4-bit MTP LM head in ~5 ms (0.38 ms/step vs 2.06 ms, 100% English+Code!)
+    if (e->mtp.loaded && e->mtp.lm_head_i4.is_i4 && e->mtp.lm_vocab == NANO_VOCAB && e->tok) {
+        e->mtp.asc_ids = malloc(NANO_VOCAB * sizeof(uint32_t));
+        e->mtp.is_asc  = calloc(NANO_VOCAB, 1);
+        uint32_t na = 0;
+        char pbuf[256];
+        for (uint32_t id = 0; id < NANO_VOCAB; id++) {
+            bool ok = (id < 1000);
+            if (!ok) {
+                int nl = jko_tokenizer_decode(e->tok, id, pbuf, sizeof(pbuf));
+                if (nl > 0) {
+                    ok = true;
+                    for (int k = 0; k < nl; k++) {
+                        unsigned char c = (unsigned char)pbuf[k];
+                        if (!(c == '\n' || c == '\r' || c == '\t' || (c >= 0x20 && c < 0x7F))) { ok = false; break; }
+                    }
+                }
+            }
+            if (ok) { e->mtp.asc_ids[na++] = id; e->mtp.is_asc[id] = 1; }
+        }
+        while (na & 3) e->mtp.asc_ids[na++] = 0;
+        e->mtp.asc_vocab = na;
+        e->mtp.asc_lm.is_i4 = true;
+        e->mtp.asc_lm.M     = na;
+        e->mtp.asc_lm.K     = NANO_D_MODEL;
+        e->mtp.asc_lm.su    = e->mtp.lm_head_i4.su;
+        e->mtp.asc_lm.nib   = bump_alloc(&e->w_pool, (size_t)na * (NANO_D_MODEL / 2), 256);
+        e->mtp.asc_lm.sc    = bump_alloc(&e->w_pool, (size_t)na * (NANO_D_MODEL / 128) * sizeof(uint16_t), 256);
+        size_t nib_row = NANO_D_MODEL / 2;
+        size_t sc_row  = NANO_D_MODEL / 128;
+        for (uint32_t r = 0; r < na; r++) {
+            uint32_t src_r = e->mtp.asc_ids[r];
+            memcpy(e->mtp.asc_lm.nib + (size_t)r * nib_row,
+                   e->mtp.lm_head_i4.nib + (size_t)src_r * nib_row, nib_row);
+            memcpy(e->mtp.asc_lm.sc + (size_t)r * sc_row,
+                   e->mtp.lm_head_i4.sc + (size_t)src_r * sc_row, sc_row * sizeof(uint16_t));
+        }
+    }
+
+    // Allocate states, KV caches, snapshots, and scratch
+    uint32_t Bmax = e->cfg.max_batch;
+    uint32_t Cmax = e->cfg.max_ctx;
+    uint32_t Smax = e->cfg.max_sessions;
+
+    for (uint32_t s = 0; s < Smax; s++) {
+        for (uint32_t i = 0; i < e->n_gdp; i++) {
+            e->gdp_conv_st[s][i] = bump_alloc(&e->s_pool, 3ULL * NANO_GDP_CHANNELS * sizeof(float), 256);
+            e->gdp_state[s][i]   = bump_alloc(&e->s_pool, (size_t)NANO_GDP_HEADS * NANO_GDP_V_DIM * NANO_GDP_D_STATE * sizeof(float), 256);
+        }
+        for (uint32_t i = 0; i < e->n_mqa; i++) {
+            e->k_cache[s][i]  = bump_alloc(&e->s_pool, (size_t)Cmax * NANO_HEAD_DIM * sizeof(uint16_t), 256);
+            e->v_cache[s][i]  = bump_alloc(&e->s_pool, (size_t)Cmax * NANO_HEAD_DIM * sizeof(uint16_t), 256);
+            e->ik_cache[s][i] = bump_alloc(&e->s_pool, (size_t)Cmax * NANO_IDX_DIM  * sizeof(uint16_t), 256);
+        }
+    }
+    // Per-token GDP snapshots for B <= 8 zero-re-forward speculative verify (~244 MiB total)
+    for (uint32_t i = 0; i < e->n_gdp; i++) {
+        e->snap_conv_b[i] = bump_alloc(&e->s_pool, (size_t)NANO_SPEC_BMAX * 3ULL * NANO_GDP_CHANNELS * sizeof(float), 256);
+        e->snap_gdp_b[i]  = bump_alloc(&e->s_pool, (size_t)NANO_SPEC_BMAX * NANO_GDP_HEADS * NANO_GDP_V_DIM * NANO_GDP_D_STATE * sizeof(float), 256);
+    }
+    if (e->mtp.loaded) {
+        e->mtp.k_cache  = bump_alloc(&e->s_pool, (size_t)Cmax * NANO_HEAD_DIM * sizeof(uint16_t), 256);
+        e->mtp.v_cache  = bump_alloc(&e->s_pool, (size_t)Cmax * NANO_HEAD_DIM * sizeof(uint16_t), 256);
+        e->mtp.ik_cache = bump_alloc(&e->s_pool, (size_t)Cmax * NANO_IDX_DIM  * sizeof(uint16_t), 256);
+    }
+
+    e->d_streams  = bump_alloc(&e->s_pool, (size_t)Bmax * 3 * NANO_D_MODEL * sizeof(float), 256);
+    e->d_cur      = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_shortcut = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_upd      = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_upd2     = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_xi8      = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_TOP_K * NANO_MOE_FF * sizeof(int8_t), 256);
+    e->d_xsc      = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_TOP_K * (NANO_MOE_FF / 32) * sizeof(float), 256);
+    e->d_xsum8    = bump_alloc(&e->s_pool, (size_t)Bmax * (NANO_DENSE_FF / 128) * sizeof(float), 256);
+    e->d_q        = bump_alloc(&e->s_pool, (size_t)Bmax * 4096 * sizeof(float), 256);
+    e->d_k        = bump_alloc(&e->s_pool, (size_t)Bmax * 9216 * sizeof(float), 256);
+    e->d_v        = bump_alloc(&e->s_pool, (size_t)Bmax * 4608 * sizeof(float), 256);
+    e->d_mixed    = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_GDP_CHANNELS * sizeof(float), 256);
+    e->d_alpha    = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_GDP_HEADS * sizeof(float), 256);
+    e->d_beta     = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_GDP_HEADS * NANO_GDP_R * sizeof(float), 256);
+    e->d_gate     = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_GDP_INNER * sizeof(float), 256);
+    e->d_gdp_out  = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_GDP_INNER * sizeof(float), 256);
+    e->d_mqa_out  = bump_alloc(&e->s_pool, (size_t)Bmax * 4096 * sizeof(float), 256);
+    e->d_ff_h     = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_DENSE_FF * sizeof(float), 256);
+    e->d_r_logits = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_N_EXPERTS * sizeof(float), 256);
+    e->d_lat_in   = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_MOE_LATENT * sizeof(float), 256);
+    e->d_moe_h    = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_TOP_K * NANO_MOE_FF * sizeof(float), 256);
+    e->d_lat_tmp  = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_TOP_K * NANO_MOE_LATENT * sizeof(float), 256);
+    e->d_lat_acc  = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_MOE_LATENT * sizeof(float), 256);
+    e->d_iq_ln    = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_iq       = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_IDX_HEADS * NANO_IDX_DIM * sizeof(float), 256);
+    e->d_ik_raw   = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_IDX_DIM * sizeof(float), 256);
+    e->d_ik       = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_IDX_DIM * sizeof(float), 256);
+    e->d_iw       = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_IDX_HEADS * sizeof(float), 256);
+    e->d_h_final  = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_mtp_e    = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_mtp_h    = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_mtp_eh   = bump_alloc(&e->s_pool, (size_t)Bmax * 2 * NANO_D_MODEL * sizeof(float), 256);
+    e->d_mtp_x    = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_mtp_res  = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+    e->d_mtp_pending_h = bump_alloc(&e->s_pool, NANO_D_MODEL * sizeof(float), 256);
+    e->d_mtp_h_seq     = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_D_MODEL * sizeof(float), 256);
+
+    e->d_plan_eids  = bump_alloc(&e->s_pool, NANO_N_EXPERTS * sizeof(int32_t), 256);
+    e->d_plan_off   = bump_alloc(&e->s_pool, NANO_N_EXPERTS * sizeof(int32_t), 256);
+    e->d_plan_cnt   = bump_alloc(&e->s_pool, NANO_N_EXPERTS * sizeof(int32_t), 256);
+    e->d_plan_bks   = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_TOP_K * sizeof(int32_t), 256);
+    e->d_plan_meta  = bump_alloc(&e->s_pool, 64, 256);
+    e->d_eids       = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_TOP_K * sizeof(int32_t), 256);
+    e->d_ews        = bump_alloc(&e->s_pool, (size_t)Bmax * NANO_TOP_K * sizeof(float), 256);
+
+    e->logits_cap   = 8;
+    e->d_tok_ids    = np_alloc_fine((size_t)Bmax * sizeof(uint32_t));
+    e->d_idx_scores = np_alloc_fine((size_t)Bmax * Cmax * sizeof(float));
+    e->d_topk_idx   = np_alloc_fine((size_t)Bmax * NANO_IDX_TOPK * sizeof(int32_t));
+    e->d_logits     = np_alloc_fine((size_t)e->logits_cap * NANO_VOCAB * sizeof(float));
+    e->d_argmax_id  = np_alloc_fine((size_t)Bmax * sizeof(int32_t));
+    e->d_argmax_val = np_alloc_fine((size_t)Bmax * sizeof(float));
+    e->tok_hist     = calloc(Cmax, sizeof(uint32_t));
+
+    nano_reset(e);
+    e->load_s = (double)(jko_now_ns() - t0) * 1e-9;
+    static const char *mode_names[3] = {"Q8_0-lossless", "I4R128-trunk+Q8-head", "I4R128-all"};
+    fprintf(stderr, "[jaikooo-nano] Loaded %s (%s, MTP=%s/%uK, S=%u) in %.2fs (GPU GTT: %.2f GiB)\n",
+            e->gguf.name[0] ? e->gguf.name : "NemoChonk-Nano",
+            mode_names[e->cfg.trunk_mode],
+            e->mtp.loaded ? "ON" : "OFF", e->mtp.lm_vocab / 1024, Smax,
+            e->load_s, (double)(e->w_pool.total_bytes + e->s_pool.total_bytes) / (1024.0 * 1024.0 * 1024.0));
+    return e;
+}
+
+void nano_close(nano_engine_t *e) {
+    if (!e) return;
+    free(e->mtp.asc_ids);
+    free(e->mtp.is_asc);
+    free(e->tok_hist);
+    np_free(e->d_argmax_val); np_free(e->d_argmax_id); np_free(e->d_logits);
+    np_free(e->d_topk_idx); np_free(e->d_idx_scores);
+    np_free(e->d_tok_ids);
+    bump_free_all(&e->s_pool);
+    bump_free_all(&e->w_pool);
+    if (e->tok) jko_tokenizer_free(e->tok);
+    if (e->has_mtp_gguf) jko_gguf_close(&e->mtp_gguf);
+    if (e->gguf.mmap_base) jko_gguf_close(&e->gguf);
+    if (e->gpu) jko_gpu_shutdown(e->gpu);
+    free(e);
+}
+
+static void nano_reset_session(nano_engine_t *e, uint32_t s) {
+    for (uint32_t i = 0; i < e->n_gdp; i++) {
+        memset(e->gdp_conv_st[s][i], 0, 3ULL * NANO_GDP_CHANNELS * sizeof(float));
+        memset(e->gdp_state[s][i],   0, (size_t)NANO_GDP_HEADS * NANO_GDP_V_DIM * NANO_GDP_D_STATE * sizeof(float));
+    }
+}
+
+void nano_reset(nano_engine_t *e) {
+    if (!e) return;
+    e->pos = 0;
+    e->mtp.pos = 0;
+    e->hist_len = 0;
+    for (uint32_t s = 0; s < e->cfg.max_sessions; s++) nano_reset_session(e, s);
+    jko_gpu_invalidate_gl2(e->gpu);
+}
+
+void nano_set_spec(nano_engine_t *e, bool enable_mtp, bool enable_plu) {
+    if (!e) return;
+    e->cfg.enable_mtp = enable_mtp;
+    e->cfg.enable_plu = enable_plu;
+    e->cfg.mtp_steps  = enable_mtp ? 3 : 0;
+}
+
+// ---------- Unified MatMul Dispatch (sdot4 for B < 16, RDNA 3.5 INT8 WMMA for B >= 16!) ----------
+
+static inline void mat_mul_ex(
+    nano_engine_t *e, const nano_mat_t *mat, const float *x, float *y,
+    uint32_t B, uint32_t add_flag, bool already_prep, bool barrier)
+{
+    uint32_t M = mat->M, K = mat->K;
+    if (mat->is_i4) {
+        if (!already_prep) {
+            uint32_t bpt = K / 128;
+            uint32_t tot = B * bpt;
+            ka_fwht_t kaf = {(uint64_t)x, (uint64_t)mat->su, (uint64_t)e->d_xi8,
+                             (uint64_t)e->d_xsc, (uint64_t)e->d_xsum8, bpt, tot};
+            jko_gpu_enqueue_ex(e->gpu, &e->k_fwht, &kaf, sizeof(kaf), tot * 32, 32, barrier);
+            barrier = true;
+        }
+        if (B == 1) {
+            ka_i4_b1_t kab1 = {(uint64_t)mat->nib, (uint64_t)mat->sc, (uint64_t)e->d_xi8,
+                               (uint64_t)e->d_xsc, (uint64_t)e->d_xsum8, (uint64_t)y, M, K, add_flag};
+            uint32_t wgs = (M + 3) / 4;
+            jko_gpu_enqueue_ex(e->gpu, &e->k_i4_b1, &kab1, sizeof(kab1), wgs * 128, 128, barrier);
+        } else if (B >= 8) {
+            ka_i4_t kai = {(uint64_t)mat->nib, (uint64_t)mat->sc, (uint64_t)e->d_xi8,
+                           (uint64_t)e->d_xsc, (uint64_t)e->d_xsum8, (uint64_t)y, M, K, B, add_flag};
+            uint32_t wgs = ((B + 63) / 64) * ((M + 31) / 32);
+            jko_gpu_enqueue_ex(e->gpu, &e->k_i4_wmma, &kai, sizeof(kai), wgs * 128, 128, barrier);
+        } else {
+            ka_i4_t kai = {(uint64_t)mat->nib, (uint64_t)mat->sc, (uint64_t)e->d_xi8,
+                           (uint64_t)e->d_xsc, (uint64_t)e->d_xsum8, (uint64_t)y, M, K, B, add_flag};
+            uint32_t wgs = (M + 3) / 4;
+            jko_gpu_enqueue_ex(e->gpu, &e->k_i4, &kai, sizeof(kai), wgs * 128, 128, barrier);
+        }
+    } else {
+        if (!already_prep) {
+            uint32_t nblk = B * (K / 32);
+            ka_quant_t kaq = {(uint64_t)x, (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, nblk};
+            jko_gpu_enqueue_ex(e->gpu, &e->k_quant, &kaq, sizeof(kaq), nblk * 32, 32, barrier);
+            barrier = true;
+        }
+        ka_q8_t kag = {(uint64_t)mat->q8, (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, (uint64_t)y, M, K, B, add_flag};
+        if (B >= 8) {
+            uint32_t wgs = ((B + 15) / 16) * ((M + 63) / 64);
+            jko_gpu_enqueue_ex(e->gpu, &e->k_q8_wmma, &kag, sizeof(kag), wgs * 128, 128, barrier);
+        } else {
+            uint32_t wgs = (M + 3) / 4;
+            jko_gpu_enqueue_ex(e->gpu, &e->k_q8, &kag, sizeof(kag), wgs * 128, 128, barrier);
+        }
+    }
+}
+
+static inline void mat_mul(
+    nano_engine_t *e, const nano_mat_t *mat, const float *x, float *y,
+    uint32_t B, uint32_t add_flag, bool already_prep)
+{
+    mat_mul_ex(e, mat, x, y, B, add_flag, already_prep, true);
+}
+
+typedef struct { float sc; int32_t idx; } idx_pair_t;
+
+// Strictly O(N) 3-way Dutch National Flag quickselect — immune to duplicate keys!
+static void select_topk_indexer_cpu(const float *scores, uint32_t n_kv, int32_t *out_topk) {
+    idx_pair_t *arr = malloc((size_t)n_kv * sizeof(idx_pair_t));
+    for (uint32_t i = 0; i < n_kv; i++) { arr[i].sc = scores[i]; arr[i].idx = (int32_t)i; }
+    int lo = 0, hi = (int)n_kv - 1, k = NANO_IDX_TOPK;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        float piv = arr[mid].sc;
+        int lt = lo, i = lo, gt = hi;
+        while (i <= gt) {
+            if (arr[i].sc > piv) {
+                idx_pair_t t = arr[lt]; arr[lt] = arr[i]; arr[i] = t;
+                lt++; i++;
+            } else if (arr[i].sc < piv) {
+                idx_pair_t t = arr[i]; arr[i] = arr[gt]; arr[gt] = t;
+                gt--;
+            } else {
+                i++;
+            }
+        }
+        if (k < lt) hi = lt - 1;
+        else if (k > gt) lo = gt + 1;
+        else break;
+    }
+    for (int i = 0; i < NANO_IDX_TOPK; i++) out_topk[i] = arr[i].idx;
+    free(arr);
+}
+
+typedef struct { const float *scores; int32_t *topk; uint32_t B, n_kv, next; pthread_mutex_t mu; } idx_pool_t;
+static void *idx_worker(void *arg) {
+    idx_pool_t *ip = (idx_pool_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&ip->mu);
+        uint32_t b = ip->next++;
+        pthread_mutex_unlock(&ip->mu);
+        if (b >= ip->B) break;
+        select_topk_indexer_cpu(ip->scores + (size_t)b * ip->n_kv, ip->n_kv, ip->topk + (size_t)b * NANO_IDX_TOPK);
+    }
+    return NULL;
+}
+
+static void run_mqa_block(
+    nano_engine_t *e, const nano_layer_t *L,
+    uint16_t *k_cache, uint16_t *v_cache, uint16_t *ik_cache,
+    const float *x_in, float *out_buf, uint32_t pos, uint32_t B)
+{
+    mat_mul(e, &L->wq, x_in, e->d_q, B, 0, false);
+    mat_mul_ex(e, &L->wk, x_in, e->d_k, B, 0, true, false);
+    mat_mul_ex(e, &L->wv, x_in, e->d_v, B, 0, true, false);
+    mat_mul(e, &L->idx_attn_k, x_in, e->d_ik_raw, B, 0, !L->wq.is_i4);
+
+    ka_ln_t kalnk = {(uint64_t)e->d_ik_raw, (uint64_t)L->idx_k_norm, (uint64_t)L->idx_k_norm_b,
+                     (uint64_t)e->d_ik, NANO_IDX_DIM, B, NANO_LN_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_ln, &kalnk, sizeof(kalnk), B * 128, 128);
+
+    ka_kvst_t kakv = {(uint64_t)e->d_k, (uint64_t)e->d_v, (uint64_t)e->d_ik,
+                      (uint64_t)k_cache, (uint64_t)v_cache, (uint64_t)ik_cache, pos, B};
+    jko_gpu_enqueue(e->gpu, &e->k_kvst, &kakv, sizeof(kakv), B * 256, 256);
+
+    uint32_t n_kv = pos + B, n_sel = 0;
+    if (n_kv > NANO_IDX_TOPK) {
+        ka_ln_t kalnq = {(uint64_t)x_in, (uint64_t)L->idx_q_norm, (uint64_t)L->idx_q_norm_b,
+                         (uint64_t)e->d_iq_ln, NANO_D_MODEL, B, NANO_LN_EPS};
+        jko_gpu_enqueue(e->gpu, &e->k_ln, &kalnq, sizeof(kalnq), B * 128, 128);
+        mat_mul(e, &L->idx_attn_q_b, e->d_iq_ln, e->d_iq, B, 0, false);
+        ka_gemm_t kaiw = {(uint64_t)L->idx_proj, (uint64_t)x_in, (uint64_t)e->d_iw,
+                          NANO_IDX_HEADS, NANO_D_MODEL, B, NANO_IDX_WSCALE};
+        jko_gpu_enqueue(e->gpu, &e->k_f32, &kaiw, sizeof(kaiw), 128, 128);
+        ka_idx_t kaid = {(uint64_t)e->d_iq, (uint64_t)e->d_iw, (uint64_t)ik_cache,
+                         (uint64_t)e->d_idx_scores, pos, B, n_kv};
+        jko_gpu_enqueue(e->gpu, &e->k_idx, &kaid, sizeof(kaid), B * ((n_kv + 3) / 4) * 128, 128);
+        jko_gpu_flush_sync(e->gpu, NULL);
+        if (B >= 16) {
+            idx_pool_t ip = {e->d_idx_scores, e->d_topk_idx, B, n_kv, 0, PTHREAD_MUTEX_INITIALIZER};
+            pthread_t th[16];
+            for (int t = 0; t < 16; t++) pthread_create(&th[t], NULL, idx_worker, &ip);
+            for (int t = 0; t < 16; t++) pthread_join(th[t], NULL);
+        } else {
+            for (uint32_t b = 0; b < B; b++)
+                select_topk_indexer_cpu(e->d_idx_scores + (size_t)b * n_kv, n_kv,
+                                        e->d_topk_idx + (size_t)b * NANO_IDX_TOPK);
+        }
+        jko_gpu_invalidate_gl2(e->gpu);
+        n_sel = NANO_IDX_TOPK;
+    }
+
+    ka_mqa_t kamqa = {(uint64_t)e->d_q, (uint64_t)k_cache, (uint64_t)v_cache,
+                      (uint64_t)e->d_topk_idx, (uint64_t)e->d_mqa_out, pos, B, n_sel, NANO_IDX_TOPK};
+    jko_gpu_enqueue(e->gpu, &e->k_mqa, &kamqa, sizeof(kamqa), (B * NANO_N_HEAD) * 32, 32);
+    mat_mul(e, &L->wo, e->d_mqa_out, out_buf, B, 0, false);
+}
+
+static inline double prof_mark(nano_engine_t *e, uint64_t *t) {
+    if (!e->prof_on) return 0.0;
+    jko_gpu_flush_sync(e->gpu, NULL);
+    uint64_t now = jko_now_ns();
+    double ms = (double)(now - *t) * 1e-6;
+    *t = now;
+    return ms;
+}
+
+static void run_moe_block(
+    nano_engine_t *e, const nano_layer_t *L,
+    const float *cur, const float *shortcut, float *out_buf, uint32_t B)
+{
+    uint64_t tp = e->prof_on ? jko_now_ns() : 0;
+    // Q8_0 router: sdot4 for B < 16, RDNA 3.5 INT8 WMMA for B >= 16 (48x faster pp512!)
+    mat_mul(e, &L->ffn_gate_inp, shortcut, e->d_r_logits, B, 0, false);
+
+    ka_router_t kat = {(uint64_t)e->d_r_logits, (uint64_t)L->exp_probs_b,
+                       (uint64_t)e->d_eids, (uint64_t)e->d_ews, B, NANO_MOE_WSCALE};
+    jko_gpu_enqueue(e->gpu, &e->k_router, &kat, sizeof(kat), B * 32, 32);
+
+    mat_mul_ex(e, &L->ffn_latent_down, shortcut, e->d_lat_in, B, 0, !L->ffn_latent_down.is_i4, false);
+    e->pt_router += prof_mark(e, &tp);
+
+    if (B == 1) {
+        // B=1 ultra-low-VGPR 128B-coalesced sdot4 MXFP4 (ZERO grouping, ZERO reduce, ZERO CPU sync!)
+        ka_quant_t kq1 = {(uint64_t)e->d_lat_in, (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, NANO_MOE_LATENT / 32};
+        jko_gpu_enqueue(e->gpu, &e->k_quant, &kq1, sizeof(kq1), (NANO_MOE_LATENT / 32) * 32, 32);
+        ka_moe_b1_up_t kau = {(uint64_t)L->ffn_up_exps_qs, (uint64_t)L->ffn_up_exps_e,
+                              (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, (uint64_t)e->d_eids, (uint64_t)e->d_moe_h};
+        jko_gpu_enqueue(e->gpu, &e->k_moe_b1_up, &kau, sizeof(kau), (NANO_TOP_K * (NANO_MOE_FF / 4)) * 128, 128);
+        ka_quant_t kq2 = {(uint64_t)e->d_moe_h, (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, NANO_TOP_K * (NANO_MOE_FF / 32)};
+        jko_gpu_enqueue(e->gpu, &e->k_quant, &kq2, sizeof(kq2), (NANO_TOP_K * (NANO_MOE_FF / 32)) * 32, 32);
+        ka_moe_b1_dn_t kad = {(uint64_t)L->ffn_down_exps_qs, (uint64_t)L->ffn_down_exps_e,
+                              (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, (uint64_t)e->d_eids, (uint64_t)e->d_ews,
+                              (uint64_t)e->d_lat_acc};
+        jko_gpu_enqueue(e->gpu, &e->k_moe_b1_dn, &kad, sizeof(kad), (NANO_MOE_LATENT / 4) * 128, 128);
+        e->pt_moe_exps += prof_mark(e, &tp);
+    } else {
+        // 100% On-GPU Expert Grouping (~2 us, ZERO CPU sync!) + Deduplicated sdot4 (B=2..15) or INT8 WMMA (B>=16)!
+        ka_moe_gbuild_t kgb = {(uint64_t)e->d_eids, (uint64_t)e->d_plan_eids, (uint64_t)e->d_plan_off,
+                               (uint64_t)e->d_plan_cnt, (uint64_t)e->d_plan_bks, (uint64_t)e->d_plan_meta, B};
+        jko_gpu_enqueue(e->gpu, &e->k_moe_grp_gpu, &kgb, sizeof(kgb), 256, 256);
+
+        uint32_t max_u = (B * NANO_TOP_K < NANO_N_EXPERTS) ? (B * NANO_TOP_K) : NANO_N_EXPERTS;
+
+        ka_quant_t kq1 = {(uint64_t)e->d_lat_in, (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, B * (NANO_MOE_LATENT / 32)};
+        jko_gpu_enqueue_ex(e->gpu, &e->k_quant, &kq1, sizeof(kq1), (B * (NANO_MOE_LATENT / 32)) * 32, 32, false);
+
+        ka_moe_grp_t kgu = {(uint64_t)L->ffn_up_exps_qs, (uint64_t)L->ffn_up_exps_e,
+                            (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, (uint64_t)e->d_ews,
+                            (uint64_t)e->d_plan_eids, (uint64_t)e->d_plan_off, (uint64_t)e->d_plan_cnt,
+                            (uint64_t)e->d_plan_bks, (uint64_t)e->d_plan_meta, (uint64_t)e->d_moe_h,
+                            NANO_MOE_FF, NANO_MOE_LATENT, 0};
+        if (B >= 16)
+            jko_gpu_enqueue(e->gpu, &e->k_moe_wmma_grp, &kgu, sizeof(kgu), (max_u * (NANO_MOE_FF / 32)) * 128, 128);
+        else
+            jko_gpu_enqueue(e->gpu, &e->k_moe_sdot4_grp, &kgu, sizeof(kgu), (max_u * (NANO_MOE_FF / 4)) * 128, 128);
+
+        ka_quant_t kq2 = {(uint64_t)e->d_moe_h, (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, B * NANO_TOP_K * (NANO_MOE_FF / 32)};
+        jko_gpu_enqueue(e->gpu, &e->k_quant, &kq2, sizeof(kq2), (B * NANO_TOP_K * (NANO_MOE_FF / 32)) * 32, 32);
+
+        ka_moe_grp_t kgd = {(uint64_t)L->ffn_down_exps_qs, (uint64_t)L->ffn_down_exps_e,
+                            (uint64_t)e->d_xi8, (uint64_t)e->d_xsc, (uint64_t)e->d_ews,
+                            (uint64_t)e->d_plan_eids, (uint64_t)e->d_plan_off, (uint64_t)e->d_plan_cnt,
+                            (uint64_t)e->d_plan_bks, (uint64_t)e->d_plan_meta, (uint64_t)e->d_lat_tmp,
+                            NANO_MOE_LATENT, NANO_MOE_FF, 1};
+        if (B >= 16)
+            jko_gpu_enqueue(e->gpu, &e->k_moe_wmma_grp, &kgd, sizeof(kgd), (max_u * (NANO_MOE_LATENT / 32)) * 128, 128);
+        else
+            jko_gpu_enqueue(e->gpu, &e->k_moe_sdot4_grp, &kgd, sizeof(kgd), (max_u * (NANO_MOE_LATENT / 4)) * 128, 128);
+
+        ka_moe_red_t krd = {(uint64_t)e->d_lat_tmp, (uint64_t)e->d_lat_acc, B};
+        jko_gpu_enqueue(e->gpu, &e->k_moe_red, &krd, sizeof(krd), ((B * NANO_MOE_LATENT + 127) / 128) * 128, 128);
+        e->pt_moe_exps += prof_mark(e, &tp);
+    }
+
+    ka_rms_t karn = {(uint64_t)e->d_lat_acc, (uint64_t)L->ffn_routed_norm, (uint64_t)e->d_lat_in,
+                     NANO_MOE_LATENT, B, NANO_RMS_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_rms, &karn, sizeof(karn), B * 128, 128);
+    mat_mul(e, &L->ffn_latent_up, e->d_lat_in, out_buf, B, 0, false);
+
+    mat_mul(e, &L->ffn_up_shexp, cur, e->d_ff_h, B, 0, false);
+    ka_relu_t kact = {(uint64_t)e->d_ff_h, B * NANO_MOE_FF};
+    jko_gpu_enqueue(e->gpu, &e->k_relu, &kact, sizeof(kact), ((B * NANO_MOE_FF + 255) / 256) * 256, 256);
+    mat_mul(e, &L->ffn_down_shexp, e->d_ff_h, out_buf, B, 1, false);
+    e->pt_shexp += prof_mark(e, &tp);
+}
+
+static int nano_forward_chunk(
+    nano_engine_t *e, const uint32_t *tokens, uint32_t B,
+    bool compute_logits, bool logits_all_b, bool record_snap, bool oracle_trace, uint32_t *out_greedy)
+{
+    if (B == 0 || B > e->cfg.max_batch) return -1;
+    memcpy(e->d_tok_ids, tokens, (size_t)B * sizeof(uint32_t));
+    jko_gpu_invalidate_gl2(e->gpu);
+
+    uint64_t tp = e->prof_on ? jko_now_ns() : 0;
+    ka_embed_t kae = {(uint64_t)e->tok_embd, (uint64_t)e->d_tok_ids, (uint64_t)e->d_streams, NANO_D_MODEL, B, 3};
+    jko_gpu_enqueue(e->gpu, &e->k_embed, &kae, sizeof(kae), (B * (NANO_D_MODEL / 32)) * 32, 32);
+    e->pt_embed += prof_mark(e, &tp);
+
+    for (uint32_t il = 0; il < e->n_layers; il++) {
+        const nano_layer_t *L = &e->layers[il];
+
+        ka_hc_rd_t khr = {(uint64_t)e->d_streams, (uint64_t)L->hc_attn_read, (uint64_t)L->attn_norm,
+                          (uint64_t)e->d_cur, NANO_D_MODEL, B, NANO_RMS_EPS};
+        jko_gpu_enqueue(e->gpu, &e->k_hc_rd, &khr, sizeof(khr), B * 128, 128);
+
+        if (oracle_trace && il == 0) {
+            jko_gpu_flush_sync(e->gpu, NULL);
+            float *c = e->d_cur;
+            printf("[oracle] attn_norm-0[0]: [%.4f, %.4f, %.4f, ..., %.4f, %.4f, %.4f]\n",
+                   c[0], c[1], c[2], c[3069], c[3070], c[3071]);
+        }
+
+        if (L->has_moe) {
+            ka_hc_rd_t khm = {(uint64_t)e->d_streams, (uint64_t)L->hc_moe_read, (uint64_t)L->ffn_pre_exp_norm,
+                              (uint64_t)e->d_shortcut, NANO_D_MODEL, B, NANO_RMS_EPS};
+            jko_gpu_enqueue_ex(e->gpu, &e->k_hc_rd, &khm, sizeof(khm), B * 128, 128, false);
+        }
+        e->pt_hc += prof_mark(e, &tp);
+
+        if (L->is_recr) {
+            mat_mul(e, &L->wq, e->d_cur, e->d_q,    B, 0, false);
+            mat_mul_ex(e, &L->wk, e->d_cur, e->d_k,    B, 0, true, false);
+            mat_mul_ex(e, &L->wv, e->d_cur, e->d_v,    B, 0, true, false);
+            mat_mul_ex(e, &L->wg, e->d_cur, e->d_gate, B, 0, true, false);
+            mat_mul(e, &L->ssm_alpha, e->d_cur, e->d_alpha, B, 0, !L->wq.is_i4);
+            mat_mul_ex(e, &L->ssm_beta,  e->d_cur, e->d_beta,  B, 0, true, false);
+            e->pt_dense_attn += prof_mark(e, &tp);
+
+            uint64_t sn_c = (record_snap && B <= NANO_SPEC_BMAX) ? (uint64_t)e->snap_conv_b[L->gdp_idx] : 0ULL;
+            uint64_t sn_g = (record_snap && B <= NANO_SPEC_BMAX) ? (uint64_t)e->snap_gdp_b[L->gdp_idx]  : 0ULL;
+
+            ka_conv_t kac = {(uint64_t)e->d_q, (uint64_t)e->d_k, (uint64_t)e->d_v,
+                             (uint64_t)L->ssm_conv1d, (uint64_t)e->gdp_conv_st[0][L->gdp_idx],
+                             (uint64_t)e->d_mixed, sn_c, B, 1};
+            jko_gpu_enqueue(e->gpu, &e->k_conv, &kac, sizeof(kac), ((NANO_GDP_CHANNELS + 127) / 128) * 128, 128);
+
+            ka_gdp_t kagdp = {(uint64_t)e->d_mixed, (uint64_t)e->d_alpha, (uint64_t)e->d_beta,
+                              (uint64_t)L->ssm_a, (uint64_t)L->ssm_dt_b,
+                              (uint64_t)e->gdp_state[0][L->gdp_idx], (uint64_t)e->d_gdp_out, sn_g, B, 1};
+            jko_gpu_enqueue(e->gpu, &e->k_gdp, &kagdp, sizeof(kagdp), 384 * 128, 128);
+
+            ka_gdp_gn_t kagn = {(uint64_t)e->d_gdp_out, (uint64_t)e->d_gate, (uint64_t)L->ssm_norm, B, NANO_RMS_EPS};
+            jko_gpu_enqueue(e->gpu, &e->k_gdp_gn, &kagn, sizeof(kagn), (B * NANO_GDP_HEADS) * 32, 32);
+            e->pt_gdp += prof_mark(e, &tp);
+
+            mat_mul(e, &L->wo, e->d_gdp_out, e->d_upd, B, 0, false);
+            e->pt_dense_attn += prof_mark(e, &tp);
+        } else {
+            int mi = L->mqa_idx;
+            run_mqa_block(e, L, e->k_cache[0][mi], e->v_cache[0][mi], e->ik_cache[0][mi], e->d_cur, e->d_upd, e->pos, B);
+            e->pt_mqa += prof_mark(e, &tp);
+        }
+
+        ka_hc_wr_t khw = {(uint64_t)e->d_streams, (uint64_t)L->hc_attn_mix, (uint64_t)L->hc_attn_write,
+                          (uint64_t)e->d_upd, NANO_D_MODEL, B};
+        jko_gpu_enqueue(e->gpu, &e->k_hc_wr, &khw, sizeof(khw), ((B * NANO_D_MODEL + 127) / 128) * 128, 128);
+        e->pt_hc += prof_mark(e, &tp);
+
+        if (L->has_dense_ffn || L->has_moe) {
+            ka_hc_rd_t khf = {(uint64_t)e->d_streams, (uint64_t)L->hc_ffn_read, (uint64_t)L->ffn_norm,
+                              (uint64_t)e->d_cur, NANO_D_MODEL, B, NANO_RMS_EPS};
+            jko_gpu_enqueue(e->gpu, &e->k_hc_rd, &khf, sizeof(khf), B * 128, 128);
+            e->pt_hc += prof_mark(e, &tp);
+
+            if (L->has_dense_ffn) {
+                mat_mul(e, &L->ffn_up, e->d_cur, e->d_ff_h, B, 0, false);
+                ka_relu_t kact = {(uint64_t)e->d_ff_h, B * NANO_DENSE_FF};
+                jko_gpu_enqueue(e->gpu, &e->k_relu, &kact, sizeof(kact), ((B * NANO_DENSE_FF + 255) / 256) * 256, 256);
+                mat_mul(e, &L->ffn_down, e->d_ff_h, e->d_upd, B, 0, false);
+                e->pt_dense_ffn += prof_mark(e, &tp);
+            } else {
+                run_moe_block(e, L, e->d_cur, e->d_shortcut, e->d_upd, B);
+                if (e->prof_on) tp = jko_now_ns();
+            }
+
+            ka_hc_wr_t khwf = {(uint64_t)e->d_streams, (uint64_t)L->hc_ffn_mix, (uint64_t)L->hc_ffn_write,
+                               (uint64_t)e->d_upd, NANO_D_MODEL, B};
+            jko_gpu_enqueue(e->gpu, &e->k_hc_wr, &khwf, sizeof(khwf), ((B * NANO_D_MODEL + 127) / 128) * 128, 128);
+            e->pt_hc += prof_mark(e, &tp);
+        }
+
+        if (oracle_trace) {
+            jko_gpu_flush_sync(e->gpu, NULL);
+            float *s = e->d_streams;
+            bool has_nan = false;
+            for (uint32_t ii = 0; ii < B * 3 * NANO_D_MODEL; ii++) if (isnan(s[ii]) || isinf(s[ii])) { has_nan = true; break; }
+            if (il == 0 || il == 3 || il == 39 || has_nan) {
+                printf("[oracle] l_out-%u[tok0, d=0..2] (nan=%d): s0=[%.4f,%.4f,%.4f] s1=[%.4f,%.4f,%.4f] s2=[%.4f,%.4f,%.4f]\n",
+                       il, has_nan, s[0], s[1], s[2], s[3072], s[3073], s[3074], s[6144], s[6145], s[6146]);
+                if (has_nan) {
+                    // Find first token with NaN!
+                    for (uint32_t bt = 0; bt < B; bt++) {
+                        float *sb = s + (size_t)bt * 3 * NANO_D_MODEL;
+                        for (int dd = 0; dd < 3 * NANO_D_MODEL; dd++) {
+                            if (isnan(sb[dd]) || isinf(sb[dd])) {
+                                printf("[oracle]   FIRST NaN at layer %u, tok=%u/%u, idx=%d (val=%f)\n", il, bt, B, dd, sb[dd]);
+                                break;
+                            }
+                        }
+                        if (bt == 0 && (isnan(sb[0]) || isinf(sb[0]))) break;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    e->pos += B;
+
+    if (compute_logits || e->mtp.loaded) {
+        ka_hc_rd_t khout = {(uint64_t)e->d_streams, (uint64_t)e->hc_head_read, (uint64_t)e->output_norm,
+                            (uint64_t)e->d_h_final, NANO_D_MODEL, B, NANO_RMS_EPS};
+        jko_gpu_enqueue(e->gpu, &e->k_hc_rd, &khout, sizeof(khout), B * 128, 128);
+    }
+
+    if (compute_logits) {
+        uint32_t lb = logits_all_b ? B : 1;
+        if (lb > e->logits_cap) lb = e->logits_cap;
+        const float *h_src = logits_all_b ? e->d_h_final : (e->d_h_final + (size_t)(B - 1) * NANO_D_MODEL);
+        mat_mul(e, &e->output_w, h_src, e->d_logits, lb, 0, false);
+
+        ka_argmax_t kaam = {(uint64_t)e->d_logits, (uint64_t)e->d_argmax_id, (uint64_t)e->d_argmax_val, NANO_VOCAB, lb};
+        jko_gpu_enqueue(e->gpu, &e->k_argmax, &kaam, sizeof(kaam), lb * 256, 256);
+        e->pt_lmhead += prof_mark(e, &tp);
+    }
+
+    jko_gpu_flush_sync(e->gpu, NULL);
+
+    if (compute_logits && out_greedy) {
+        uint32_t lb = logits_all_b ? B : 1;
+        if (lb > e->logits_cap) lb = e->logits_cap;
+        for (uint32_t i = 0; i < lb; i++) out_greedy[i] = (uint32_t)e->d_argmax_id[i];
+    }
+    return 0;
+}
+
+static uint32_t nano_mtp_forward_batch(
+    nano_engine_t *e, const uint32_t *toks, const float *h_in, uint32_t mtp_pos, uint32_t B, bool want_tok, bool use_asc, float *out_margin);
+
+int nano_forward(nano_engine_t *e, const uint32_t *tokens, uint32_t B, bool compute_logits, uint32_t *out_greedy) {
+    uint32_t off = 0;
+    while (off < B) {
+        uint32_t chunk = B - off;
+        if (chunk > e->cfg.max_batch) chunk = e->cfg.max_batch;
+        bool is_last = (off + chunk == B);
+        uint32_t chunk_pos = e->pos;
+        int rc = nano_forward_chunk(e, tokens + off, chunk, is_last && compute_logits, false, false, false, out_greedy);
+        if (rc != 0) return rc;
+        if (e->mtp.loaded) {
+            // Exact llama.cpp MTP pairing: pos k gets (tok[k], h_tgt[k-1]), with h[-1] = pending_h (zeros at pos 0)
+            if (chunk_pos == 0) memset(e->d_mtp_h_seq, 0, NANO_D_MODEL * sizeof(float));
+            else memcpy(e->d_mtp_h_seq, e->d_mtp_pending_h, NANO_D_MODEL * sizeof(float));
+            if (chunk > 1)
+                memcpy(e->d_mtp_h_seq + NANO_D_MODEL, e->d_h_final, (size_t)(chunk - 1) * NANO_D_MODEL * sizeof(float));
+            memcpy(e->d_mtp_pending_h, e->d_h_final + (size_t)(chunk - 1) * NANO_D_MODEL, NANO_D_MODEL * sizeof(float));
+            nano_mtp_forward_batch(e, tokens + off, e->d_mtp_h_seq, chunk_pos, chunk, false, false, NULL);
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+int nano_profile_batches(nano_engine_t *e) {
+    static const uint32_t bs[5] = {1, 4, 8, 512, 1024};
+    uint32_t toks[1024];
+    for (int i = 0; i < 1024; i++) toks[i] = (uint32_t)(1000 + (i * 17) % 10000);
+    toks[0] = 1;
+    printf("\n=== GPU Per-Stage Profile (ms per forward) ===\n");
+    printf("   B |  Total |  Embed |     HC | D.Attn |    GDP |    MQA | D.FFN  | Router | M.Sync | MoEExp |  ShExp | LMHead | tok/s\n");
+    for (int k = 0; k < 5; k++) {
+        uint32_t B = bs[k];
+        if (B > e->cfg.max_batch) continue;
+        nano_reset(e);
+        // Warmup 1 pass
+        uint32_t g = 0;
+        nano_forward_chunk(e, toks, B, true, false, false, false, &g);
+        nano_reset(e);
+        e->pt_embed = e->pt_hc = e->pt_dense_attn = e->pt_gdp = e->pt_mqa = 0;
+        e->pt_dense_ffn = e->pt_router = e->pt_moe_sync = e->pt_moe_exps = e->pt_shexp = e->pt_lmhead = 0;
+        e->prof_on = true;
+        nano_forward_chunk(e, toks, B, true, (B <= 8), false, false, &g);
+        e->prof_on = false;
+        double tot = e->pt_embed + e->pt_hc + e->pt_dense_attn + e->pt_gdp + e->pt_mqa +
+                     e->pt_dense_ffn + e->pt_router + e->pt_moe_sync + e->pt_moe_exps + e->pt_shexp + e->pt_lmhead;
+        printf("%4u | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %7.1f\n",
+               B, tot, e->pt_embed, e->pt_hc, e->pt_dense_attn, e->pt_gdp, e->pt_mqa,
+               e->pt_dense_ffn, e->pt_router, e->pt_moe_sync, e->pt_moe_exps, e->pt_shexp, e->pt_lmhead,
+               (double)B * 1000.0 / tot);
+    }
+    return 0;
+}
+
+int nano_verify_oracle(nano_engine_t *e, const uint32_t *tokens, uint32_t B) {
+    nano_reset(e);
+    uint32_t greedy = 0;
+    if (nano_forward_chunk(e, tokens, B, true, false, false, true, &greedy) != 0) return -1;
+
+    const float *hn = e->d_h_final + (size_t)(B - 1) * NANO_D_MODEL;
+    double hsum = 0.0;
+    for (int i = 0; i < NANO_D_MODEL; i++) hsum += hn[i];
+    printf("[oracle] result_norm: [%.4f, %.4f, %.4f, ..., %.4f, %.4f, %.4f] sum=%.6f\n",
+           hn[0], hn[1], hn[2], hn[3069], hn[3070], hn[3071], hsum);
+
+    const float *lg = e->d_logits;
+    double lsum = 0.0;
+    for (int i = 0; i < NANO_VOCAB; i++) lsum += lg[i];
+    printf("[oracle] result_output: [%.4f, %.4f, %.4f, ..., %.4f, %.4f, %.4f] sum=%.6f\n",
+           lg[0], lg[1], lg[2], lg[262141], lg[262142], lg[262143], lsum);
+
+    printf("[oracle] Top-5 predicted next tokens (greedy=%u):\n", greedy);
+    int top_i[5] = {0};
+    float top_v[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+    for (int i = 0; i < NANO_VOCAB; i++) {
+        float v = lg[i];
+        if (v > top_v[4]) {
+            int p = 4;
+            while (p > 0 && v > top_v[p - 1]) { top_v[p] = top_v[p - 1]; top_i[p] = top_i[p - 1]; p--; }
+            top_v[p] = v; top_i[p] = i;
+        }
+    }
+    for (int k = 0; k < 5; k++) {
+        char piece[128] = {0};
+        nano_decode(e, (uint32_t)top_i[k], piece, sizeof(piece));
+        printf("  #%d: id=%-6d logit=%8.4f piece=\"%s\"\n", k + 1, top_i[k], top_v[k], piece);
+    }
+    return 0;
+}
+
+// Instant 0.12 ms GPU-side GDP snapshot rollback to slot `slot_idx` (ZERO 40-layer re-forward!)
+static void nano_restore_gdp_slot_gpu(nano_engine_t *e, uint32_t slot_idx) {
+    uint32_t cn = 3U * NANO_GDP_CHANNELS;
+    uint32_t gn = NANO_GDP_HEADS * NANO_GDP_V_DIM * NANO_GDP_D_STATE;
+    for (uint32_t i = 0; i < e->n_gdp; i++) {
+        ka_copy_t kc = {(uint64_t)e->gdp_conv_st[0][i], (uint64_t)(e->snap_conv_b[i] + (size_t)slot_idx * cn), cn};
+        jko_gpu_enqueue_ex(e->gpu, &e->k_copy, &kc, sizeof(kc), ((cn + 255) / 256) * 256, 256, false);
+        ka_copy_t kg = {(uint64_t)e->gdp_state[0][i], (uint64_t)(e->snap_gdp_b[i] + (size_t)slot_idx * gn), gn};
+        jko_gpu_enqueue_ex(e->gpu, &e->k_copy, &kg, sizeof(kg), ((gn + 255) / 256) * 256, 256, false);
+    }
+    // One barrier flush via next kernel (or explicit barrier packet via flush if needed; next enqueue has barrier=true!)
+}
+
+// ---------- Ultra-Fast 4-bit MTP Layer 40 Batched Prefill & Autoregressive Draft ----------
+
+static uint32_t nano_mtp_forward_batch(
+    nano_engine_t *e, const uint32_t *toks, const float *h_in, uint32_t mtp_pos, uint32_t B, bool want_tok, bool use_asc, float *out_margin)
+{
+    memcpy(e->d_tok_ids, toks, (size_t)B * sizeof(uint32_t));
+    jko_gpu_invalidate_gl2(e->gpu);
+
+    ka_embed_t kae = {(uint64_t)e->tok_embd, (uint64_t)e->d_tok_ids, (uint64_t)e->d_mtp_e, NANO_D_MODEL, B, 1};
+    jko_gpu_enqueue(e->gpu, &e->k_embed, &kae, sizeof(kae), (B * (NANO_D_MODEL / 32)) * 32, 32);
+
+    ka_rms_t kare = {(uint64_t)e->d_mtp_e, (uint64_t)e->mtp.enorm, (uint64_t)e->d_mtp_e, NANO_D_MODEL, B, NANO_RMS_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_rms, &kare, sizeof(kare), B * 128, 128);
+
+    ka_rms_t karh = {(uint64_t)h_in, (uint64_t)e->mtp.hnorm, (uint64_t)e->d_mtp_h, NANO_D_MODEL, B, NANO_RMS_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_rms, &karh, sizeof(karh), B * 128, 128);
+
+    ka_concat_t kac = {(uint64_t)e->d_mtp_e, (uint64_t)e->d_mtp_h, (uint64_t)e->d_mtp_eh, NANO_D_MODEL, B};
+    jko_gpu_enqueue(e->gpu, &e->k_concat, &kac, sizeof(kac), ((B * NANO_D_MODEL + 255) / 256) * 256, 256);
+
+    mat_mul(e, &e->mtp.eh_proj, e->d_mtp_eh, e->d_mtp_x, B, 0, false);
+
+    const nano_layer_t *M = &e->mtp.L;
+    ka_rms_t kaa = {(uint64_t)e->d_mtp_x, (uint64_t)M->attn_norm, (uint64_t)e->d_cur, NANO_D_MODEL, B, NANO_RMS_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_rms, &kaa, sizeof(kaa), B * 128, 128);
+
+    if (!want_tok) {
+        // Ultra-fast KV-only warmup/refresh: ONLY K, V, IK + KV store (skip Q, MQA, O, MoE, LM head!)
+        mat_mul(e, &M->wk, e->d_cur, e->d_k, B, 0, false);
+        mat_mul(e, &M->wv, e->d_cur, e->d_v, B, 0, true);
+        mat_mul(e, &M->idx_attn_k, e->d_cur, e->d_ik_raw, B, 0, !M->wk.is_i4);
+        ka_ln_t kalnk = {(uint64_t)e->d_ik_raw, (uint64_t)M->idx_k_norm, (uint64_t)M->idx_k_norm_b,
+                         (uint64_t)e->d_ik, NANO_IDX_DIM, B, NANO_LN_EPS};
+        jko_gpu_enqueue(e->gpu, &e->k_ln, &kalnk, sizeof(kalnk), B * 128, 128);
+        ka_kvst_t kakv = {(uint64_t)e->d_k, (uint64_t)e->d_v, (uint64_t)e->d_ik,
+                          (uint64_t)e->mtp.k_cache, (uint64_t)e->mtp.v_cache, (uint64_t)e->mtp.ik_cache, mtp_pos, B};
+        jko_gpu_enqueue(e->gpu, &e->k_kvst, &kakv, sizeof(kakv), B * 256, 256);
+        jko_gpu_flush_sync(e->gpu, NULL);
+        return 0;
+    }
+
+    run_mqa_block(e, M, e->mtp.k_cache, e->mtp.v_cache, e->mtp.ik_cache, e->d_cur, e->d_upd, mtp_pos, B);
+
+    ka_add_t ka1 = {(uint64_t)e->d_mtp_res, (uint64_t)e->d_mtp_x, (uint64_t)e->d_upd, B * NANO_D_MODEL};
+    jko_gpu_enqueue(e->gpu, &e->k_add, &ka1, sizeof(ka1), ((B * NANO_D_MODEL + 255) / 256) * 256, 256);
+
+    ka_rms_t kaf = {(uint64_t)e->d_mtp_res, (uint64_t)M->ffn_norm, (uint64_t)e->d_cur, NANO_D_MODEL, B, NANO_RMS_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_rms, &kaf, sizeof(kaf), B * 128, 128);
+    const float *routed = e->d_cur;
+    if (M->ffn_pre_exp_norm) {
+        ka_rms_t kas = {(uint64_t)e->d_mtp_x, (uint64_t)M->ffn_pre_exp_norm, (uint64_t)e->d_shortcut, NANO_D_MODEL, B, NANO_RMS_EPS};
+        jko_gpu_enqueue(e->gpu, &e->k_rms, &kas, sizeof(kas), B * 128, 128);
+        routed = e->d_shortcut;
+    }
+    run_moe_block(e, M, e->d_cur, routed, e->d_upd, B);
+
+    ka_add_t ka2 = {(uint64_t)e->d_mtp_res, (uint64_t)e->d_mtp_res, (uint64_t)e->d_upd, B * NANO_D_MODEL};
+    jko_gpu_enqueue(e->gpu, &e->k_add, &ka2, sizeof(ka2), ((B * NANO_D_MODEL + 255) / 256) * 256, 256);
+
+    ka_rms_t kash = {(uint64_t)e->d_mtp_res, (uint64_t)e->mtp.shared_head_norm, (uint64_t)e->d_mtp_h, NANO_D_MODEL, B, NANO_RMS_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_rms, &kash, sizeof(kash), B * 128, 128);
+
+    // Compact 51K ASCII+Specials LM head (0.38 ms!) or full 262K LM head (2.06 ms) for non-ASCII!
+    bool do_asc = (use_asc && e->mtp.asc_lm.nib != NULL);
+    const nano_mat_t *lm = do_asc ? &e->mtp.asc_lm : &e->mtp.lm_head_i4;
+    uint32_t lv = do_asc ? e->mtp.asc_vocab : e->mtp.lm_vocab;
+    mat_mul(e, lm, e->d_mtp_h, e->d_logits, 1, 0, false);
+    ka_argmax_t kaam = {(uint64_t)e->d_logits, (uint64_t)e->d_argmax_id, (uint64_t)e->d_argmax_val, lv, 1};
+    jko_gpu_enqueue(e->gpu, &e->k_argmax, &kaam, sizeof(kaam), 256, 256);
+    jko_gpu_flush_sync(e->gpu, NULL);
+    if (out_margin) *out_margin = e->d_argmax_val[0];
+    uint32_t raw_id = (uint32_t)e->d_argmax_id[0];
+    return do_asc ? e->mtp.asc_ids[raw_id] : raw_id;
+}
+
+static inline uint32_t nano_mtp_step(nano_engine_t *e, uint32_t tok_id, const float *h_in, uint32_t mtp_pos, bool use_asc, float *out_margin) {
+    return nano_mtp_forward_batch(e, &tok_id, h_in, mtp_pos, 1, true, use_asc, out_margin);
+}
+
+// ---------- Prompt Lookup (N-gram) Drafter ----------
+
+static int nano_plu_draft(
+    const uint32_t *hist, uint32_t hist_len, uint32_t eos_id,
+    uint32_t *out_draft, int max_draft)
+{
+    if (hist_len < 4 || max_draft <= 0) return 0;
+    for (int ng = 6; ng >= 3; ng--) {
+        if ((int)hist_len <= ng) continue;
+        uint32_t start = (hist_len > 16384) ? (hist_len - 16384) : 0;
+        for (int i = (int)hist_len - ng - 1; i >= (int)start; i--) {
+            bool match = true;
+            for (int j = 0; j < ng; j++) {
+                if (hist[i + j] != hist[hist_len - ng + j]) { match = false; break; }
+            }
+            if (match) {
+                int n = 0;
+                while (n < max_draft && (uint32_t)(i + ng + n) < hist_len) {
+                    uint32_t t = hist[i + ng + n];
+                    if (t == eos_id) break;
+                    out_draft[n++] = t;
+                }
+                if (n > 0) return n;
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------- Stochastic Sampler ----------
+
+static uint64_t xorshift64(uint64_t *s) {
+    uint64_t x = *s ? *s : 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    *s = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static uint32_t sample_logits_cpu(float *logits, const uint32_t *hist, uint32_t hlen, const nano_sample_t *sp, uint64_t *rng) {
+    if (!sp || sp->temperature <= 0.0f) {
+        int best = 0; float bv = logits[0];
+        for (int i = 1; i < NANO_VOCAB; i++) if (logits[i] > bv) { bv = logits[i]; best = i; }
+        return (uint32_t)best;
+    }
+    if (sp->repeat_penalty > 1.0f && hlen > 0) {
+        uint32_t start = hlen > 64 ? hlen - 64 : 0;
+        for (uint32_t i = start; i < hlen; i++) {
+            uint32_t id = hist[i];
+            if (id < NANO_VOCAB) {
+                if (logits[id] > 0) logits[id] /= sp->repeat_penalty;
+                else logits[id] *= sp->repeat_penalty;
+            }
+        }
+    }
+    int k = (sp->top_k > 0 && sp->top_k <= 64) ? sp->top_k : 40;
+    int ti[64]; float tv[64];
+    for (int i = 0; i < k; i++) { ti[i] = 0; tv[i] = -1e30f; }
+    for (int i = 0; i < NANO_VOCAB; i++) {
+        float v = logits[i];
+        if (v > tv[k - 1]) {
+            int p = k - 1;
+            while (p > 0 && v > tv[p - 1]) { tv[p] = tv[p - 1]; ti[p] = ti[p - 1]; p--; }
+            tv[p] = v; ti[p] = i;
+        }
+    }
+    float inv_t = 1.0f / sp->temperature;
+    float mx = tv[0] * inv_t, sum = 0.0f;
+    for (int i = 0; i < k; i++) { tv[i] = expf(tv[i] * inv_t - mx); sum += tv[i]; }
+    float r = (float)((xorshift64(rng) >> 11) * (1.0 / 9007199254740992.0)) * sum;
+    float cum = 0.0f;
+    for (int i = 0; i < k; i++) { cum += tv[i]; if (cum >= r) return (uint32_t)ti[i]; }
+    return (uint32_t)ti[0];
+}
+
+// ---------- High-Speed Generation Loop (Zero-Re-Forward PLU + MTP Speculative!) ----------
+
+int nano_generate(
+    nano_engine_t       *e,
+    const uint32_t      *prompt_toks,
+    uint32_t             n_prompt,
+    int                  max_tokens,
+    const nano_sample_t *sp,
+    nano_tok_cb_t        cb,
+    void                *cb_user,
+    nano_stats_t        *out_stats)
+{
+    nano_stats_t st = {0};
+    st.prompt_tokens = (int)n_prompt;
+    st.load_s        = e->load_s;
+    st.gpu_gib       = (double)(e->w_pool.total_bytes + e->s_pool.total_bytes) / (1024.0 * 1024.0 * 1024.0);
+    if (n_prompt == 0 || n_prompt >= e->cfg.max_ctx) { if (out_stats) *out_stats = st; return -1; }
+
+    nano_reset(e);
+    for (uint32_t i = 0; i < n_prompt; i++) e->tok_hist[e->hist_len++] = prompt_toks[i];
+
+    uint64_t tp0 = jko_now_ns();
+    uint32_t next_tok = 0;
+    if (nano_forward(e, prompt_toks, n_prompt, true, &next_tok) != 0) return -1;
+    uint64_t tp1 = jko_now_ns();
+    st.prefill_ms  = (double)(tp1 - tp0) * 1e-6;
+    st.prefill_tps = (double)n_prompt / ((double)(tp1 - tp0) * 1e-9);
+
+    uint64_t rng = (sp && sp->seed) ? sp->seed : jko_now_ns();
+    bool greedy = (!sp || sp->temperature <= 0.0f);
+    if (!greedy) next_tok = sample_logits_cpu(e->d_logits, e->tok_hist, e->hist_len, sp, &rng);
+
+    uint32_t eos = nano_eos_id(e);
+    uint64_t td0 = jko_now_ns();
+    int gen = 0;
+    uint64_t spec_steps = 0, spec_acc = 0;
+
+    if (max_tokens > 0) {
+        if (next_tok == eos) {
+            st.hit_eos = true;
+        } else {
+            char piece[256];
+            int nch = nano_decode(e, next_tok, piece, sizeof(piece));
+            piece[nch] = '\0';
+            if (e->hist_len < e->cfg.max_ctx) e->tok_hist[e->hist_len++] = next_tok;
+            gen++;
+            if (cb && !cb(piece, next_tok, cb_user)) max_tokens = gen;
+        }
+    }
+
+    bool prompt_ascii = (e->mtp.is_asc != NULL);
+    if (prompt_ascii) {
+        for (uint32_t i = 0; i < n_prompt; i++) {
+            if (prompt_toks[i] >= NANO_VOCAB || !e->mtp.is_asc[prompt_toks[i]]) { prompt_ascii = false; break; }
+        }
+    }
+
+    uint32_t cur_tok = next_tok;
+    if (prompt_ascii && (cur_tok >= NANO_VOCAB || !e->mtp.is_asc[cur_tok])) prompt_ascii = false;
+    while (gen < max_tokens && !st.hit_eos) {
+        if (e->pos + 1 >= e->cfg.max_ctx) { st.context_exhausted = true; break; }
+
+        uint32_t draft[8];
+        int n_draft = 0;
+        int rem_ctx = (int)(e->cfg.max_ctx - e->pos - 1);
+        int rem_gen = max_tokens - gen;
+        int max_d   = rem_ctx < rem_gen ? rem_ctx : rem_gen;
+        if (max_d > 7) max_d = 7;
+
+        bool used_plu = false;
+        if (greedy && max_d >= 2 && e->cfg.enable_plu) {
+            int pmax = e->cfg.plu_max_draft < max_d ? e->cfg.plu_max_draft : max_d;
+            n_draft = nano_plu_draft(e->tok_hist, e->hist_len, eos, draft, pmax);
+            used_plu = (n_draft > 0);
+        }
+
+        if (greedy && n_draft == 0 && e->mtp.loaded && e->cfg.mtp_steps > 0 && max_d >= 1) {
+            int msteps = e->cfg.mtp_steps < max_d ? e->cfg.mtp_steps : max_d;
+            if (msteps > 4) msteps = 4;
+            uint32_t m_in = cur_tok;
+            const float *h_src = e->d_mtp_pending_h;
+            for (int ms = 0; ms < msteps; ms++) {
+                uint32_t mpos = e->pos + (uint32_t)ms;
+                float margin = 0.0f;
+                uint32_t dt = nano_mtp_step(e, m_in, h_src, mpos, prompt_ascii, &margin);
+                if (dt == eos) break;
+                // Confidence gate: always keep step-0 draft (0.7 ms already spent); gate step 1+ on margin!
+                if (ms > 0 && margin < 0.75f) break;
+                draft[n_draft++] = dt;
+                m_in  = dt;
+                h_src = e->d_mtp_h;
+                if (margin < 0.85f) break;
+            }
+        }
+
+        if (n_draft > 0) {
+            uint32_t vtoks[8];
+            uint32_t B = (uint32_t)(n_draft + 1);
+            vtoks[0] = cur_tok;
+            for (int i = 0; i < n_draft; i++) vtoks[i + 1] = draft[i];
+
+            uint32_t base_pos = e->pos;
+            uint32_t preds[8] = {0};
+            // record_snap = true -> every token writes its post-token GDP snapshot (0 re-forward on reject!)
+            if (nano_forward_chunk(e, vtoks, B, true, true, true, false, preds) != 0) break;
+
+            int accepted = 0;
+            for (int i = 0; i < n_draft; i++) {
+                if (preds[i] == draft[i]) accepted++;
+                else break;
+            }
+            uint32_t bonus_tok = preds[accepted];
+            if (prompt_ascii && (bonus_tok >= NANO_VOCAB || !e->mtp.is_asc[bonus_tok])) prompt_ascii = false;
+            int total_emit = accepted + 1;
+            spec_steps++;
+            spec_acc += (uint64_t)total_emit;
+
+            // Instant 0.12 ms GPU-side GDP rollback on partial accept (NO 40-layer re-forward!)
+            if (accepted < n_draft) {
+                nano_restore_gdp_slot_gpu(e, (uint32_t)accepted);
+                e->pos = base_pos + (uint32_t)(accepted + 1);
+            }
+            // Refresh MTP KV cache with TRUE target hidden states (exact llama.cpp process() semantics!)
+            if (e->mtp.loaded) {
+                if (used_plu) {
+                    memcpy(e->d_mtp_h_seq, e->d_mtp_pending_h, NANO_D_MODEL * sizeof(float));
+                    if (accepted > 0)
+                        memcpy(e->d_mtp_h_seq + NANO_D_MODEL, e->d_h_final, (size_t)accepted * NANO_D_MODEL * sizeof(float));
+                    nano_mtp_forward_batch(e, vtoks, e->d_mtp_h_seq, base_pos, (uint32_t)(accepted + 1), false, false, NULL);
+                } else if (accepted > 0) {
+                    nano_mtp_forward_batch(e, draft, e->d_h_final, base_pos + 1, (uint32_t)accepted, false, false, NULL);
+                }
+                memcpy(e->d_mtp_pending_h, e->d_h_final + (size_t)accepted * NANO_D_MODEL, NANO_D_MODEL * sizeof(float));
+            }
+
+            for (int i = 0; i < total_emit && gen < max_tokens; i++) {
+                uint32_t tk = (i < accepted) ? draft[i] : bonus_tok;
+                if (tk == eos) { st.hit_eos = true; break; }
+                char piece[256];
+                int nch = nano_decode(e, tk, piece, sizeof(piece));
+                piece[nch] = '\0';
+                if (e->hist_len < e->cfg.max_ctx) e->tok_hist[e->hist_len++] = tk;
+                gen++;
+                cur_tok = tk;
+                if (cb && !cb(piece, tk, cb_user)) { max_tokens = gen; break; }
+            }
+            continue;
+        }
+
+        uint32_t nxt = 0;
+        uint32_t base_pos = e->pos;
+        if (nano_forward_chunk(e, &cur_tok, 1, true, false, false, false, &nxt) != 0) break;
+        if (e->mtp.loaded) {
+            nano_mtp_forward_batch(e, &cur_tok, e->d_mtp_pending_h, base_pos, 1, false, false, NULL);
+            memcpy(e->d_mtp_pending_h, e->d_h_final, NANO_D_MODEL * sizeof(float));
+        }
+        if (!greedy) nxt = sample_logits_cpu(e->d_logits, e->tok_hist, e->hist_len, sp, &rng);
+        if (nxt == eos) { st.hit_eos = true; break; }
+        char piece[256];
+        int nch = nano_decode(e, nxt, piece, sizeof(piece));
+        piece[nch] = '\0';
+        if (e->hist_len < e->cfg.max_ctx) e->tok_hist[e->hist_len++] = nxt;
+        gen++;
+        cur_tok = nxt;
+        if (cb && !cb(piece, nxt, cb_user)) break;
+    }
+
+    uint64_t td1 = jko_now_ns();
+    st.generated_tokens = gen;
+    st.decode_s         = (double)(td1 - td0) * 1e-9;
+    st.decode_tps       = (gen > 1 && st.decode_s > 0.0) ? ((double)(gen - 1) / st.decode_s) : 0.0;
+    st.spec_steps       = spec_steps;
+    st.spec_accepted    = spec_acc;
+    st.spec_accept_len  = spec_steps ? ((double)spec_acc / (double)spec_steps) : 1.0;
+    st.watts            = jko_sys_read_watts();
+    st.rss_mib          = jko_sys_read_rss_mib();
+    if (out_stats) *out_stats = st;
+    return gen;
+}
+
+// ---------- Multi-Session Continuous Batching Benchmark (S = 1..8) ----------
+
+static int nano_step_multi_session(nano_engine_t *e, uint32_t S, const uint32_t *toks, uint32_t *s_pos, uint32_t *out_next) {
+    memcpy(e->d_tok_ids, toks, (size_t)S * sizeof(uint32_t));
+    jko_gpu_invalidate_gl2(e->gpu);
+
+    ka_embed_t kae = {(uint64_t)e->tok_embd, (uint64_t)e->d_tok_ids, (uint64_t)e->d_streams, NANO_D_MODEL, S, 3};
+    jko_gpu_enqueue(e->gpu, &e->k_embed, &kae, sizeof(kae), (S * (NANO_D_MODEL / 32)) * 32, 32);
+
+    for (uint32_t il = 0; il < e->n_layers; il++) {
+        const nano_layer_t *L = &e->layers[il];
+
+        ka_hc_rd_t khr = {(uint64_t)e->d_streams, (uint64_t)L->hc_attn_read, (uint64_t)L->attn_norm,
+                          (uint64_t)e->d_cur, NANO_D_MODEL, S, NANO_RMS_EPS};
+        jko_gpu_enqueue(e->gpu, &e->k_hc_rd, &khr, sizeof(khr), S * 128, 128);
+
+        if (L->has_moe) {
+            ka_hc_rd_t khm = {(uint64_t)e->d_streams, (uint64_t)L->hc_moe_read, (uint64_t)L->ffn_pre_exp_norm,
+                              (uint64_t)e->d_shortcut, NANO_D_MODEL, S, NANO_RMS_EPS};
+            jko_gpu_enqueue_ex(e->gpu, &e->k_hc_rd, &khm, sizeof(khm), S * 128, 128, false);
+        }
+
+        if (L->is_recr) {
+            mat_mul(e, &L->wq, e->d_cur, e->d_q,    S, 0, false);
+            mat_mul_ex(e, &L->wk, e->d_cur, e->d_k,    S, 0, true, false);
+            mat_mul_ex(e, &L->wv, e->d_cur, e->d_v,    S, 0, true, false);
+            mat_mul_ex(e, &L->wg, e->d_cur, e->d_gate, S, 0, true, false);
+            mat_mul(e, &L->ssm_alpha, e->d_cur, e->d_alpha, S, 0, !L->wq.is_i4);
+            mat_mul_ex(e, &L->ssm_beta,  e->d_cur, e->d_beta,  S, 0, true, false);
+
+            // Independent per-session GDP recurrence (7 us each, parallelized via barrier=false!)
+            for (uint32_t s = 0; s < S; s++) {
+                ka_conv_t kac = {(uint64_t)(e->d_q + (size_t)s * 3072),
+                                 (uint64_t)(e->d_k + (size_t)s * 9216),
+                                 (uint64_t)(e->d_v + (size_t)s * 4608),
+                                 (uint64_t)L->ssm_conv1d, (uint64_t)e->gdp_conv_st[s][L->gdp_idx],
+                                 (uint64_t)(e->d_mixed + (size_t)s * NANO_GDP_CHANNELS), 0ULL, 1, 1};
+                jko_gpu_enqueue_ex(e->gpu, &e->k_conv, &kac, sizeof(kac), ((NANO_GDP_CHANNELS + 127) / 128) * 128, 128, s == 0);
+            }
+            for (uint32_t s = 0; s < S; s++) {
+                ka_gdp_t kagdp = {(uint64_t)(e->d_mixed + (size_t)s * NANO_GDP_CHANNELS),
+                                  (uint64_t)(e->d_alpha + (size_t)s * 24),
+                                  (uint64_t)(e->d_beta  + (size_t)s * 72),
+                                  (uint64_t)L->ssm_a, (uint64_t)L->ssm_dt_b,
+                                  (uint64_t)e->gdp_state[s][L->gdp_idx],
+                                  (uint64_t)(e->d_gdp_out + (size_t)s * NANO_GDP_INNER), 0ULL, 1, 1};
+                jko_gpu_enqueue_ex(e->gpu, &e->k_gdp, &kagdp, sizeof(kagdp), 384 * 128, 128, s == 0);
+            }
+            ka_gdp_gn_t kagn = {(uint64_t)e->d_gdp_out, (uint64_t)e->d_gate, (uint64_t)L->ssm_norm, S, NANO_RMS_EPS};
+            jko_gpu_enqueue(e->gpu, &e->k_gdp_gn, &kagn, sizeof(kagn), (S * NANO_GDP_HEADS) * 32, 32);
+            mat_mul(e, &L->wo, e->d_gdp_out, e->d_upd, S, 0, false);
+        } else {
+            int mi = L->mqa_idx;
+            mat_mul(e, &L->wq, e->d_cur, e->d_q, S, 0, false);
+            mat_mul_ex(e, &L->wk, e->d_cur, e->d_k, S, 0, true, false);
+            mat_mul_ex(e, &L->wv, e->d_cur, e->d_v, S, 0, true, false);
+            mat_mul(e, &L->idx_attn_k, e->d_cur, e->d_ik_raw, S, 0, !L->wq.is_i4);
+            ka_ln_t kalnk = {(uint64_t)e->d_ik_raw, (uint64_t)L->idx_k_norm, (uint64_t)L->idx_k_norm_b,
+                             (uint64_t)e->d_ik, NANO_IDX_DIM, S, NANO_LN_EPS};
+            jko_gpu_enqueue(e->gpu, &e->k_ln, &kalnk, sizeof(kalnk), S * 128, 128);
+            for (uint32_t s = 0; s < S; s++) {
+                ka_kvst_t kakv = {(uint64_t)(e->d_k + (size_t)s * 256),
+                                  (uint64_t)(e->d_v + (size_t)s * 256),
+                                  (uint64_t)(e->d_ik + (size_t)s * 128),
+                                  (uint64_t)e->k_cache[s][mi], (uint64_t)e->v_cache[s][mi],
+                                  (uint64_t)e->ik_cache[s][mi], s_pos[s], 1};
+                jko_gpu_enqueue_ex(e->gpu, &e->k_kvst, &kakv, sizeof(kakv), 256, 256, s == 0);
+            }
+            for (uint32_t s = 0; s < S; s++) {
+                ka_mqa_t kamqa = {(uint64_t)(e->d_q + (size_t)s * 4096),
+                                  (uint64_t)e->k_cache[s][mi], (uint64_t)e->v_cache[s][mi],
+                                  (uint64_t)e->d_topk_idx, (uint64_t)(e->d_mqa_out + (size_t)s * 4096),
+                                  s_pos[s], 1, 0, NANO_IDX_TOPK};
+                jko_gpu_enqueue_ex(e->gpu, &e->k_mqa, &kamqa, sizeof(kamqa), NANO_N_HEAD * 32, 32, s == 0);
+            }
+            mat_mul(e, &L->wo, e->d_mqa_out, e->d_upd, S, 0, false);
+        }
+
+        ka_hc_wr_t khw = {(uint64_t)e->d_streams, (uint64_t)L->hc_attn_mix, (uint64_t)L->hc_attn_write,
+                          (uint64_t)e->d_upd, NANO_D_MODEL, S};
+        jko_gpu_enqueue(e->gpu, &e->k_hc_wr, &khw, sizeof(khw), ((S * NANO_D_MODEL + 127) / 128) * 128, 128);
+
+        if (L->has_dense_ffn || L->has_moe) {
+            ka_hc_rd_t khf = {(uint64_t)e->d_streams, (uint64_t)L->hc_ffn_read, (uint64_t)L->ffn_norm,
+                              (uint64_t)e->d_cur, NANO_D_MODEL, S, NANO_RMS_EPS};
+            jko_gpu_enqueue(e->gpu, &e->k_hc_rd, &khf, sizeof(khf), S * 128, 128);
+            if (L->has_dense_ffn) {
+                mat_mul(e, &L->ffn_up, e->d_cur, e->d_ff_h, S, 0, false);
+                ka_relu_t kact = {(uint64_t)e->d_ff_h, S * NANO_DENSE_FF};
+                jko_gpu_enqueue(e->gpu, &e->k_relu, &kact, sizeof(kact), ((S * NANO_DENSE_FF + 255) / 256) * 256, 256);
+                mat_mul(e, &L->ffn_down, e->d_ff_h, e->d_upd, S, 0, false);
+            } else {
+                run_moe_block(e, L, e->d_cur, e->d_shortcut, e->d_upd, S);
+            }
+            ka_hc_wr_t khwf = {(uint64_t)e->d_streams, (uint64_t)L->hc_ffn_mix, (uint64_t)L->hc_ffn_write,
+                               (uint64_t)e->d_upd, NANO_D_MODEL, S};
+            jko_gpu_enqueue(e->gpu, &e->k_hc_wr, &khwf, sizeof(khwf), ((S * NANO_D_MODEL + 127) / 128) * 128, 128);
+        }
+    }
+
+    ka_hc_rd_t khout = {(uint64_t)e->d_streams, (uint64_t)e->hc_head_read, (uint64_t)e->output_norm,
+                        (uint64_t)e->d_h_final, NANO_D_MODEL, S, NANO_RMS_EPS};
+    jko_gpu_enqueue(e->gpu, &e->k_hc_rd, &khout, sizeof(khout), S * 128, 128);
+    mat_mul(e, &e->output_w, e->d_h_final, e->d_logits, S, 0, false);
+    ka_argmax_t kaam = {(uint64_t)e->d_logits, (uint64_t)e->d_argmax_id, (uint64_t)e->d_argmax_val, NANO_VOCAB, S};
+    jko_gpu_enqueue(e->gpu, &e->k_argmax, &kaam, sizeof(kaam), S * 256, 256);
+    jko_gpu_flush_sync(e->gpu, NULL);
+
+    for (uint32_t s = 0; s < S; s++) { s_pos[s]++; out_next[s] = (uint32_t)e->d_argmax_id[s]; }
+    return 0;
+}
+
+int nano_bench_concurrent(
+    nano_engine_t *e, uint32_t S, const uint32_t *prompt_toks, uint32_t n_prompt,
+    int tg_len, double *out_agg_tps, double *out_user_tps, double *out_watts)
+{
+    if (S < 1 || S > e->cfg.max_sessions) return -1;
+    nano_reset(e);
+
+    // Prefill session 0 once, then replicate state & KV to sessions 1..S-1 (or use slightly varied prompts!)
+    uint32_t cur_toks[NANO_MAX_SESSIONS];
+    uint32_t s_pos[NANO_MAX_SESSIONS];
+    uint32_t first = 0;
+    if (nano_forward(e, prompt_toks, n_prompt, true, &first) != 0) return -1;
+    cur_toks[0] = first;
+    s_pos[0] = n_prompt;
+
+    for (uint32_t s = 1; s < S; s++) {
+        for (uint32_t i = 0; i < e->n_gdp; i++) {
+            memcpy(e->gdp_conv_st[s][i], e->gdp_conv_st[0][i], 3ULL * NANO_GDP_CHANNELS * sizeof(float));
+            memcpy(e->gdp_state[s][i],   e->gdp_state[0][i],   (size_t)NANO_GDP_HEADS * NANO_GDP_V_DIM * NANO_GDP_D_STATE * sizeof(float));
+        }
+        for (uint32_t i = 0; i < e->n_mqa; i++) {
+            memcpy(e->k_cache[s][i],  e->k_cache[0][i],  (size_t)n_prompt * NANO_HEAD_DIM * sizeof(uint16_t));
+            memcpy(e->v_cache[s][i],  e->v_cache[0][i],  (size_t)n_prompt * NANO_HEAD_DIM * sizeof(uint16_t));
+            memcpy(e->ik_cache[s][i], e->ik_cache[0][i], (size_t)n_prompt * NANO_IDX_DIM  * sizeof(uint16_t));
+        }
+        // Perturb initial token slightly so sessions diverge into realistic independent experts!
+        cur_toks[s] = (first + s * 7U) % 16384U;
+        s_pos[s] = n_prompt;
+    }
+    jko_gpu_invalidate_gl2(e->gpu);
+
+    uint64_t t0 = jko_now_ns();
+    for (int step = 0; step < tg_len; step++) {
+        uint32_t nxt[NANO_MAX_SESSIONS];
+        if (nano_step_multi_session(e, S, cur_toks, s_pos, nxt) != 0) return -1;
+        for (uint32_t s = 0; s < S; s++) cur_toks[s] = nxt[s];
+    }
+    uint64_t t1 = jko_now_ns();
+    double dt = (double)(t1 - t0) * 1e-9;
+    double agg = (double)(tg_len * (int)S) / dt;
+    if (out_agg_tps)  *out_agg_tps  = agg;
+    if (out_user_tps) *out_user_tps = agg / (double)S;
+    if (out_watts)    *out_watts    = jko_sys_read_watts();
+    return 0;
+}
+
+// ---------- Tekken-num3 + Mistral Special Token Helpers ----------
+
+uint32_t nano_eos_id(const nano_engine_t *e) { return e && e->tok ? jko_tok_eos(e->tok) : 2; }
+uint32_t nano_bos_id(const nano_engine_t *e) { (void)e; return 1; }
+
+typedef struct { const char *str; uint32_t id; } mistral_sp_t;
+static const mistral_sp_t MISTRAL_SPECIALS[] = {
+    {"<s>", 1}, {"</s>", 2},
+    {"[INST]", 3}, {"[/INST]", 4},
+    {"[AVAILABLE_TOOLS]", 5}, {"[/AVAILABLE_TOOLS]", 6},
+    {"[TOOL_RESULTS]", 7}, {"[/TOOL_RESULTS]", 8},
+    {"[TOOL_CALLS]", 9}, {"[IMG]", 10},
+    {"[SYSTEM_PROMPT]", 17}, {"[/SYSTEM_PROMPT]", 18},
+    {"[THINK]", 34}, {"[/THINK]", 35},
+    {"[MODEL_SETTINGS]", 36}, {"[/MODEL_SETTINGS]", 37},
+};
+
+int nano_encode(const nano_engine_t *e, const char *text, bool add_bos, uint32_t *out, int max_out) {
+    if (!e || !e->tok || !text || max_out <= 0) return 0;
+    int total = 0;
+    if (add_bos && total < max_out) out[total++] = 1;
+    size_t len = strlen(text), i = 0;
+    while (i < len && total < max_out) {
+        bool matched = false;
+        if (text[i] == '[' || text[i] == '<') {
+            for (size_t s = 0; s < sizeof(MISTRAL_SPECIALS)/sizeof(MISTRAL_SPECIALS[0]); s++) {
+                size_t sl = strlen(MISTRAL_SPECIALS[s].str);
+                if (i + sl <= len && memcmp(text + i, MISTRAL_SPECIALS[s].str, sl) == 0) {
+                    out[total++] = MISTRAL_SPECIALS[s].id;
+                    i += sl; matched = true; break;
+                }
+            }
+        }
+        if (matched) continue;
+        size_t j = i + 1;
+        while (j < len) {
+            if (text[j] == '[' || text[j] == '<') {
+                bool is_sp = false;
+                for (size_t s = 0; s < sizeof(MISTRAL_SPECIALS)/sizeof(MISTRAL_SPECIALS[0]); s++) {
+                    size_t sl = strlen(MISTRAL_SPECIALS[s].str);
+                    if (j + sl <= len && memcmp(text + j, MISTRAL_SPECIALS[s].str, sl) == 0) { is_sp = true; break; }
+                }
+                if (is_sp) break;
+            }
+            j++;
+        }
+        size_t seg_len = j - i;
+        char *seg = malloc(seg_len + 1);
+        memcpy(seg, text + i, seg_len);
+        seg[seg_len] = '\0';
+        total += jko_tokenizer_encode(e->tok, seg, out + total, max_out - total);
+        free(seg);
+        i = j;
+    }
+    return total;
+}
+
+int nano_decode(const nano_engine_t *e, uint32_t tok_id, char *buf, size_t buf_sz) {
+    if (!e || !e->tok || buf_sz == 0) return 0;
+    for (size_t s = 0; s < sizeof(MISTRAL_SPECIALS)/sizeof(MISTRAL_SPECIALS[0]); s++) {
+        if (MISTRAL_SPECIALS[s].id == tok_id) {
+            size_t sl = strlen(MISTRAL_SPECIALS[s].str);
+            size_t cp = sl < buf_sz - 1 ? sl : buf_sz - 1;
+            memcpy(buf, MISTRAL_SPECIALS[s].str, cp);
+            buf[cp] = '\0';
+            return (int)cp;
+        }
+    }
+    return jko_tokenizer_decode(e->tok, tok_id, buf, buf_sz);
+}

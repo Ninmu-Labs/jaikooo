@@ -8,7 +8,7 @@
 
 Run a 763B model on an AMD Strix Halo mini PC. Connect a second one with a single USB4 cable and DeepSeek-V4.1-Flash reaches **87.4 tokens per second** on our C23 refactoring benchmark.
 
-`jaikooo` runs Qwen4-35B-A3B and Inkling 2 Mini. `jaikooo-braid` runs DeepSeek-V4.1-Flash across one or two machines. Inference runs natively on Linux in C23 with hand-tuned `gfx1151` GPU kernels over AMD's HSA runtime. No Docker or PyTorch required.
+`jaikooo` runs Qwen4-35B-A3B and Inkling 2 Mini. `jaikooo-braid` runs DeepSeek-V4.1-Flash across one or two machines. `jaikooo-nano` runs Mistral 5 Nano (NemoChonk-95B-A7B-Preview-MXFP4) in a standalone 111 KiB binary. Inference runs natively on Linux in C23 with hand-tuned `gfx1151` GPU kernels over AMD's HSA runtime. No Docker or PyTorch required.
 
 Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
@@ -23,7 +23,7 @@ Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
 ## Highlights
 
-- **Compact Linux binaries:** The `jaikooo` executable is 359 KiB (`libjaikooo.so` is 290.5 KiB) and `jaikooo-braid` is 479 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
+- **Compact Linux binaries:** `jaikooo` is 359 KiB (`libjaikooo.so` is 290.5 KiB), `jaikooo-braid` is 480 KiB, and `jaikooo-nano` is 111 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
 - **Two-machine 763B MoE over one cable:** `jaikooo-braid` runs DeepSeek-V4.1-Flash-1214 directly from stock GGUFs at 37.0 tok/s on one Strix Halo, or 47.3–87.4 tok/s decode and 928.8–952.3 pp/s prefill across two machines over a single 80 Gbps USB4 cable on a stock Linux kernel, with 4-slot continuous batching.
 - **Higher precision and efficiency on single-node models:** On Qwen4-35B-A3B, `jaikooo` preserves lossless Q8_0 dense weights, passes executable coding tests where lower-precision `UD-Q4_K_XL` fails, and returns the first warm token sooner at lower power than `gufo`. On Inkling 2 Mini, `jaikooo` uses 235 MiB of host RAM and completes our 10-turn agentic suite 1.38× faster.
 - **4 GiB BIOS VRAM reservation:** A 4 GiB BIOS carve-out lets the GPU use up to 115.5 GiB of shared GTT memory on 128 GB machines, fitting up to 1M context (`--kv-q4`) in 23.66 GiB UMA with zero KV spill.
@@ -47,7 +47,7 @@ Python and `llvm-libs` are used at build time to assemble `.hsaco` kernels, and 
 git clone https://github.com/Ninmu-Labs/jaikooo.git
 cd jaikooo
 
-make all lib braid
+make all lib braid nano
 make verify
 make install PREFIX=$HOME/.local
 
@@ -124,7 +124,34 @@ jaikooo-braid serve ~/models/deepseek-v4.1-flash-1214 \
 
 </details>
 
+### 4. Run Mistral 5 Nano (95B MoE) with `jaikooo-nano`
+
+`jaikooo-nano` is a standalone **111 KiB** binary with 34 zero-spill `gfx1151` Wave32 kernels covering Mistral 5 Nano's 3-stream Wide Residual (mHC), 32 Gated Delta Product (`num_householder=3`) layers, 8 Sparse Lightning Indexer attention layers, 28 512-expert MXFP4 MoE layers, built-in 3-token MTP + PLU speculative decoding, and an OpenAI-compatible HTTP/SSE server.
+
+```bash
+# Run the full benchmark suite (--trunk i4-all for max speed, or --trunk q8 for lossless 8-bit trunk)
+jaikooo-nano suite -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --mtp ~/models/mistral5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --trunk i4-all --long
+
+# Start the OpenAI-compatible HTTP/SSE server
+jaikooo-nano serve -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --mtp ~/models/mistral5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --trunk i4-all --port 11436 --ctx 32768
+```
+
 ## Benchmarks
+
+### Mistral 5 Nano (NemoChonk-95B-A7B-Preview-MXFP4)
+
+Measured on a single AMD Strix Halo (`gfx1151`, 128 GB unified RAM, `temperature=0`, realistic diverged multi-user prompts for `S=4`/`S=8`):
+
+| Mode | Binary Size | Raw S=1 (No Spec) | S=1 Prose / Code / Table / Edit (MTP+PLU) | Prefill `pp512` / `3.2k` / `30.6k` | Concurrent `S=4` / `S=8` | Efficiency (`tok/J`) |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: |
+| **`jaikooo-nano` (`--trunk i4-all`)** | **110.7 KiB** | **44.72 tok/s** | **53.09** / **62.68** / **68.36** / **74.43 tok/s** | **888.6** / **907.1** / **708.6 pp/s** | **104.33** / **133.84 tok/s** | **0.57** (S=1) / **1.48** (S=8) |
+| **`jaikooo-nano` (`--trunk q8`, lossless)** | **110.7 KiB** | 30.94 tok/s | 41.56 / 48.30 / 59.78 / 65.90 tok/s | 670.7 / 672.7 / 556.7 pp/s | 86.39 / 125.07 tok/s | 0.41 (S=1) / 1.13 (S=8) |
+
+Lossless `--trunk q8` matches `llama.cpp` Top-5 oracle logits and passes exact 64-token greedy hash equivalence (`spec_off == spec_on`).
 
 ### DeepSeek-V4.1-Flash-1214 (763B MoE)
 
@@ -246,7 +273,7 @@ Full integration details live in [`packaging/omarchy/README.md`](packaging/omarc
 
 | Subsystem | Strix Halo Hardware | Role in `jaikooo` |
 | :--- | :--- | :--- |
-| **GPU (`gfx1151`)** | RDNA 3.5, 40 CUs, Wave32, `v_dot4`, `v_wmma` | 318 zero-spill AMDGCN kernels (INT8/FP16 WMMA, FlashAttention-2, Flash-MLA, GDN, MoE, GPU drafters) |
+| **GPU (`gfx1151`)** | RDNA 3.5, 40 CUs, Wave32, `v_dot4`, `v_wmma` | 352 zero-spill AMDGCN kernels (INT8/FP16 WMMA, FlashAttention-2, Flash-MLA, GDN/GDP, MXFP4 MoE, GPU drafters) |
 | **CPU (`znver5`)** | Zen 5, 16C/32T, 64 MB L3, AVX-512 | `< 5 µs` KFD AQL doorbell dispatch, async 16-thread AVX-512 PLE gather, BPE tokenizer, CoW Radix KV manager |
 | **Memory (UMA)** | 128 GB 256-bit LPDDR5X-8000 (217.4 GB/s measured) | 4 GiB BIOS VRAM reservation + up to 115.5 GiB shared GTT; auto-`mlock` pinned weights and paged KV pools |
 | **NPU (`amdxdna`)** | XDNA 2, 50 TOPS (`/dev/accel/accel0`) | Audited by `jaikooo doctor`; planned for low-power background drafting and embeddings |
@@ -256,7 +283,7 @@ Run `make verify` to execute the verification suite (CI runs the non-GPU subset 
 <details>
 <summary>Verification suite breakdown</summary>
 
-- **ISA & barrier audit:** Checks all 318 compiled `gfx1151` kernels for zero scratch spills (`private_segment_fixed_size == 0`) and audits HSA shared-scratch barriers.
+- **ISA & barrier audit:** Checks all 352 compiled `gfx1151` kernels for zero scratch spills (`private_segment_fixed_size == 0`) and audits HSA shared-scratch barriers.
 - **Exhaustive state-machine model checkers:** 3 BFS checkers covering 41,122 states across the speculative 9-slot ring, paged KV manager, and continuous-batching CoW reference counts.
 - **Z3 SMT proofs:** 25 universal theorem groups covering swizzle/dequant bijections, causal bounds, LDS tiling race-freedom, and KV conservation (runs when `z3` is installed).
 - **Sanitizers & fuzzing:** 380+ hostile inputs (including JPEG, PNG, and JSON-Schema PDA) tested under ASan/UBSan/LSan.
