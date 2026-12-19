@@ -15,15 +15,30 @@
 
 static void print_usage(const char *argv0) {
     fprintf(stderr,
-        "jaikooo-nano v2.13.0 — Bare-Metal Mistral 5 Nano (95B-A7B) Engine for AMD Strix Halo (gfx1151)\n"
+        "jaikooo-nano v2.14.0 — Bare-Metal Mistral 5 Nano (95B-A7B) Engine for AMD Strix Halo (gfx1151)\n"
         "Usage:\n"
-        "  %s verify -m <model.gguf> [-p <prompt>] [--trunk q8|i4|i4-all]\n"
-        "  %s run    -m <model.gguf> [--mtp <mtp.gguf>] [-p <prompt>] [-n <toks>] [--trunk q8|i4|i4-all] [--temp <t>] [--no-plu] [--no-mtp] [--chat]\n"
-        "  %s bench  -m <model.gguf> [--mtp <mtp.gguf>] [--pp <len>] [--tg <len>] [--runs <r>] [--sessions <1..8>] [--workload prose|code|edit] [--trunk q8|i4|i4-all] [--no-plu] [--no-mtp]\n"
-        "  %s suite  -m <model.gguf> [--mtp <mtp.gguf>] [--trunk q8|i4|i4-all] [--long] [--profile]\n"
-        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all] [--telemetry-jsonl <path>]\n"
-        "Default --trunk is q8 (100%% lossless stock GGUF, proven 90%% vs 69.5%% on long-horizon coding; use --trunk i4-all for max raw/cold speed).\n",
-        argv0, argv0, argv0, argv0, argv0);
+        "  %s verify -m <model.gguf> [-p <prompt>] [--trunk q8|i4|i4-all] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
+        "  %s run    -m <model.gguf> [--mtp <mtp.gguf>] [-p <prompt>] [-n <toks>] [--trunk q8|i4|i4-all] [--temp <t>] [--no-plu] [--no-mtp] [--chat] [--tp 2 ...]\n"
+        "  %s bench  -m <model.gguf> [--mtp <mtp.gguf>] [--pp <len>] [--tg <len>] [--runs <r>] [--sessions <1..8>] [--workload prose|code|edit] [--trunk q8|i4|i4-all] [--tp 2 ...]\n"
+        "  %s suite  -m <model.gguf> [--mtp <mtp.gguf>] [--trunk q8|i4|i4-all] [--long] [--profile] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
+        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all] [--telemetry-jsonl <path>] [--tp 2 ...]\n"
+        "  %s worker -m <model.gguf> [--ctx <n>] [--sessions <1..8>] [--trunk q8|i4|i4-all] --tp 2 --rank 1 --peer <rank0-ip:port> [--tp-wire fp32|bf16|q8]\n"
+        "Default --trunk is q8 (100%% lossless stock GGUF, proven 90.0%%-93.0%% on 64K long-horizon coding; use --trunk i4-all for opt-in turbo).\n",
+        argv0, argv0, argv0, argv0, argv0, argv0);
+}
+
+static uint32_t parse_tp_wire(const char *s) {
+    if (strcmp(s, "bf16") == 0) return 1U;
+    if (strcmp(s, "q8") == 0 || strcmp(s, "int8") == 0) return 2U;
+    return 0U; // fp32 exact (default)
+}
+
+static bool parse_tp_arg(int argc, char **argv, int *i, uint32_t *tp_w, uint32_t *tp_r, uint32_t *tp_wm, const char **tp_peer) {
+    if (strcmp(argv[*i], "--tp") == 0 && *i + 1 < argc) { *tp_w = (uint32_t)atoi(argv[++(*i)]); return true; }
+    if (strcmp(argv[*i], "--rank") == 0 && *i + 1 < argc) { *tp_r = (uint32_t)atoi(argv[++(*i)]); return true; }
+    if (strcmp(argv[*i], "--peer") == 0 && *i + 1 < argc) { *tp_peer = argv[++(*i)]; return true; }
+    if (strcmp(argv[*i], "--tp-wire") == 0 && *i + 1 < argc) { *tp_wm = parse_tp_wire(argv[++(*i)]); return true; }
+    return false;
 }
 
 static int parse_trunk_mode(const char *s) {
@@ -46,23 +61,27 @@ static int cmp_dbl(const void *a, const void *b) {
 }
 
 static int cmd_verify(int argc, char **argv) {
-    const char *model = NULL;
+    const char *model = NULL, *tp_peer = NULL;
     const char *prompt = "The capital of France is";
     int trunk_mode = NANO_TRUNK_Q8;
+    uint32_t tp_w = 1, tp_r = 0, tp_wm = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
         else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
         else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--trunk") == 0 && i + 1 < argc) trunk_mode = parse_trunk_mode(argv[++i]);
+        else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }
     nano_config_t cfg = {
         .max_ctx = 4096, .max_batch = 512, .max_sessions = 1,
         .trunk_mode = trunk_mode, .use_f16_router = (trunk_mode > 0),
-        .enable_mtp = false, .enable_plu = false
+        .enable_mtp = false, .enable_plu = false,
+        .tp_world = tp_w, .tp_rank = tp_r, .tp_wire_mode = tp_wm, .tp_peer = tp_peer
     };
     nano_engine_t *e = nano_open(model, NULL, &cfg);
     if (!e) return 1;
+    if (tp_w == 2 && tp_r == 1) { int rc = nano_worker_loop(e); nano_close(e); return rc; }
 
     uint32_t toks[512];
     int n = nano_encode(e, prompt, true, toks, 512);
@@ -75,12 +94,12 @@ static int cmd_verify(int argc, char **argv) {
 }
 
 static int cmd_run(int argc, char **argv) {
-    const char *model = NULL, *mtp = NULL;
+    const char *model = NULL, *mtp = NULL, *tp_peer = NULL;
     const char *prompt = "The capital of France is";
     int max_toks = 128, trunk_mode = NANO_TRUNK_Q8, mtp_steps = 3, mtp_sl = NANO_VOCAB;
     float temp = 0.0f;
     bool chat = false, use_plu = true, use_mtp = true;
-    uint32_t max_ctx = 32768;
+    uint32_t max_ctx = 32768, tp_w = 1, tp_r = 0, tp_wm = 0;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
@@ -96,6 +115,7 @@ static int cmd_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--chat") == 0) chat = true;
         else if (strcmp(argv[i], "--no-plu") == 0) use_plu = false;
         else if (strcmp(argv[i], "--no-mtp") == 0) use_mtp = false;
+        else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }
 
@@ -103,10 +123,12 @@ static int cmd_run(int argc, char **argv) {
         .max_ctx = max_ctx, .max_batch = 1024, .max_sessions = 1,
         .trunk_mode = trunk_mode, .use_f16_router = true,
         .enable_mtp = (mtp != NULL && use_mtp), .enable_plu = use_plu,
-        .mtp_steps = mtp_steps, .mtp_shortlist = mtp_sl, .plu_max_draft = 7
+        .mtp_steps = mtp_steps, .mtp_shortlist = mtp_sl, .plu_max_draft = 7,
+        .tp_world = tp_w, .tp_rank = tp_r, .tp_wire_mode = tp_wm, .tp_peer = tp_peer
     };
     nano_engine_t *e = nano_open(model, mtp, &cfg);
     if (!e) return 1;
+    if (tp_w == 2 && tp_r == 1) { int rc = nano_worker_loop(e); nano_close(e); return rc; }
 
     char *fmt_buf = NULL;
     const char *in_text = prompt;
@@ -135,11 +157,11 @@ static int cmd_run(int argc, char **argv) {
 }
 
 static int cmd_bench(int argc, char **argv) {
-    const char *model = NULL, *mtp = NULL, *workload = "prose";
+    const char *model = NULL, *mtp = NULL, *workload = "prose", *tp_peer = NULL;
     int pp_len = 512, tg_len = 128, runs = 3, sessions = 1;
     int trunk_mode = NANO_TRUNK_Q8, mtp_steps = 3, mtp_sl = NANO_VOCAB;
     bool use_plu = true, use_mtp = true;
-    uint32_t max_ctx = 32768;
+    uint32_t max_ctx = 32768, tp_w = 1, tp_r = 0, tp_wm = 0;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
@@ -156,6 +178,7 @@ static int cmd_bench(int argc, char **argv) {
         else if (strcmp(argv[i], "--mtp-shortlist") == 0 && i + 1 < argc) mtp_sl = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-plu") == 0) use_plu = false;
         else if (strcmp(argv[i], "--no-mtp") == 0) use_mtp = false;
+        else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }
     if (runs < 1) runs = 1;
@@ -167,10 +190,12 @@ static int cmd_bench(int argc, char **argv) {
         .max_ctx = max_ctx, .max_batch = 1024, .max_sessions = (uint32_t)sessions,
         .trunk_mode = trunk_mode, .use_f16_router = true,
         .enable_mtp = (mtp != NULL && use_mtp), .enable_plu = use_plu,
-        .mtp_steps = mtp_steps, .mtp_shortlist = mtp_sl, .plu_max_draft = 7
+        .mtp_steps = mtp_steps, .mtp_shortlist = mtp_sl, .plu_max_draft = 7,
+        .tp_world = tp_w, .tp_rank = tp_r, .tp_wire_mode = tp_wm, .tp_peer = tp_peer
     };
     nano_engine_t *e = nano_open(model, mtp, &cfg);
     if (!e) return 1;
+    if (tp_w == 2 && tp_r == 1) { int rc = nano_worker_loop(e); nano_close(e); return rc; }
 
     uint32_t *ptoks = malloc((size_t)(pp_len + 256) * sizeof(uint32_t));
     int np = 0;
@@ -260,25 +285,30 @@ static bool hash_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
 }
 
 static int cmd_suite(int argc, char **argv) {
-    const char *model = NULL, *mtp = NULL;
+    const char *model = NULL, *mtp = NULL, *tp_peer = NULL;
     int trunk_mode = NANO_TRUNK_Q8;
     bool do_long = false, do_profile = false;
+    uint32_t tp_w = 1, tp_r = 0, tp_wm = 0, max_ctx = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp = argv[++i];
         else if (strcmp(argv[i], "--trunk") == 0 && i + 1 < argc) trunk_mode = parse_trunk_mode(argv[++i]);
+        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--long") == 0) do_long = true;
         else if (strcmp(argv[i], "--profile") == 0) do_profile = true;
+        else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }
     nano_config_t cfg = {
-        .max_ctx = do_long ? 32768 : 4096, .max_batch = 1024, .max_sessions = 8,
+        .max_ctx = max_ctx ? max_ctx : (do_long ? 32768U : 4096U), .max_batch = 1024, .max_sessions = 8,
         .trunk_mode = trunk_mode, .use_f16_router = true,
         .enable_mtp = (mtp != NULL), .enable_plu = true,
-        .mtp_steps = 3, .mtp_shortlist = NANO_VOCAB, .plu_max_draft = 7
+        .mtp_steps = 3, .mtp_shortlist = NANO_VOCAB, .plu_max_draft = 7,
+        .tp_world = tp_w, .tp_rank = tp_r, .tp_wire_mode = tp_wm, .tp_peer = tp_peer
     };
     nano_engine_t *e = nano_open(model, mtp, &cfg);
     if (!e) return 1;
+    if (tp_w == 2 && tp_r == 1) { int rc = nano_worker_loop(e); nano_close(e); return rc; }
 
     if (do_profile) nano_profile_batches(e);
 
@@ -404,9 +434,9 @@ static int cmd_suite(int argc, char **argv) {
 // HTTP Server lives in src/nano/nano_server.c (full Mistral 5 Nano template, raw tok_id streaming tool calls, prefix checkpoint cache!)
 
 static int cmd_serve(int argc, char **argv) {
-    const char *model = NULL, *mtp = NULL, *host = "127.0.0.1", *telem = NULL;
+    const char *model = NULL, *mtp = NULL, *host = "127.0.0.1", *telem = NULL, *tp_peer = NULL;
     int port = 8080, trunk_mode = NANO_TRUNK_Q8;
-    uint32_t max_ctx = 32768;
+    uint32_t max_ctx = 32768, tp_w = 1, tp_r = 0, tp_wm = 0, max_sess = 1;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
         else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
@@ -414,19 +444,22 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) max_sess = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--trunk") == 0 && i + 1 < argc) trunk_mode = parse_trunk_mode(argv[++i]);
         else if (strcmp(argv[i], "--telemetry-jsonl") == 0 && i + 1 < argc) telem = argv[++i];
+        else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }
     nano_config_t cfg = {
-        .max_ctx = max_ctx, .max_batch = 1024, .max_sessions = 1,
+        .max_ctx = max_ctx, .max_batch = 1024, .max_sessions = max_sess,
         .trunk_mode = trunk_mode, .use_f16_router = true,
         .enable_mtp = (mtp != NULL), .enable_plu = true,
-        .mtp_steps = 3, .mtp_shortlist = NANO_VOCAB, .plu_max_draft = 7
+        .mtp_steps = 3, .mtp_shortlist = NANO_VOCAB, .plu_max_draft = 7,
+        .tp_world = tp_w, .tp_rank = tp_r, .tp_wire_mode = tp_wm, .tp_peer = tp_peer
     };
     nano_engine_t *e = nano_open(model, mtp, &cfg);
     if (!e) return 1;
-    int rc = nano_serve_http_ex(e, host, port, telem);
+    int rc = (tp_w == 2 && tp_r == 1) ? nano_worker_loop(e) : nano_serve_http_ex(e, host, port, telem);
     nano_close(e);
     return rc;
 }
@@ -441,6 +474,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "bench") == 0)  return cmd_bench(argc, argv);
     if (strcmp(argv[1], "suite") == 0)  return cmd_suite(argc, argv);
     if (strcmp(argv[1], "serve") == 0)  return cmd_serve(argc, argv);
+    if (strcmp(argv[1], "worker") == 0) return cmd_serve(argc, argv);
     print_usage(argv[0]);
     return 1;
 }

@@ -1171,17 +1171,30 @@ define amdgpu_kernel void @nano_gdp_conv_silu_w32(
     ptr addrspace(1) noalias writeonly %mixed_out,
     ptr addrspace(1) noalias writeonly %snap_conv,
     i32 %B,
-    i32 %save_state) #0 {
+    i32 %save_state,
+    i32 %n_heads) #0 {
 entry:
-  %tid = call i32 @llvm.amdgcn.workitem.id.x()
-  %gid = call i32 @llvm.amdgcn.workgroup.id.x()
-  %g0  = shl i32 %gid, 7
-  %c   = add i32 %g0, %tid
-  %ok  = icmp ult i32 %c, 16896
+  %tid   = call i32 @llvm.amdgcn.workitem.id.x()
+  %gid   = call i32 @llvm.amdgcn.workgroup.id.x()
+  %g0    = shl i32 %gid, 7
+  %c     = add i32 %g0, %tid
+  %nch   = mul i32 %n_heads, 704
+  %ok    = icmp ult i32 %c, %nch
   br i1 %ok, label %prep, label %exit
 
 prep:
-  %c64  = zext i32 %c to i64
+  %c64   = zext i32 %c to i64
+  %nh64  = zext i32 %n_heads to i64
+  %nch64 = zext i32 %nch to i64
+  %nch2  = shl i64 %nch64, 1
+  %nch3  = mul i64 %nch64, 3
+  %qkvg_s = mul i64 %nh64, 768
+  %q_lim = shl i32 %n_heads, 7
+  %k_lim = mul i32 %n_heads, 512
+  %q_s64 = zext i32 %q_lim to i64
+  %k_s64 = mul i64 %nh64, 384
+  %v_s64 = mul i64 %nh64, 192
+
   %cw0i = shl i64 %c64, 2
   %pcw  = getelementptr inbounds float, ptr addrspace(1) %conv_w, i64 %cw0i
   %wv   = load <4 x float>, ptr addrspace(1) %pcw, align 16
@@ -1191,19 +1204,19 @@ prep:
   %w3   = extractelement <4 x float> %wv, i32 3
 
   %ps0  = getelementptr inbounds float, ptr addrspace(1) %conv_st, i64 %c64
-  %i1   = add i64 %c64, 16896
+  %i1   = add i64 %c64, %nch64
   %ps1  = getelementptr inbounds float, ptr addrspace(1) %conv_st, i64 %i1
-  %i2   = add i64 %c64, 33792
+  %i2   = add i64 %c64, %nch2
   %ps2  = getelementptr inbounds float, ptr addrspace(1) %conv_st, i64 %i2
   %is0  = load float, ptr addrspace(1) %ps0, align 4
   %is1  = load float, ptr addrspace(1) %ps1, align 4
   %is2  = load float, ptr addrspace(1) %ps2, align 4
 
   %is_pk = icmp eq ptr addrspace(1) %k_in, null
-  %is_q  = icmp ult i32 %c, 3072
-  %is_k  = icmp ult i32 %c, 12288
-  %ck    = sub i32 %c, 3072
-  %cv    = sub i32 %c, 12288
+  %is_q  = icmp ult i32 %c, %q_lim
+  %is_k  = icmp ult i32 %c, %k_lim
+  %ck    = sub i32 %c, %q_lim
+  %cv    = sub i32 %c, %k_lim
   %ck64  = zext i32 %ck to i64
   %cv64  = zext i32 %cv to i64
   br label %tloop
@@ -1221,7 +1234,7 @@ tbody:
   br i1 %is_pk, label %rd_pk, label %chk_q
 
 rd_pk:
-  %pko = mul i64 %t64, 18432
+  %pko = mul i64 %t64, %qkvg_s
   %pki = add i64 %pko, %c64
   %ppk = getelementptr inbounds float, ptr addrspace(1) %q_in, i64 %pki
   %xpk = load float, ptr addrspace(1) %ppk, align 4
@@ -1231,7 +1244,7 @@ chk_q:
   br i1 %is_q, label %rd_q, label %chk_k
 
 rd_q:
-  %qo  = mul i64 %t64, 3072
+  %qo  = mul i64 %t64, %q_s64
   %qi  = add i64 %qo, %c64
   %pq  = getelementptr inbounds float, ptr addrspace(1) %q_in, i64 %qi
   %xq  = load float, ptr addrspace(1) %pq, align 4
@@ -1241,14 +1254,14 @@ chk_k:
   br i1 %is_k, label %rd_k, label %rd_v
 
 rd_k:
-  %ko  = mul i64 %t64, 9216
+  %ko  = mul i64 %t64, %k_s64
   %ki  = add i64 %ko, %ck64
   %pk  = getelementptr inbounds float, ptr addrspace(1) %k_in, i64 %ki
   %xk  = load float, ptr addrspace(1) %pk, align 4
   br label %tstep
 
 rd_v:
-  %vo  = mul i64 %t64, 4608
+  %vo  = mul i64 %t64, %v_s64
   %vi  = add i64 %vo, %cv64
   %pv  = getelementptr inbounds float, ptr addrspace(1) %v_in, i64 %vi
   %xv  = load float, ptr addrspace(1) %pv, align 4
@@ -1261,7 +1274,7 @@ tstep:
   %p2  = call float @llvm.fma.f32(float %s2, float %w2, float %p1)
   %sum = call float @llvm.fma.f32(float %xt, float %w3, float %p2)
   %act = call float @silu_f32(float %sum)
-  %mo  = mul i64 %t64, 16896
+  %mo  = mul i64 %t64, %nch64
   %mi  = add i64 %mo, %c64
   %pm  = getelementptr inbounds float, ptr addrspace(1) %mixed_out, i64 %mi
   store float %act, ptr addrspace(1) %pm, align 4
@@ -1269,10 +1282,10 @@ tstep:
   br i1 %has_sn, label %wr_sn, label %tstep_end
 
 wr_sn:
-  %sno0 = mul i64 %t64, 50688 ; 3 * 16896
+  %sno0 = mul i64 %t64, %nch3
   %sn0  = add i64 %sno0, %c64
-  %sn1  = add i64 %sn0, 16896
-  %sn2  = add i64 %sn1, 16896
+  %sn1  = add i64 %sn0, %nch64
+  %sn2  = add i64 %sn1, %nch64
   %psn0 = getelementptr inbounds float, ptr addrspace(1) %snap_conv, i64 %sn0
   %psn1 = getelementptr inbounds float, ptr addrspace(1) %snap_conv, i64 %sn1
   %psn2 = getelementptr inbounds float, ptr addrspace(1) %snap_conv, i64 %sn2
@@ -1315,7 +1328,8 @@ define amdgpu_kernel void @nano_gdp_recur_w32(
     ptr addrspace(1) noalias writeonly %out,
     ptr addrspace(1) noalias writeonly %snap_state,
     i32 %B,
-    i32 %save_state) #0 {
+    i32 %save_state,
+    i32 %n_heads) #0 {
 entry:
   %tid   = call i32 @llvm.amdgcn.workitem.id.x()
   %gid   = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -1326,6 +1340,19 @@ entry:
   %rg4   = shl i32 %rg, 2
   %row_j = add i32 %rg4, %wave
   %l4    = shl i32 %lane, 2
+
+  %nh64   = zext i32 %n_heads to i64
+  %ab_str = shl i64 %nh64, 2
+  %m_str  = mul i64 %nh64, 704
+  %k0_c   = shl i64 %nh64, 7
+  %k1_c   = shl i64 %nh64, 8
+  %k2_c   = mul i64 %nh64, 384
+  %v0_c   = shl i64 %nh64, 9
+  %v1_c   = mul i64 %nh64, 576
+  %v2_c   = mul i64 %nh64, 640
+  %b2_c   = shl i64 %nh64, 1
+  %y_str  = shl i64 %nh64, 6
+  %gs_str = shl i64 %nh64, 13
 
   %h64   = zext i32 %head to i64
   %rj64  = zext i32 %row_j to i64
@@ -1364,7 +1391,7 @@ tloop:
 
 tbody:
   %t64  = zext i32 %t to i64
-  %t96  = mul i64 %t64, 96
+  %t96  = mul i64 %t64, %ab_str
   %ai   = add i64 %t96, %h64
   %pal  = getelementptr inbounds float, ptr addrspace(1) %alpha, i64 %ai
   %alv  = load float, ptr addrspace(1) %pal, align 4
@@ -1377,11 +1404,11 @@ tbody:
   %d2   = fmul float %s2, %dec
   %d3   = fmul float %s3, %dec
 
-  %mbase = mul i64 %t64, 16896
+  %mbase = mul i64 %t64, %m_str
   %t72   = add i64 %t96, 0
 
   ; --- Householder step u = 0 ---
-  %k0_o0 = add i64 %mbase, 3072
+  %k0_o0 = add i64 %mbase, %k0_c
   %k0_o1 = add i64 %k0_o0, %qh_o
   %pk0   = getelementptr inbounds float, ptr addrspace(1) %mixed, i64 %k0_o1
   %k0v   = load <4 x float>, ptr addrspace(1) %pk0, align 16
@@ -1406,7 +1433,7 @@ tbody:
   %pr0c  = call float @llvm.fma.f32(float %d2, float %nk02, float %pr0b)
   %pr0d  = call float @llvm.fma.f32(float %d3, float %nk03, float %pr0c)
   %pred0 = call float @w32_sum(float %pr0d)
-  %v0_o0 = add i64 %mbase, 12288
+  %v0_o0 = add i64 %mbase, %v0_c
   %v0_o1 = add i64 %v0_o0, %gr
   %pv0   = getelementptr inbounds float, ptr addrspace(1) %mixed, i64 %v0_o1
   %vv0   = load float, ptr addrspace(1) %pv0, align 4
@@ -1422,7 +1449,7 @@ tbody:
   %u0_s3 = call float @llvm.fma.f32(float %dl0, float %nk03, float %d3)
 
   ; --- Householder step u = 1 ---
-  %k1_o0 = add i64 %mbase, 6144
+  %k1_o0 = add i64 %mbase, %k1_c
   %k1_o1 = add i64 %k1_o0, %qh_o
   %pk1   = getelementptr inbounds float, ptr addrspace(1) %mixed, i64 %k1_o1
   %k1v   = load <4 x float>, ptr addrspace(1) %pk1, align 16
@@ -1447,11 +1474,11 @@ tbody:
   %pr1c  = call float @llvm.fma.f32(float %u0_s2, float %nk12, float %pr1b)
   %pr1d  = call float @llvm.fma.f32(float %u0_s3, float %nk13, float %pr1c)
   %pred1 = call float @w32_sum(float %pr1d)
-  %v1_o0 = add i64 %mbase, 13824
+  %v1_o0 = add i64 %mbase, %v1_c
   %v1_o1 = add i64 %v1_o0, %gr
   %pv1   = getelementptr inbounds float, ptr addrspace(1) %mixed, i64 %v1_o1
   %vv1   = load float, ptr addrspace(1) %pv1, align 4
-  %bi1a  = add i64 %t72, 24
+  %bi1a  = add i64 %t72, %nh64
   %bi1   = add i64 %bi1a, %h64
   %pbt1  = getelementptr inbounds float, ptr addrspace(1) %beta_raw, i64 %bi1
   %btr1  = load float, ptr addrspace(1) %pbt1, align 4
@@ -1464,7 +1491,7 @@ tbody:
   %u1_s3 = call float @llvm.fma.f32(float %dl1, float %nk13, float %u0_s3)
 
   ; --- Householder step u = 2 ---
-  %k2_o0 = add i64 %mbase, 9216
+  %k2_o0 = add i64 %mbase, %k2_c
   %k2_o1 = add i64 %k2_o0, %qh_o
   %pk2   = getelementptr inbounds float, ptr addrspace(1) %mixed, i64 %k2_o1
   %k2v   = load <4 x float>, ptr addrspace(1) %pk2, align 16
@@ -1489,11 +1516,11 @@ tbody:
   %pr2c  = call float @llvm.fma.f32(float %u1_s2, float %nk22, float %pr2b)
   %pr2d  = call float @llvm.fma.f32(float %u1_s3, float %nk23, float %pr2c)
   %pred2 = call float @w32_sum(float %pr2d)
-  %v2_o0 = add i64 %mbase, 15360
+  %v2_o0 = add i64 %mbase, %v2_c
   %v2_o1 = add i64 %v2_o0, %gr
   %pv2   = getelementptr inbounds float, ptr addrspace(1) %mixed, i64 %v2_o1
   %vv2   = load float, ptr addrspace(1) %pv2, align 4
-  %bi2a  = add i64 %t72, 48
+  %bi2a  = add i64 %t72, %b2_c
   %bi2   = add i64 %bi2a, %h64
   %pbt2  = getelementptr inbounds float, ptr addrspace(1) %beta_raw, i64 %bi2
   %btr2  = load float, ptr addrspace(1) %pbt2, align 4
@@ -1540,7 +1567,7 @@ do_q:
   br i1 %is_l0, label %wr_y, label %tbody_end
 
 wr_y:
-  %yo0 = mul i64 %t64, 1536
+  %yo0 = mul i64 %t64, %y_str
   %yo  = add i64 %yo0, %gr
   %py  = getelementptr inbounds float, ptr addrspace(1) %out, i64 %yo
   store float %ysc, ptr addrspace(1) %py, align 4
@@ -1554,7 +1581,7 @@ tbody_end:
   br i1 %do_sn, label %wr_gsn, label %tbody_next
 
 wr_gsn:
-  %gso0 = mul i64 %t64, 196608 ; 24 * 64 * 128
+  %gso0 = mul i64 %t64, %gs_str
   %gso  = add i64 %gso0, %soff
   %pgs  = getelementptr inbounds float, ptr addrspace(1) %snap_state, i64 %gso
   %gs0  = insertelement <4 x float> undef, float %u2_s0, i32 0
@@ -1596,17 +1623,21 @@ define amdgpu_kernel void @nano_gdp_gate_norm_w32(
     ptr addrspace(1) noalias readonly %gate_in,
     ptr addrspace(1) noalias readonly %ssm_norm,
     i32 %B,
-    float %eps) #1 {
+    float %eps,
+    i32 %n_heads) #1 {
 entry:
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %gid  = call i32 @llvm.amdgcn.workgroup.id.x()
-  %tot  = mul i32 %B, 24
+  %tot  = mul i32 %B, %n_heads
   %ok   = icmp ult i32 %gid, %tot
   br i1 %ok, label %work, label %exit
 
 work:
-  %b    = udiv i32 %gid, 24
-  %h    = urem i32 %gid, 24
+  %b    = udiv i32 %gid, %n_heads
+  %h    = urem i32 %gid, %n_heads
+  %nh64 = zext i32 %n_heads to i64
+  %y_s  = shl i64 %nh64, 6
+  %g_s  = mul i64 %nh64, 768
   %b64  = zext i32 %b to i64
   %h64  = zext i32 %h to i64
   %l64  = zext i32 %lane to i64
@@ -1615,10 +1646,10 @@ work:
   %ho   = shl i64 %h64, 6
   %n0   = add i64 %ho, %i0
   %n1   = add i64 %ho, %i1
-  %bo   = mul i64 %b64, 1536
+  %bo   = mul i64 %b64, %y_s
   %o0   = add i64 %bo, %n0
   %o1   = add i64 %bo, %n1
-  %gbo  = mul i64 %b64, 18432
+  %gbo  = mul i64 %b64, %g_s
   %go0  = add i64 %gbo, %n0
   %go1  = add i64 %gbo, %n1
 
@@ -1843,23 +1874,26 @@ define amdgpu_kernel void @nano_mqa_attn_w32(
     i32 %pos,
     i32 %B,
     i32 %n_sel,
-    i32 %topk_stride) #1 {
+    i32 %topk_stride,
+    i32 %n_heads) #1 {
 entry:
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %gid  = call i32 @llvm.amdgcn.workgroup.id.x()
-  %tot  = shl i32 %B, 4
+  %tot  = mul i32 %B, %n_heads
   %ok   = icmp ult i32 %gid, %tot
   br i1 %ok, label %prep, label %exit
 
 prep:
-  %b    = lshr i32 %gid, 4
-  %h    = and i32 %gid, 15
+  %b    = udiv i32 %gid, %n_heads
+  %h    = urem i32 %gid, %n_heads
   %b64  = zext i32 %b to i64
   %h64  = zext i32 %h to i64
+  %nh64 = zext i32 %n_heads to i64
+  %q_s  = shl i64 %nh64, 8
   %l8   = shl i32 %lane, 3
   %l8_6 = zext i32 %l8 to i64
 
-  %qb0  = shl i64 %b64, 12 ; b * 4096
+  %qb0  = mul i64 %b64, %q_s ; b * (n_heads * 256)
   %qh0  = shl i64 %h64, 8  ; h * 256
   %qo0  = add i64 %qb0, %qh0
   %qo   = add i64 %qo0, %l8_6
@@ -2466,7 +2500,8 @@ define amdgpu_kernel void @nano_argmax_w32(
     ptr addrspace(1) noalias writeonly %out_id,
     ptr addrspace(1) noalias writeonly %out_val,
     i32 %V,
-    i32 %B) #4 {
+    i32 %B,
+    i32 %want_max) #4 {
 entry:
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
   %b   = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -2574,10 +2609,12 @@ fbody:
 
 fw:
   %margin = fsub float %fv, %fv2
+  %is_mv  = icmp ne i32 %want_max, 0
+  %oval   = select i1 %is_mv, float %fv, float %margin
   %poi = getelementptr inbounds i32,   ptr addrspace(1) %out_id,  i64 %b64
   %pov = getelementptr inbounds float, ptr addrspace(1) %out_val, i64 %b64
-  store i32   %fi,     ptr addrspace(1) %poi, align 4
-  store float %margin, ptr addrspace(1) %pov, align 4
+  store i32   %fi,   ptr addrspace(1) %poi, align 4
+  store float %oval, ptr addrspace(1) %pov, align 4
   br label %exit
 
 exit:

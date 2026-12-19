@@ -51,6 +51,10 @@ typedef struct {
     int      mtp_steps;       // 1..3 autoregressive MTP draft steps
     int      mtp_shortlist;   // 32768 default (auto-expands to 262144 if rare token seen)
     int      plu_max_draft;   // Max n-gram draft tokens (default 7)
+    uint32_t tp_world;        // 1 (single node) or 2 (2-node USB4 TP=2)
+    uint32_t tp_rank;         // 0 (leader) or 1 (worker)
+    uint32_t tp_wire_mode;    // 0=fp32 (exact), 1=bf16, 2=q8
+    const char *tp_peer;      // Rank 0 bind addr:port or Rank 1 peer addr:port
 } nano_config_t;
 
 typedef struct {
@@ -141,6 +145,7 @@ int nano_bench_concurrent(
 
 int nano_serve_http(nano_engine_t *e, const char *bind_addr, int port);
 int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl);
+int nano_worker_loop(nano_engine_t *e);
 
 #ifdef __cplusplus
 }

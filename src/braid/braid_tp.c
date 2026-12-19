@@ -235,7 +235,7 @@ static void q8_128_sum_to_f32_vec(const uint8_t *restrict a, const uint8_t *rest
         for (size_t k = 0; k < TP_Q8_BLK_ELEMS; k += 16) {
             __m512 fa = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(qa + k))));
             __m512 fb = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(qb + k))));
-            __m512 sum = _mm512_fmadd_ps(fb, vsb, _mm512_mul_ps(fa, vsa));
+            __m512 sum = _mm512_add_ps(_mm512_mul_ps(fa, vsa), _mm512_mul_ps(fb, vsb));
             _mm512_storeu_ps(out + k, sum);
         }
     }
