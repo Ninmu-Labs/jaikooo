@@ -124,7 +124,7 @@ $(STLIB): $(LIB_OBJS)
 
 $(PKGCFG): Makefile FORCE
 	@mkdir -p $(BUILD)
-	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: jaikooo\nDescription: Bare-metal Linux LLM engine for AMD Strix Halo (Ninmu Labs)\nVersion: 2.11.1\nLibs: -L$${libdir} -ljaikooo\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
+	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: jaikooo\nDescription: Bare-metal Linux LLM engine for AMD Strix Halo (Ninmu Labs)\nVersion: 2.11.2\nLibs: -L$${libdir} -ljaikooo\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
 
 OMARCHY_DIR := packaging/omarchy
 STAGE := $(DESTDIR)$(PREFIX)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(jaikooo-chat VERSION 2.11.1 LANGUAGES CXX)
+project(jaikooo-chat VERSION 2.11.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
