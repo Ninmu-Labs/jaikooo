@@ -44,6 +44,8 @@ typedef struct {
     uint32_t pos;
     uint64_t lru_seq;
     bool     pinned; // true for system/tools boundary hint checkpoint
+    bool     has_greedy;
+    uint32_t next_greedy_tok;
     float   *conv_st; // [32 * 3 * 16896]
     float   *gdp_st;  // [32 * 24 * 64 * 128]
     float    mtp_pending_h[NANO_D_MODEL];
@@ -1441,6 +1443,10 @@ uint32_t nano_max_ctx(const nano_engine_t *e) {
     return e ? e->cfg.max_ctx : 32768;
 }
 
+bool nano_has_mtp(const nano_engine_t *e) {
+    return e && e->mtp.loaded;
+}
+
 void nano_set_spec(nano_engine_t *e, bool enable_mtp, bool enable_plu) {
     if (!e) return;
     e->cfg.enable_mtp = enable_mtp;
@@ -2587,7 +2593,7 @@ static uint32_t sample_logits_cpu(float *logits, const uint32_t *hist, uint32_t 
 
 // ---------- Rolling Prefix Checkpoint Cache Helpers ----------
 
-static void nano_ckpt_save_local(nano_engine_t *e, bool pinned) {
+static void nano_ckpt_save_local(nano_engine_t *e, bool pinned, bool has_greedy, uint32_t next_greedy_tok) {
     if (!e || e->pos == 0 || e->pos > e->cfg.max_ctx) return;
     if (e->tp_rank == 0) {
         if (!e->cache_toks) e->cache_toks = calloc(e->cfg.max_ctx, sizeof(uint32_t));
@@ -2624,10 +2630,12 @@ static void nano_ckpt_save_local(nano_engine_t *e, bool pinned) {
         memcpy(ck->gdp_st  + (size_t)i * g_floats, e->gdp_state[0][i],   g_floats * sizeof(float));
     }
     if (e->mtp.loaded) memcpy(ck->mtp_pending_h, e->d_mtp_pending_h, NANO_D_MODEL * sizeof(float));
-    ck->valid   = true;
-    ck->pos     = e->pos;
-    ck->lru_seq = ++e->ckpt_seq;
-    ck->pinned  = pinned;
+    ck->valid           = true;
+    ck->pos             = e->pos;
+    ck->lru_seq         = ++e->ckpt_seq;
+    ck->pinned          = pinned;
+    ck->has_greedy      = has_greedy;
+    ck->next_greedy_tok = next_greedy_tok;
 
     if (e->tp_rank == 0 && e->cache_toks) {
         memcpy(e->cache_toks, e->tok_hist, (size_t)e->pos * sizeof(uint32_t));
@@ -2635,13 +2643,13 @@ static void nano_ckpt_save_local(nano_engine_t *e, bool pinned) {
     }
 }
 
-static void nano_ckpt_save(nano_engine_t *e, bool pinned) {
+static void nano_ckpt_save(nano_engine_t *e, bool pinned, bool has_greedy, uint32_t next_greedy_tok) {
     if (!e || e->pos == 0 || e->pos > e->cfg.max_ctx) return;
     if (e->tp && e->tp_rank == 0) {
         braid_tp_msg_t m = { .cmd = NANO_TP_CKPT_SAVE, .flags = pinned ? 1U : 0U, .pos0 = e->pos };
         braid_tp_send_cmd(e->tp, &m);
     }
-    nano_ckpt_save_local(e, pinned);
+    nano_ckpt_save_local(e, pinned, has_greedy, next_greedy_tok);
 }
 
 static bool nano_ckpt_restore_pos_local(nano_engine_t *e, uint32_t target_pos) {
@@ -2669,8 +2677,33 @@ static bool nano_ckpt_restore_pos_local(nano_engine_t *e, uint32_t target_pos) {
     return true;
 }
 
-static uint32_t nano_ckpt_restore_best(nano_engine_t *e, const uint32_t *prompt_toks, uint32_t n_prompt) {
+static uint32_t nano_ckpt_restore_best(
+    nano_engine_t *e, const uint32_t *prompt_toks, uint32_t n_prompt,
+    bool greedy, bool *out_exact_greedy, uint32_t *out_greedy_tok)
+{
+    if (out_exact_greedy) *out_exact_greedy = false;
     if (!e || !e->cache_toks || e->cache_len == 0 || n_prompt <= 1) return 0;
+
+    // 0ms exact greedy retry hit: if all n_prompt tokens match and we saved next_greedy_tok at pos == n_prompt
+    if (greedy && e->cache_len >= n_prompt &&
+        memcmp(e->cache_toks, prompt_toks, (size_t)n_prompt * sizeof(uint32_t)) == 0) {
+        for (int i = 0; i < NANO_CKPT_SLOTS; i++) {
+            if (e->ckpts[i].valid && e->ckpts[i].pos == n_prompt && e->ckpts[i].has_greedy) {
+                uint32_t gtok = e->ckpts[i].next_greedy_tok;
+                if (e->tp && e->tp_rank == 0) {
+                    braid_tp_msg_t m = { .cmd = NANO_TP_CKPT_RESTORE, .pos0 = n_prompt };
+                    braid_tp_send_cmd(e->tp, &m);
+                }
+                if (nano_ckpt_restore_pos_local(e, n_prompt)) {
+                    if (out_exact_greedy) *out_exact_greedy = true;
+                    if (out_greedy_tok)   *out_greedy_tok   = gtok;
+                    return n_prompt;
+                }
+                break;
+            }
+        }
+    }
+
     uint32_t lcp = 0;
     uint32_t lim = (e->cache_len < n_prompt - 1) ? e->cache_len : (n_prompt - 1);
     while (lcp < lim && e->cache_toks[lcp] == prompt_toks[lcp]) lcp++;
@@ -2708,9 +2741,13 @@ static int nano_generate_impl(
     st.gpu_gib       = (double)(e->w_pool.total_bytes + e->s_pool.total_bytes) / (1024.0 * 1024.0 * 1024.0);
     if (n_prompt == 0 || n_prompt >= e->cfg.max_ctx) { if (out_stats) *out_stats = st; return -1; }
 
+    uint64_t rng = (sp && sp->seed) ? sp->seed : jko_now_ns();
+    bool greedy = (!sp || sp->temperature <= 0.0f);
     uint32_t cached_pos = 0;
+    bool exact_greedy_hit = false;
+    uint32_t next_tok = 0;
     if (use_cache) {
-        cached_pos = nano_ckpt_restore_best(e, prompt_toks, n_prompt);
+        cached_pos = nano_ckpt_restore_best(e, prompt_toks, n_prompt, greedy, &exact_greedy_hit, &next_tok);
         if (cached_pos == 0) {
             nano_sessions_reset(e);
         }
@@ -2728,32 +2765,30 @@ static int nano_generate_impl(
     if (e->mtp.loaded) nano_mtp_sync_vocab(e, prompt_toks, n_prompt, true);
 
     uint64_t tp0 = jko_now_ns();
-    uint32_t next_tok = 0;
     uint32_t n_suffix = n_prompt - cached_pos;
-    if (use_cache && ckpt_hint_pos > cached_pos && ckpt_hint_pos < n_prompt) {
-        // Split prefill right at system/tools boundary so S=4 shared bursts reuse it immediately!
-        if (nano_forward(e, prompt_toks + cached_pos, ckpt_hint_pos - cached_pos, false, NULL) != 0) return -1;
-        nano_ckpt_save(e, true);
-        if (nano_forward(e, prompt_toks + ckpt_hint_pos, n_prompt - ckpt_hint_pos, true, &next_tok) != 0) return -1;
-    } else {
-        // Also checkpoint every 2048 tokens on large cold prefills
+    if (!exact_greedy_hit) {
         uint32_t off = cached_pos;
+        if (use_cache && ckpt_hint_pos > off && ckpt_hint_pos < n_prompt) {
+            // Split prefill right at system/tools boundary so shared system+tools prefixes cache immediately!
+            if (nano_forward(e, prompt_toks + off, ckpt_hint_pos - off, false, NULL) != 0) return -1;
+            nano_ckpt_save(e, true, false, 0);
+            off = ckpt_hint_pos;
+        }
+        // Checkpoint every 2048 tokens on large prefills (including after ckpt_hint_pos!)
         while (off < n_prompt) {
             uint32_t rem = n_prompt - off;
             uint32_t step = (use_cache && rem > 2048) ? 2048 : rem;
             bool is_end = (off + step == n_prompt);
             if (nano_forward(e, prompt_toks + off, step, is_end, is_end ? &next_tok : NULL) != 0) return -1;
             off += step;
-            if (use_cache && !is_end) nano_ckpt_save(e, false);
+            if (use_cache && !is_end) nano_ckpt_save(e, false, false, 0);
         }
+        if (use_cache) nano_ckpt_save(e, false, true, next_tok);
     }
-    if (use_cache) nano_ckpt_save(e, false);
     uint64_t tp1 = jko_now_ns();
     st.prefill_ms  = (double)(tp1 - tp0) * 1e-6;
     st.prefill_tps = (n_suffix > 0 && tp1 > tp0) ? ((double)n_suffix / ((double)(tp1 - tp0) * 1e-9)) : 0.0;
 
-    uint64_t rng = (sp && sp->seed) ? sp->seed : jko_now_ns();
-    bool greedy = (!sp || sp->temperature <= 0.0f);
     if (!greedy) {
         if (e->tp_world == 2) nano_tp_gather_logits(e);
         next_tok = sample_logits_cpu(e->d_logits, e->tok_hist, e->hist_len, sp, &rng);
@@ -3045,7 +3080,7 @@ static int nano_generate_impl(
         if (cb && !cb(piece, nxt, cb_user)) break;
     }
 
-    if (use_cache) nano_ckpt_save(e, false);
+    if (use_cache && e->pos == e->hist_len && e->pos > n_prompt) nano_ckpt_save(e, false, false, 0);
 
     uint64_t td1 = jko_now_ns();
     st.generated_tokens = gen;
@@ -3057,7 +3092,7 @@ static int nano_generate_impl(
     st.mtp_calls        = mtp_calls;
     st.plu_rounds       = plu_rounds;
     for (int i = 0; i < 4; i++) { st.mtp_pos_att[i] = mtp_att[i]; st.mtp_pos_acc[i] = mtp_acc[i]; }
-    st.spec_accept_len  = total_rounds ? ((double)total_emitted / (double)total_rounds) : 1.0;
+    st.spec_accept_len  = total_rounds ? ((double)(total_emitted + (st.hit_eos ? 1ULL : 0ULL)) / (double)total_rounds) : 1.0;
     st.watts            = jko_sys_read_watts();
     st.rss_mib          = jko_sys_read_rss_mib();
     if (out_stats) *out_stats = st;
@@ -3372,7 +3407,7 @@ int nano_worker_loop(nano_engine_t *e) {
             nano_replay_gdp_gpu_local(e, m.extra);
             e->pos = m.pos0;
         } else if (m.cmd == NANO_TP_CKPT_SAVE) {
-            nano_ckpt_save_local(e, (m.flags & 1U) != 0);
+            nano_ckpt_save_local(e, (m.flags & 1U) != 0, false, 0);
         } else if (m.cmd == NANO_TP_CKPT_RESTORE) {
             nano_ckpt_restore_pos_local(e, m.pos0);
         } else if (m.cmd == NANO_TP_GATHER_LOGITS) {

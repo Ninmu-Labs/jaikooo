@@ -99,6 +99,7 @@ void           nano_reset(nano_engine_t *e);
 void           nano_sessions_reset(nano_engine_t *e);
 const char    *nano_model_name(const nano_engine_t *e);
 uint32_t       nano_max_ctx(const nano_engine_t *e);
+bool           nano_has_mtp(const nano_engine_t *e);
 
 int      nano_encode(const nano_engine_t *e, const char *text, bool add_bos, uint32_t *out, int max_out);
 int      nano_encode_plain(const nano_engine_t *e, const char *text, uint32_t *out, int max_out);

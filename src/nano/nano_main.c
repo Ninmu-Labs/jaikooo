@@ -446,7 +446,7 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) max_sess = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--trunk") == 0 && i + 1 < argc) trunk_mode = parse_trunk_mode(argv[++i]);
-        else if (strcmp(argv[i], "--telemetry-jsonl") == 0 && i + 1 < argc) telem = argv[++i];
+        else if ((strcmp(argv[i], "--telemetry-jsonl") == 0 || strcmp(argv[i], "--telemetry-log") == 0) && i + 1 < argc) telem = argv[++i];
         else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }

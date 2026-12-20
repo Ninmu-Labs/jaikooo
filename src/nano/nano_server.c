@@ -243,7 +243,147 @@ static const char *json_obj_get(const char *obj, const char *key) {
     return NULL;
 }
 
-static bool json_extract_content(const char *val, sbuf_t *out) {
+// ---------- Exact Generated Token-ID Replay Cache (100% KV/GDP Reuse Across Turns) ----------
+
+#define NANO_TC_CACHE_CAP   64
+#define NANO_TXT_CACHE_CAP  16
+#define NANO_MAX_TCS        64
+
+typedef struct {
+    char      id[40];
+    char      name[64];
+    char     *raw_args;
+    uint32_t *toks;     // exact emitted tok_ids (name + TOK_ARGS + args)
+    uint32_t  n_toks;
+} tc_raw_entry_t;
+
+typedef struct {
+    char     *text;
+    size_t    text_len;
+    uint32_t *toks;
+    uint32_t  n_toks;
+} txt_tok_entry_t;
+
+typedef struct {
+    nano_engine_t  *e;
+    pthread_mutex_t eng_mu;
+    uint64_t        req_seq;
+    const char     *telem_path;
+    tc_raw_entry_t  tc_cache[NANO_TC_CACHE_CAP];
+    uint32_t        tc_head;
+    txt_tok_entry_t txt_cache[NANO_TXT_CACHE_CAP];
+    uint32_t        txt_head;
+    nano_stats_t    last_st;
+    uint64_t        tot_prompt_toks;
+    uint64_t        tot_cached_toks;
+} nano_srv_t;
+
+static void tc_cache_clear(nano_srv_t *srv) {
+    for (int i = 0; i < NANO_TC_CACHE_CAP; i++) {
+        free(srv->tc_cache[i].raw_args);
+        free(srv->tc_cache[i].toks);
+        srv->tc_cache[i].raw_args = NULL;
+        srv->tc_cache[i].toks = NULL;
+        srv->tc_cache[i].n_toks = 0;
+        srv->tc_cache[i].id[0] = '\0';
+        srv->tc_cache[i].name[0] = '\0';
+    }
+    srv->tc_head = 0;
+    for (int i = 0; i < NANO_TXT_CACHE_CAP; i++) {
+        free(srv->txt_cache[i].text);
+        free(srv->txt_cache[i].toks);
+        srv->txt_cache[i].text = NULL;
+        srv->txt_cache[i].toks = NULL;
+        srv->txt_cache[i].text_len = 0;
+        srv->txt_cache[i].n_toks = 0;
+    }
+    srv->txt_head = 0;
+}
+
+static void tc_cache_put(nano_srv_t *srv, const char *id, const char *name, const char *raw_args,
+                         const uint32_t *toks, uint32_t n_toks) {
+    if (!srv || !id || !*id || !name || !raw_args || !toks || n_toks == 0) return;
+    uint32_t idx = srv->tc_head++ % NANO_TC_CACHE_CAP;
+    free(srv->tc_cache[idx].raw_args);
+    free(srv->tc_cache[idx].toks);
+    snprintf(srv->tc_cache[idx].id, sizeof(srv->tc_cache[idx].id), "%s", id);
+    snprintf(srv->tc_cache[idx].name, sizeof(srv->tc_cache[idx].name), "%s", name);
+    srv->tc_cache[idx].raw_args = strdup(raw_args);
+    srv->tc_cache[idx].toks = malloc((size_t)n_toks * sizeof(uint32_t));
+    if (srv->tc_cache[idx].toks) {
+        memcpy(srv->tc_cache[idx].toks, toks, (size_t)n_toks * sizeof(uint32_t));
+        srv->tc_cache[idx].n_toks = n_toks;
+    } else {
+        srv->tc_cache[idx].n_toks = 0;
+    }
+}
+
+static void txt_cache_put(nano_srv_t *srv, const char *text, size_t text_len,
+                          const uint32_t *toks, uint32_t n_toks) {
+    if (!srv || !text || text_len == 0 || !toks || n_toks == 0) return;
+    uint32_t idx = srv->txt_head++ % NANO_TXT_CACHE_CAP;
+    free(srv->txt_cache[idx].text);
+    free(srv->txt_cache[idx].toks);
+    srv->txt_cache[idx].text = malloc(text_len + 1);
+    srv->txt_cache[idx].toks = malloc((size_t)n_toks * sizeof(uint32_t));
+    if (srv->txt_cache[idx].text && srv->txt_cache[idx].toks) {
+        memcpy(srv->txt_cache[idx].text, text, text_len);
+        srv->txt_cache[idx].text[text_len] = '\0';
+        srv->txt_cache[idx].text_len = text_len;
+        memcpy(srv->txt_cache[idx].toks, toks, (size_t)n_toks * sizeof(uint32_t));
+        srv->txt_cache[idx].n_toks = n_toks;
+    } else {
+        free(srv->txt_cache[idx].text); free(srv->txt_cache[idx].toks);
+        srv->txt_cache[idx].text = NULL; srv->txt_cache[idx].toks = NULL;
+        srv->txt_cache[idx].text_len = 0; srv->txt_cache[idx].n_toks = 0;
+    }
+}
+
+// Compare two JSON strings ignoring ASCII whitespace outside quoted string literals.
+static bool json_ws_equiv(const char *a, const char *b) {
+    if (!a || !b) return false;
+    bool ina = false, inb = false;
+    for (;;) {
+        if (!ina) while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+        if (!inb) while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+        if (*a != *b) return false;
+        if (*a == '\0') return true;
+        if (*a == '\\' && ina && a[1] && b[1]) {
+            a++; b++;
+            if (*a != *b) return false;
+        } else if (*a == '"') {
+            ina = !ina;
+            inb = !inb;
+        }
+        a++; b++;
+    }
+}
+
+static const tc_raw_entry_t *tc_cache_lookup(const nano_srv_t *srv, const char *id, const char *name, const char *fargs) {
+    if (!srv || !id || !*id || !name || !fargs) return NULL;
+    for (int i = 0; i < NANO_TC_CACHE_CAP; i++) {
+        const tc_raw_entry_t *en = &srv->tc_cache[i];
+        if (en->raw_args && en->toks && en->n_toks > 0 &&
+            strcmp(en->id, id) == 0 && strcmp(en->name, name) == 0) {
+            if (json_ws_equiv(en->raw_args, fargs)) return en;
+        }
+    }
+    return NULL;
+}
+
+static const txt_tok_entry_t *txt_cache_lookup(const nano_srv_t *srv, const char *text, size_t text_len) {
+    if (!srv || !text || text_len == 0) return NULL;
+    for (int i = 0; i < NANO_TXT_CACHE_CAP; i++) {
+        const txt_tok_entry_t *en = &srv->txt_cache[i];
+        if (en->text && en->toks && en->n_toks > 0 &&
+            en->text_len == text_len && memcmp(en->text, text, text_len) == 0) {
+            return en;
+        }
+    }
+    return NULL;
+}
+
+static bool json_extract_content(const char *val, sbuf_t *out, sbuf_t *out_thinking) {
     val = skip_ws(val);
     if (!val) return false;
     if (*val == '"') return json_parse_str(val, out) != NULL;
@@ -252,7 +392,12 @@ static bool json_extract_content(const char *val, sbuf_t *out) {
         while (*p && *p != ']') {
             if (*p == '{') {
                 const char *tv = json_obj_get(p, "text");
-                if (tv && *tv == '"') json_parse_str(tv, out);
+                if (tv && *tv == '"') {
+                    json_parse_str(tv, out);
+                } else if (out_thinking) {
+                    const char *th = json_obj_get(p, "thinking");
+                    if (th && *th == '"') json_parse_str(th, out_thinking);
+                }
             }
             p = json_skip_val(p);
             if (!p) break;
@@ -318,7 +463,7 @@ static void append_tools_json(const char *tools_arr, sbuf_t *out) {
 }
 
 static void build_mistral_tokens(
-    const nano_engine_t *e, const char *body,
+    const nano_srv_t *srv, const nano_engine_t *e, const char *body,
     bool enable_thinking, const char *effort,
     tokvec_t *tv, uint32_t *out_ckpt_hint)
 {
@@ -366,9 +511,10 @@ static void build_mistral_tokens(
             if (rv) json_parse_str(rv, &rs);
             m->role = rs.data ? rs.data : strdup("user");
             const char *cv = json_obj_get(p, "content");
-            if (cv) json_extract_content(cv, &m->content);
             const char *rc = json_obj_get(p, "reasoning_content");
             if (rc && *skip_ws(rc) == '"') json_parse_str(rc, &m->reasoning);
+            if (cv) json_extract_content(cv, &m->content,
+                (strcmp(m->role, "assistant") == 0 && m->reasoning.len == 0) ? &m->reasoning : NULL);
             const char *tcid = json_obj_get(p, "tool_call_id");
             if (tcid && *skip_ws(tcid) == '"') json_parse_str(tcid, &m->tool_call_id);
             m->tool_calls_raw = json_obj_get(p, "tool_calls");
@@ -422,7 +568,14 @@ static void build_mistral_tokens(
                 tv_push(tv, TOK_THINK_OPEN);
                 tv_push(tv, TOK_THINK_CLOSE);
             }
-            if (m->content.data && m->content.len) tv_push_plain(tv, e, m->content.data);
+            if (m->content.data && m->content.len) {
+                const txt_tok_entry_t *te = txt_cache_lookup(srv, m->content.data, m->content.len);
+                if (te) {
+                    for (uint32_t k = 0; k < te->n_toks; k++) tv_push(tv, te->toks[k]);
+                } else {
+                    tv_push_plain(tv, e, m->content.data);
+                }
+            }
             if (m->tool_calls_raw && *skip_ws(m->tool_calls_raw) == '[') {
                 const char *tp = skip_ws(skip_ws(m->tool_calls_raw) + 1);
                 while (*tp && *tp != ']') {
@@ -431,9 +584,11 @@ static void build_mistral_tokens(
                     if (*tp == '{') {
                         const char *fn = json_obj_get(tp, "function");
                         if (fn && *fn == '{') {
-                            sbuf_t fname = {0}, fargs = {0};
+                            sbuf_t fid = {0}, fname = {0}, fargs = {0};
+                            const char *iv = json_obj_get(tp, "id");
                             const char *nv = json_obj_get(fn, "name");
                             const char *av = json_obj_get(fn, "arguments");
+                            if (iv && *skip_ws(iv) == '"') json_parse_str(iv, &fid);
                             if (nv) json_parse_str(nv, &fname);
                             if (av) {
                                 av = skip_ws(av);
@@ -443,11 +598,17 @@ static void build_mistral_tokens(
                                     if (ae && ae > av) sbuf_append(&fargs, av, (size_t)(ae - av));
                                 }
                             }
+                            const char *args_str = (fargs.data && fargs.len) ? fargs.data : "{}";
+                            const tc_raw_entry_t *ce = tc_cache_lookup(srv, fid.data, fname.data, args_str);
                             tv_push(tv, TOK_TOOL_CALLS);
-                            if (fname.data) tv_push_plain(tv, e, fname.data);
-                            tv_push(tv, TOK_ARGS);
-                            tv_push_plain(tv, e, (fargs.data && fargs.len) ? fargs.data : "{}");
-                            sbuf_free(&fname); sbuf_free(&fargs);
+                            if (ce) {
+                                for (uint32_t k = 0; k < ce->n_toks; k++) tv_push(tv, ce->toks[k]);
+                            } else {
+                                if (fname.data) tv_push_plain(tv, e, fname.data);
+                                tv_push(tv, TOK_ARGS);
+                                tv_push_plain(tv, e, args_str);
+                            }
+                            sbuf_free(&fid); sbuf_free(&fname); sbuf_free(&fargs);
                         }
                     }
                     tp = skip_ws(te);
@@ -485,15 +646,31 @@ enum {
     PST_TC_ARGS = 3,
 };
 
+typedef struct { uint32_t *data; uint32_t len, cap; } u32buf_t;
+
+static void u32buf_free(u32buf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
+
+static void u32buf_push(u32buf_t *b, uint32_t v) {
+    if (b->len >= b->cap) {
+        uint32_t ncap = b->cap ? b->cap * 2 : 64;
+        uint32_t *nd = realloc(b->data, (size_t)ncap * sizeof(uint32_t));
+        if (!nd) return;
+        b->data = nd; b->cap = ncap;
+    }
+    b->data[b->len++] = v;
+}
+
 typedef struct {
-    char   id[32];
-    sbuf_t name;
-    sbuf_t args;
+    char     id[40];
+    sbuf_t   name;
+    sbuf_t   args;
+    u32buf_t toks; // exact emitted tok_ids: name_toks + TOK_ARGS + arg_toks
 } emitted_tc_t;
 
 typedef struct {
     int          fd;
     bool         stream;
+    long         created;
     char         req_id[48];
     const char  *model_id;
     int          state;
@@ -501,19 +678,25 @@ typedef struct {
     uint64_t     t_req0_ns;
     uint64_t     t_first_tok_ns;
     sbuf_t       content;
+    u32buf_t     content_toks;
     sbuf_t       reasoning;
-    emitted_tc_t tcs[16];
+    emitted_tc_t tcs[NANO_MAX_TCS];
     int          n_tcs;
     int          cur_tc;
     sbuf_t       pending_name;
+    u32buf_t     pending_name_toks;
+    unsigned char u8[8];
+    size_t        u8_len;
+    int           u8_state;
+    int           u8_tc;
 } stream_ctx_t;
 
 static bool sse_emit_delta(stream_ctx_t *c, const char *field, const char *txt, size_t len) {
     if (!txt || len == 0 || !c->client_alive) return c->client_alive;
     sbuf_t pkt = {0};
-    sbuf_appendf(&pkt, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
+    sbuf_appendf(&pkt, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
                        "\"choices\":[{\"index\":0,\"delta\":{\"%s\":\"",
-                 c->req_id, c->model_id, field);
+                 c->req_id, c->created, c->model_id, field);
     sbuf_append_json_esc(&pkt, txt, len);
     sbuf_appends(&pkt, "\"},\"finish_reason\":null}]}\n\n");
     bool ok = send_all(c->fd, pkt.data, pkt.len);
@@ -525,10 +708,10 @@ static bool sse_emit_delta(stream_ctx_t *c, const char *field, const char *txt, 
 static bool sse_emit_tc_start(stream_ctx_t *c, int idx, const char *tc_id, const char *name) {
     if (!c->client_alive) return false;
     sbuf_t pkt = {0};
-    sbuf_appendf(&pkt, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
+    sbuf_appendf(&pkt, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
                        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":\"%s\","
                        "\"type\":\"function\",\"function\":{\"name\":\"",
-                 c->req_id, c->model_id, idx, tc_id);
+                 c->req_id, c->created, c->model_id, idx, tc_id);
     sbuf_append_json_esc(&pkt, name, strlen(name));
     sbuf_appends(&pkt, "\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
     bool ok = send_all(c->fd, pkt.data, pkt.len);
@@ -540,16 +723,89 @@ static bool sse_emit_tc_start(stream_ctx_t *c, int idx, const char *tc_id, const
 static bool sse_emit_tc_args(stream_ctx_t *c, int idx, const char *txt, size_t len) {
     if (!txt || len == 0 || !c->client_alive) return c->client_alive;
     sbuf_t pkt = {0};
-    sbuf_appendf(&pkt, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
+    sbuf_appendf(&pkt, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
                        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,"
                        "\"function\":{\"arguments\":\"",
-                 c->req_id, c->model_id, idx);
+                 c->req_id, c->created, c->model_id, idx);
     sbuf_append_json_esc(&pkt, txt, len);
     sbuf_appends(&pkt, "\"}}]},\"finish_reason\":null}]}\n\n");
     bool ok = send_all(c->fd, pkt.data, pkt.len);
     sbuf_free(&pkt);
     if (!ok) c->client_alive = false;
     return ok;
+}
+
+static bool sse_emit_for_state(stream_ctx_t *c, int st, int tc_idx, const char *txt, size_t len) {
+    if (len == 0 || !c->stream) return c->client_alive;
+    if (st == PST_THINK) return sse_emit_delta(c, "reasoning_content", txt, len);
+    if (st == PST_TC_ARGS) {
+        if (tc_idx >= 0 && tc_idx < c->n_tcs) return sse_emit_tc_args(c, tc_idx, txt, len);
+        return c->client_alive;
+    }
+    return sse_emit_delta(c, "content", txt, len);
+}
+
+static size_t utf8_complete_prefix(const unsigned char *buf, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char b = buf[i];
+        size_t need = 1;
+        if (b < 0x80) need = 1;
+        else if ((b & 0xE0) == 0xC0) need = 2;
+        else if ((b & 0xF0) == 0xE0) need = 3;
+        else if ((b & 0xF8) == 0xF0) need = 4;
+        else need = 1; // stray continuation/invalid byte: emit immediately so stream never stalls
+        if (i + need > len) break;
+        i += need;
+    }
+    return i;
+}
+
+static bool sse_flush_utf8(stream_ctx_t *c) {
+    if (!c->stream || c->u8_len == 0) { c->u8_len = 0; return c->client_alive; }
+    bool ok = sse_emit_for_state(c, c->u8_state, c->u8_tc, (const char *)c->u8, c->u8_len);
+    c->u8_len = 0;
+    return ok;
+}
+
+static bool sse_push_utf8(stream_ctx_t *c, int st, int tc_idx, const char *bytes, size_t len) {
+    if (!c->stream || len == 0) return c->client_alive;
+    if (c->u8_len > 0 && (c->u8_state != st || c->u8_tc != tc_idx)) {
+        if (!sse_flush_utf8(c)) return false;
+    }
+    c->u8_state = st;
+    c->u8_tc = tc_idx;
+
+    unsigned char tmp[512];
+    size_t off = 0;
+    while (off < len) {
+        size_t take = len - off;
+        if (c->u8_len + take > sizeof(tmp)) take = sizeof(tmp) - c->u8_len;
+        if (c->u8_len > 0) memcpy(tmp, c->u8, c->u8_len);
+        memcpy(tmp + c->u8_len, bytes + off, take);
+        size_t tot = c->u8_len + take;
+        size_t emit = utf8_complete_prefix(tmp, tot);
+        if (emit > 0) {
+            if (!sse_emit_for_state(c, st, tc_idx, (const char *)tmp, emit)) {
+                c->u8_len = 0;
+                return false;
+            }
+        }
+        size_t rem = tot - emit;
+        if (rem > sizeof(c->u8)) {
+            // Impossible for valid UTF-8 (rem <= 3), safeguard against malformed tail
+            if (!sse_emit_for_state(c, st, tc_idx, (const char *)(tmp + emit), rem)) {
+                c->u8_len = 0;
+                return false;
+            }
+            c->u8_len = 0;
+        } else {
+            if (rem > 0) memcpy(c->u8, tmp + emit, rem);
+            c->u8_len = rem;
+        }
+        off += take;
+    }
+    return true;
 }
 
 static bool nano_srv_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
@@ -564,29 +820,36 @@ static bool nano_srv_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
     if (c->t_first_tok_ns == 0) c->t_first_tok_ns = jko_now_ns();
 
     // Pure raw token-ID transitions (100% immune to literal strings in generated code!)
-    if (tok_id == TOK_THINK_OPEN)  { c->state = PST_THINK;   return true; }
-    if (tok_id == TOK_THINK_CLOSE) { c->state = PST_CONTENT; return true; }
+    if (tok_id == TOK_THINK_OPEN)  { if (!sse_flush_utf8(c)) return false; c->state = PST_THINK;   return true; }
+    if (tok_id == TOK_THINK_CLOSE) { if (!sse_flush_utf8(c)) return false; c->state = PST_CONTENT; return true; }
     if (tok_id == TOK_TOOL_CALLS)  {
+        if (!sse_flush_utf8(c)) return false;
         c->state = PST_TC_NAME;
         c->pending_name.len = 0;
         if (c->pending_name.data) c->pending_name.data[0] = '\0';
+        c->pending_name_toks.len = 0;
         return true;
     }
     if (tok_id == TOK_ARGS) {
-        if (c->n_tcs < 16) {
+        if (!sse_flush_utf8(c)) return false;
+        if (c->n_tcs < NANO_MAX_TCS) {
             int idx = c->n_tcs++;
             c->cur_tc = idx;
-            snprintf(c->tcs[idx].id, sizeof(c->tcs[idx].id), "call_%s_%d", c->req_id + 14, idx);
+            snprintf(c->tcs[idx].id, sizeof(c->tcs[idx].id), "call_nano_%s_%d", c->req_id + 14, idx);
             // Trim whitespace from tool name
             const char *nm = c->pending_name.data ? c->pending_name.data : "";
             size_t nl = c->pending_name.len;
             while (nl > 0 && (*nm == ' ' || *nm == '\n' || *nm == '\r' || *nm == '\t')) { nm++; nl--; }
             while (nl > 0 && (nm[nl - 1] == ' ' || nm[nl - 1] == '\n' || nm[nl - 1] == '\r' || nm[nl - 1] == '\t')) nl--;
             sbuf_append(&c->tcs[idx].name, nm, nl);
+            for (uint32_t k = 0; k < c->pending_name_toks.len; k++) u32buf_push(&c->tcs[idx].toks, c->pending_name_toks.data[k]);
+            u32buf_push(&c->tcs[idx].toks, TOK_ARGS);
             if (c->stream) {
                 if (!sse_emit_tc_start(c, idx, c->tcs[idx].id, c->tcs[idx].name.data ? c->tcs[idx].name.data : ""))
                     return false;
             }
+        } else {
+            c->cur_tc = -1;
         }
         c->state = PST_TC_ARGS;
         return true;
@@ -599,29 +862,25 @@ static bool nano_srv_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
 
     if (c->state == PST_THINK) {
         sbuf_append(&c->reasoning, utf8, len);
-        if (c->stream) return sse_emit_delta(c, "reasoning_content", utf8, len);
+        if (c->stream) return sse_push_utf8(c, PST_THINK, -1, utf8, len);
     } else if (c->state == PST_TC_NAME) {
         sbuf_append(&c->pending_name, utf8, len);
+        u32buf_push(&c->pending_name_toks, tok_id);
     } else if (c->state == PST_TC_ARGS) {
         if (c->cur_tc >= 0 && c->cur_tc < c->n_tcs) {
             sbuf_append(&c->tcs[c->cur_tc].args, utf8, len);
-            if (c->stream) return sse_emit_tc_args(c, c->cur_tc, utf8, len);
+            u32buf_push(&c->tcs[c->cur_tc].toks, tok_id);
+            if (c->stream) return sse_push_utf8(c, PST_TC_ARGS, c->cur_tc, utf8, len);
         }
     } else {
         sbuf_append(&c->content, utf8, len);
-        if (c->stream) return sse_emit_delta(c, "content", utf8, len);
+        u32buf_push(&c->content_toks, tok_id);
+        if (c->stream) return sse_push_utf8(c, PST_CONTENT, -1, utf8, len);
     }
     return true;
 }
 
 // ---------- Multi-Threaded HTTP Server with Engine Serialization ----------
-
-typedef struct {
-    nano_engine_t  *e;
-    pthread_mutex_t eng_mu;
-    uint64_t        req_seq;
-    const char     *telem_path;
-} nano_srv_t;
 
 typedef struct {
     nano_srv_t *srv;
@@ -680,32 +939,90 @@ static void *handle_conn(void *arg) {
     char *buf = read_http_request(fd, &req_len);
     if (!buf) { close(fd); return NULL; }
 
-    if (strncmp(buf, "GET /health", 11) == 0) {
-        const char *r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+    char method[16] = {0}, path[256] = {0};
+    sscanf(buf, "%15s %255s", method, path);
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        const char *r = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send_all(fd, r, strlen(r));
-    } else if (strncmp(buf, "GET /v1/models", 14) == 0) {
-        const char *mname = nano_model_name(srv->e);
-        char b[256];
-        int bl = snprintf(b, sizeof(b), "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\"}]}", mname);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+        pthread_mutex_lock(&srv->eng_mu);
+        nano_stats_t ls = srv->last_st;
+        uint64_t rseq = srv->req_seq;
+        pthread_mutex_unlock(&srv->eng_mu);
+        char b[512];
+        int bl = snprintf(b, sizeof(b),
+            "{\"status\":\"ok\",\"engine\":\"jaikooo-nano\",\"model\":\"%s\","
+            "\"max_ctx\":%u,\"mtp\":%s,\"requests_total\":%llu,"
+            "\"decode_tps\":%.2f,\"prefill_tps\":%.1f}",
+            nano_model_name(srv->e), nano_max_ctx(srv->e),
+            nano_has_mtp(srv->e) ? "true" : "false",
+            (unsigned long long)rseq, ls.decode_tps, ls.prefill_tps);
         char hdr[256];
-        int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", bl);
+        int hl = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", bl);
         send_all(fd, hdr, (size_t)hl);
         send_all(fd, b, (size_t)bl);
-    } else if (strncmp(buf, "POST /v1/sessions/reset", 23) == 0) {
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
+        pthread_mutex_lock(&srv->eng_mu);
+        nano_stats_t ls = srv->last_st;
+        uint64_t rseq = srv->req_seq;
+        uint64_t tp = srv->tot_prompt_toks;
+        uint64_t tc = srv->tot_cached_toks;
+        pthread_mutex_unlock(&srv->eng_mu);
+        double watts = jko_sys_read_watts();
+        double rss   = jko_sys_read_rss_mib();
+        double hit_pct = tp ? (100.0 * (double)tc / (double)tp) : 0.0;
+        char mb[1536];
+        int ml = snprintf(mb, sizeof(mb),
+            "# TYPE jaikooo_nano_decode_tps gauge\njaikooo_nano_decode_tps %.2f\n"
+            "# TYPE jaikooo_nano_prefill_ms gauge\njaikooo_nano_prefill_ms %.2f\n"
+            "# TYPE jaikooo_nano_prefill_tps gauge\njaikooo_nano_prefill_tps %.1f\n"
+            "# TYPE jaikooo_nano_spec_al gauge\njaikooo_nano_spec_al %.2f\n"
+            "# TYPE jaikooo_nano_cache_hit_pct gauge\njaikooo_nano_cache_hit_pct %.2f\n"
+            "# TYPE jaikooo_nano_gpu_gib gauge\njaikooo_nano_gpu_gib %.2f\n"
+            "# TYPE jaikooo_nano_rss_mib gauge\njaikooo_nano_rss_mib %.1f\n"
+            "# TYPE jaikooo_nano_watts gauge\njaikooo_nano_watts %.1f\n"
+            "# TYPE jaikooo_nano_requests_total counter\njaikooo_nano_requests_total %llu\n",
+            ls.decode_tps, ls.prefill_ms, ls.prefill_tps, ls.spec_accept_len, hit_pct,
+            ls.gpu_gib, rss, watts > 0.0 ? watts : 0.0, (unsigned long long)rseq);
+        char hdr[256];
+        int hl = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", ml);
+        send_all(fd, hdr, (size_t)hl);
+        send_all(fd, mb, (size_t)ml);
+    } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0)) {
+        const char *mname = nano_model_name(srv->e);
+        char b[256];
+        int bl = snprintf(b, sizeof(b), "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"ninmu-labs\"}]}", mname);
+        char hdr[256];
+        int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", bl);
+        send_all(fd, hdr, (size_t)hl);
+        send_all(fd, b, (size_t)bl);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/sessions/reset") == 0) {
         g_nano_cancel = 1;
         pthread_mutex_lock(&srv->eng_mu);
         g_nano_cancel = 0;
         nano_sessions_reset(srv->e);
+        tc_cache_clear(srv);
         pthread_mutex_unlock(&srv->eng_mu);
-        const char *r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"reset\": true}";
+        const char *r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"status\":\"reset\",\"reset\":true}";
         send_all(fd, r, strlen(r));
-    } else if (strstr(buf, "POST /v1/chat/completions") || strstr(buf, "POST /v1/completions")) {
+    } else if (strcmp(method, "POST") == 0 &&
+               (strncmp(path, "/v1/chat/completions", 20) == 0 || strncmp(path, "/v1/completions", 15) == 0)) {
         const char *body = strstr(buf, "\r\n\r\n");
         body = body ? body + 4 : "{}";
 
         bool stream = false;
         const char *sv = json_obj_get(body, "stream");
         if (sv && strncmp(skip_ws(sv), "true", 4) == 0) stream = true;
+
+        bool include_usage = false;
+        const char *so = json_obj_get(body, "stream_options");
+        if (so && *skip_ws(so) == '{') {
+            const char *iu = json_obj_get(so, "include_usage");
+            if (iu && strncmp(skip_ws(iu), "true", 4) == 0) include_usage = true;
+        }
 
         int max_toks = 4096;
         const char *mt = json_obj_get(body, "max_completion_tokens");
@@ -746,20 +1063,22 @@ static void *handle_conn(void *arg) {
 
         pthread_mutex_lock(&srv->eng_mu);
         uint64_t seq = ++srv->req_seq;
-        build_mistral_tokens(srv->e, body, enable_thinking, effort, &toks, &ckpt_hint);
+        build_mistral_tokens(srv, srv->e, body, enable_thinking, effort, &toks, &ckpt_hint);
 
         stream_ctx_t ctx = {0};
         ctx.fd = fd;
         ctx.stream = stream;
+        ctx.created = (long)time(NULL);
         ctx.model_id = nano_model_name(srv->e);
         ctx.state = PST_CONTENT;
         ctx.client_alive = true;
         ctx.t_req0_ns = t_req0;
         ctx.cur_tc = -1;
+        ctx.u8_tc = -1;
         snprintf(ctx.req_id, sizeof(ctx.req_id), "chatcmpl-nano-%llu", (unsigned long long)seq);
 
         if (stream) {
-            const char *sh = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            const char *sh = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
             if (!send_all(fd, sh, strlen(sh))) ctx.client_alive = false;
         }
 
@@ -768,22 +1087,42 @@ static void *handle_conn(void *arg) {
         if (toks.len > 0 && toks.len < mctx && ctx.client_alive) {
             nano_generate_cached(srv->e, toks.toks, toks.len, ckpt_hint, max_toks, &sp, nano_srv_tok_cb, &ctx, &st);
         }
+        if (stream && ctx.client_alive) sse_flush_utf8(&ctx);
         double ttft_ms = (ctx.t_first_tok_ns > t_req0) ? ((double)(ctx.t_first_tok_ns - t_req0) * 1e-6) : st.prefill_ms;
-        const char *fr = (ctx.n_tcs > 0) ? "tool_calls" : (st.hit_eos ? "stop" : "length");
+        const char *fr = (!st.hit_eos) ? "length" : ((ctx.n_tcs > 0) ? "tool_calls" : "stop");
+
+        // Record emitted content & tool-call exact tok_ids so Turn 2+ achieves 100% KV/GDP reuse
+        if (ctx.content.len > 0 && ctx.content_toks.len > 0) {
+            txt_cache_put(srv, ctx.content.data, ctx.content.len, ctx.content_toks.data, ctx.content_toks.len);
+        }
+        for (int i = 0; i < ctx.n_tcs; i++) {
+            const char *nm = ctx.tcs[i].name.data ? ctx.tcs[i].name.data : "";
+            const char *ag = (ctx.tcs[i].args.data && ctx.tcs[i].args.len) ? ctx.tcs[i].args.data : "{}";
+            tc_cache_put(srv, ctx.tcs[i].id, nm, ag, ctx.tcs[i].toks.data, ctx.tcs[i].toks.len);
+        }
+        srv->last_st = st;
+        srv->tot_prompt_toks += (uint64_t)(st.prompt_tokens > 0 ? st.prompt_tokens : 0);
+        srv->tot_cached_toks += (uint64_t)(st.prefix_cached_toks > 0 ? st.prefix_cached_toks : 0);
 
         // Optional JSONL telemetry record (compatible with run_braid_lh.py / run_nano_lh.py!)
         if (srv->telem_path) {
             FILE *tf = fopen(srv->telem_path, "a");
             if (tf) {
                 fprintf(tf,
-                    "{\"req_id\":\"%s\",\"prompt_tokens\":%d,\"prefix_cached_toks\":%d,\"generated_tokens\":%d,"
-                    "\"context_pos\":%d,\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,\"decode_ms\":%.2f,\"decode_tps\":%.2f,"
-                    "\"ttft_ms\":%.2f,\"spec_al\":%.3f,\"spec_steps\":%llu,\"tool_calls\":%d,"
-                    "\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"watts\":%.1f}\n",
-                    ctx.req_id, st.prompt_tokens, st.prefix_cached_toks, st.generated_tokens,
-                    st.prompt_tokens + st.generated_tokens, st.prefill_ms, st.prefill_tps,
-                    st.decode_s * 1000.0, st.decode_tps, ttft_ms, st.spec_accept_len,
-                    (unsigned long long)st.spec_steps, ctx.n_tcs, st.gpu_gib, st.rss_mib, st.watts);
+                    "{\"req_id\":\"%s\",\"stream\":%s,\"finish_reason\":\"%s\",\"prompt_tokens\":%d,"
+                    "\"prefix_cached_toks\":%d,\"generated_tokens\":%d,\"context_pos\":%d,"
+                    "\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,\"decode_ms\":%.2f,\"decode_tps\":%.2f,"
+                    "\"ttft_ms\":%.2f,\"spec_al\":%.3f,\"spec_steps\":%llu,\"spec_drafted\":%llu,"
+                    "\"spec_accepted\":%llu,\"mtp_calls\":%llu,\"plu_rounds\":%llu,\"tool_calls\":%d,"
+                    "\"hit_eos\":%s,\"context_exhausted\":%s,\"vram_gib\":%.2f,\"rss_mib\":%.1f,\"watts\":%.1f}\n",
+                    ctx.req_id, stream ? "true" : "false", fr, st.prompt_tokens,
+                    st.prefix_cached_toks, st.generated_tokens, st.prompt_tokens + st.generated_tokens,
+                    st.prefill_ms, st.prefill_tps, st.decode_s * 1000.0, st.decode_tps,
+                    ttft_ms, st.spec_accept_len, (unsigned long long)st.spec_steps,
+                    (unsigned long long)st.spec_drafted, (unsigned long long)st.spec_accepted,
+                    (unsigned long long)st.mtp_calls, (unsigned long long)st.plu_rounds, ctx.n_tcs,
+                    st.hit_eos ? "true" : "false", st.context_exhausted ? "true" : "false",
+                    st.gpu_gib, st.rss_mib, st.watts);
                 fclose(tf);
             }
         }
@@ -792,24 +1131,31 @@ static void *handle_conn(void *arg) {
         if (stream && ctx.client_alive) {
             sbuf_t tail = {0};
             sbuf_appendf(&tail,
-                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
-                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}\n\n"
-                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
-                "\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
-                "\"jaikooo_stats\":{\"prompt_tokens\":%d,\"prefix_cached_toks\":%d,\"generated_tokens\":%d,"
-                "\"prefill_ms\":%.2f,\"prefill_tps\":%.1f,\"decode_tps\":%.2f,\"spec_al\":%.2f,\"watts\":%.1f}}\n\n"
-                "data: [DONE]\n\n",
-                ctx.req_id, ctx.model_id, fr,
-                ctx.req_id, ctx.model_id, st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens,
-                st.prompt_tokens, st.prefix_cached_toks, st.generated_tokens,
-                st.prefill_ms, st.prefill_tps, st.decode_tps, st.spec_accept_len, st.watts);
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}\n\n",
+                ctx.req_id, ctx.created, ctx.model_id, fr);
+            if (include_usage) {
+                sbuf_appendf(&tail,
+                    "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+                    "\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                    "\"prompt_tokens_details\":{\"cached_tokens\":%d}},"
+                    "\"timings\":{\"prefill_ms\":%.2f,\"ttft_ms\":%.2f,\"prefill_tps\":%.1f,\"decode_ms\":%.2f,\"decode_tps\":%.2f},"
+                    "\"jaikooo_stats\":{\"prompt_tokens\":%d,\"prefix_cached_toks\":%d,\"generated_tokens\":%d,"
+                    "\"prefill_ms\":%.2f,\"prefill_tps\":%.1f,\"decode_tps\":%.2f,\"spec_al\":%.2f,\"watts\":%.1f}}\n\n",
+                    ctx.req_id, ctx.created, ctx.model_id,
+                    st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.prefix_cached_toks,
+                    st.prefill_ms, ttft_ms, st.prefill_tps, st.decode_s * 1000.0, st.decode_tps,
+                    st.prompt_tokens, st.prefix_cached_toks, st.generated_tokens,
+                    st.prefill_ms, st.prefill_tps, st.decode_tps, st.spec_accept_len, st.watts);
+            }
+            sbuf_appends(&tail, "data: [DONE]\n\n");
             send_all(fd, tail.data, tail.len);
             sbuf_free(&tail);
         } else if (!stream) {
             sbuf_t resp = {0};
-            sbuf_appendf(&resp, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"model\":\"%s\","
+            sbuf_appendf(&resp, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
                                 "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",",
-                         ctx.req_id, ctx.model_id);
+                         ctx.req_id, ctx.created, ctx.model_id);
             if (ctx.content.len > 0 || ctx.n_tcs == 0) {
                 sbuf_appends(&resp, "\"content\":\"");
                 if (ctx.content.data) sbuf_append_json_esc(&resp, ctx.content.data, ctx.content.len);
@@ -836,15 +1182,18 @@ static void *handle_conn(void *arg) {
                 sbuf_appends(&resp, "]");
             }
             sbuf_appendf(&resp,
-                "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
+                "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                "\"prompt_tokens_details\":{\"cached_tokens\":%d}},"
+                "\"timings\":{\"prefill_ms\":%.2f,\"ttft_ms\":%.2f,\"prefill_tps\":%.1f,\"decode_ms\":%.2f,\"decode_tps\":%.2f},"
                 "\"jaikooo_stats\":{\"prompt_tokens\":%d,\"prefix_cached_toks\":%d,\"generated_tokens\":%d,"
                 "\"prefill_ms\":%.2f,\"prefill_tps\":%.1f,\"decode_tps\":%.2f,\"spec_al\":%.2f,\"watts\":%.1f}}",
-                fr, st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens,
+                fr, st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.prefix_cached_toks,
+                st.prefill_ms, ttft_ms, st.prefill_tps, st.decode_s * 1000.0, st.decode_tps,
                 st.prompt_tokens, st.prefix_cached_toks, st.generated_tokens,
                 st.prefill_ms, st.prefill_tps, st.decode_tps, st.spec_accept_len, st.watts);
             char hdr[256];
             int hl = snprintf(hdr, sizeof(hdr),
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                 resp.len);
             send_all(fd, hdr, (size_t)hl);
             send_all(fd, resp.data, resp.len);
@@ -852,9 +1201,15 @@ static void *handle_conn(void *arg) {
         }
 
         sbuf_free(&ctx.content);
+        u32buf_free(&ctx.content_toks);
         sbuf_free(&ctx.reasoning);
         sbuf_free(&ctx.pending_name);
-        for (int i = 0; i < ctx.n_tcs; i++) { sbuf_free(&ctx.tcs[i].name); sbuf_free(&ctx.tcs[i].args); }
+        u32buf_free(&ctx.pending_name_toks);
+        for (int i = 0; i < ctx.n_tcs; i++) {
+            sbuf_free(&ctx.tcs[i].name);
+            sbuf_free(&ctx.tcs[i].args);
+            u32buf_free(&ctx.tcs[i].toks);
+        }
         free(toks.toks);
     } else {
         const char *r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -914,6 +1269,7 @@ int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const 
     g_nano_srv_fd = -1;
     close(srv_fd);
     pthread_mutex_lock(&srv.eng_mu);
+    tc_cache_clear(&srv);
     pthread_mutex_unlock(&srv.eng_mu);
     pthread_mutex_destroy(&srv.eng_mu);
     return 0;
