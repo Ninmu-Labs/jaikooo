@@ -25,6 +25,7 @@
 
 struct braid_tp {
     int             fd;
+    int             fd2;
     uint32_t        rank;
     uint32_t        world;
     uint32_t        wire_mode; /* TP_WIRE_FP32, TP_WIRE_BF16, or TP_WIRE_Q8 */
@@ -32,6 +33,18 @@ struct braid_tp {
     uint8_t        *rx_buf;
     size_t          buf_cap;
     uint64_t        comm_ns;
+    // Persistent 2nd-socket stripe worker thread (doubles USB4 full-duplex TCP throughput!)
+    pthread_t       s2_thr;
+    pthread_mutex_t s2_mu;
+    pthread_cond_t  s2_cv_go;
+    pthread_cond_t  s2_cv_done;
+    bool            s2_alive;
+    bool            s2_busy;
+    bool            s2_quit;
+    const void     *s2_tx;
+    void           *s2_rx;
+    size_t          s2_len;
+    int             s2_rc;
     // Dedicated async AllReduce worker thread (overlaps USB4 TCP with gfx1151 GPU compute!)
     pthread_t       async_thr;
     pthread_mutex_t async_mu;
@@ -261,7 +274,7 @@ static int exchange_full_duplex_to(int fd, const void *tx, void *rx, size_t len,
     const uint8_t *tp = (const uint8_t *)tx;
     uint8_t       *rp = (uint8_t *)rx;
     size_t sent = 0, recvd = 0;
-    uint64_t spin_until = allow_spin ? (tp_now_ns() + 500000ULL) : 0ULL; // 500 us adaptive spin covers full TB5 RTT!
+    uint64_t spin_until = allow_spin ? (tp_now_ns() + 350000ULL) : 0ULL; // 350 us adaptive spin covers USB4 RTT without starving ksoftirqd!
 
     while (sent < len || recvd < len) {
         bool progress = false;
@@ -310,6 +323,52 @@ static int exchange_full_duplex(int fd, const void *tx, void *rx, size_t len) {
     return exchange_full_duplex_to(fd, tx, rx, len, 120000, len <= 262144ULL);
 }
 
+static void *tp_s2_worker(void *arg) {
+    braid_tp_t *tp = (braid_tp_t *)arg;
+    pthread_mutex_lock(&tp->s2_mu);
+    for (;;) {
+        while (!tp->s2_busy && !tp->s2_quit) pthread_cond_wait(&tp->s2_cv_go, &tp->s2_mu);
+        if (tp->s2_quit) break;
+        const void *tx = tp->s2_tx;
+        void       *rx = tp->s2_rx;
+        size_t     len = tp->s2_len;
+        pthread_mutex_unlock(&tp->s2_mu);
+
+        int rc = exchange_full_duplex(tp->fd2, tx, rx, len);
+
+        pthread_mutex_lock(&tp->s2_mu);
+        tp->s2_rc   = rc;
+        tp->s2_busy = false;
+        pthread_cond_signal(&tp->s2_cv_done);
+    }
+    pthread_mutex_unlock(&tp->s2_mu);
+    return NULL;
+}
+
+static int exchange_striped(braid_tp_t *tp, const void *tx, void *rx, size_t len) {
+    if (!tp->s2_alive || tp->fd2 < 0 || len < 131072ULL) {
+        return exchange_full_duplex(tp->fd, tx, rx, len);
+    }
+    size_t half = (len >> 1) & ~63ULL;
+    size_t rem  = len - half;
+    pthread_mutex_lock(&tp->s2_mu);
+    tp->s2_tx   = (const uint8_t *)tx + half;
+    tp->s2_rx   = (uint8_t *)rx + half;
+    tp->s2_len  = rem;
+    tp->s2_rc   = 0;
+    tp->s2_busy = true;
+    pthread_cond_signal(&tp->s2_cv_go);
+    pthread_mutex_unlock(&tp->s2_mu);
+
+    int rc0 = exchange_full_duplex(tp->fd, tx, rx, half);
+
+    pthread_mutex_lock(&tp->s2_mu);
+    while (tp->s2_busy) pthread_cond_wait(&tp->s2_cv_done, &tp->s2_mu);
+    int rc1 = tp->s2_rc;
+    pthread_mutex_unlock(&tp->s2_mu);
+    return (rc0 == 0 && rc1 == 0) ? 0 : -1;
+}
+
 // Pipelined streaming BF16 AllReduce for large prefill payloads (>256 KB):
 // Packs 256 KB slices into tx_buf and unpacks completed 256 KB rx slices WHILE USB4 DMA runs!
 static int allreduce_bf16_pipelined(braid_tp_t *tp, float *buf, size_t n) {
@@ -328,6 +387,7 @@ static int allreduce_bf16_pipelined(braid_tp_t *tp, float *buf, size_t n) {
     f32_to_bf16_vec(buf, tx16, init_pack);
     packed_elems = init_pack;
 
+    uint64_t spin_until = tp_now_ns() + 1000000ULL;
     while (sent_bytes < wire_bytes || recvd_bytes < wire_bytes || unpacked_elems < n) {
         bool progress = false;
 
@@ -373,6 +433,7 @@ static int allreduce_bf16_pipelined(braid_tp_t *tp, float *buf, size_t n) {
         }
 
         if (!progress && (sent_bytes < wire_bytes || recvd_bytes < wire_bytes)) {
+            if (tp_now_ns() < spin_until) { _mm_pause(); continue; }
             struct pollfd pfd = {
                 .fd = tp->fd,
                 .events = (short)((sent_bytes < packed_elems * 2 ? POLLOUT : 0) | (recvd_bytes < wire_bytes ? POLLIN : 0))
@@ -408,6 +469,7 @@ static int allreduce_q8_pipelined(braid_tp_t *tp, float *buf, size_t n_blocks) {
     f32_to_q8_128_vec(buf, tp->tx_buf, init_pack);
     packed_blks = init_pack;
 
+    uint64_t spin_until = tp_now_ns() + 1000000ULL;
     while (sent_bytes < wire_bytes || recvd_bytes < wire_bytes || unpacked_blks < n_blocks) {
         bool progress = false;
 
@@ -451,6 +513,7 @@ static int allreduce_q8_pipelined(braid_tp_t *tp, float *buf, size_t n_blocks) {
         }
 
         if (!progress && (sent_bytes < wire_bytes || recvd_bytes < wire_bytes)) {
+            if (tp_now_ns() < spin_until) { _mm_pause(); continue; }
             struct pollfd pfd = {
                 .fd = tp->fd,
                 .events = (short)((sent_bytes < packed_blks * TP_Q8_BLK_BYTES ? POLLOUT : 0) | (recvd_bytes < wire_bytes ? POLLIN : 0))
@@ -564,7 +627,7 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
     int port = 19400;
     if (parse_host_port(bind_or_peer, host, sizeof(host), &port) != 0) return NULL;
 
-    int fd = -1;
+    int fd = -1, fd2 = -1;
     if (rank == 0) {
         int sfd = socket(AF_INET, SOCK_STREAM, 0);
         if (sfd < 0) { perror("tp socket"); return NULL; }
@@ -581,9 +644,10 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
             return NULL;
         }
         fprintf(stderr, "  [TP=2 Rank 0] Listening on %s:%d for Rank 1...\n", host[0] ? host : "0.0.0.0", port);
-        fd = accept(sfd, NULL, NULL);
+        fd  = accept(sfd, NULL, NULL);
+        fd2 = (fd >= 0) ? accept(sfd, NULL, NULL) : -1;
         close(sfd);
-        if (fd < 0) { perror("tp accept"); return NULL; }
+        if (fd < 0 || fd2 < 0) { perror("tp accept"); if (fd >= 0) close(fd); if (fd2 >= 0) close(fd2); return NULL; }
     } else {
         fprintf(stderr, "  [TP=2 Rank 1] Connecting to Rank 0 at %s:%d...\n", host, port);
         struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
@@ -600,17 +664,29 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
             if (fd >= 0) { close(fd); fd = -1; }
             usleep(100000);
         }
+        if (fd >= 0) {
+            for (int tries = 0; tries < 100; tries++) {
+                fd2 = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+                if (fd2 >= 0 && connect(fd2, res->ai_addr, res->ai_addrlen) == 0) break;
+                if (fd2 >= 0) { close(fd2); fd2 = -1; }
+                usleep(10000);
+            }
+        }
         freeaddrinfo(res);
-        if (fd < 0) { fprintf(stderr, "  [TP=2 Rank 1] Connection timed out\n"); return NULL; }
+        if (fd < 0 || fd2 < 0) { fprintf(stderr, "  [TP=2 Rank 1] Connection timed out\n"); if (fd >= 0) close(fd); return NULL; }
     }
 
     tune_tcp_sock(fd);
+    tune_tcp_sock(fd2);
     uint32_t hs_tx[3] = { TP_MAGIC, rank, wire_mode };
     uint32_t hs_rx[3] = { 0, 0, 0 };
-    if (exchange_full_duplex_to(fd, hs_tx, hs_rx, sizeof(hs_tx), 30000, false) != 0 ||
-        hs_rx[0] != TP_MAGIC || hs_rx[1] == rank) {
+    uint32_t hs2_rx[3] = { 0, 0, 0 };
+    if (exchange_full_duplex_to(fd,  hs_tx, hs_rx,  sizeof(hs_tx), 30000, false) != 0 ||
+        exchange_full_duplex_to(fd2, hs_tx, hs2_rx, sizeof(hs_tx), 30000, false) != 0 ||
+        hs_rx[0] != TP_MAGIC || hs_rx[1] == rank || hs2_rx[0] != TP_MAGIC) {
         fprintf(stderr, "  [TP=2] Handshake failed!\n");
         close(fd);
+        close(fd2);
         return NULL;
     }
 
@@ -621,12 +697,19 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
 
     braid_tp_t *tp = calloc(1, sizeof(*tp));
     tp->fd        = fd;
+    tp->fd2       = fd2;
     tp->rank      = rank;
     tp->world     = world;
     tp->wire_mode = eff_mode;
     tp->buf_cap   = 1024ULL * 5120ULL * sizeof(uint16_t); // pre-size for B=1024 BF16/Q8 (10.5 MiB)
     tp->tx_buf    = malloc(tp->buf_cap);
     tp->rx_buf    = malloc(tp->buf_cap);
+    pthread_mutex_init(&tp->s2_mu, NULL);
+    pthread_cond_init(&tp->s2_cv_go, NULL);
+    pthread_cond_init(&tp->s2_cv_done, NULL);
+    if (pthread_create(&tp->s2_thr, NULL, tp_s2_worker, tp) == 0) {
+        tp->s2_alive = true;
+    }
     pthread_mutex_init(&tp->async_mu, NULL);
     pthread_cond_init(&tp->async_cv_go, NULL);
     pthread_cond_init(&tp->async_cv_done, NULL);
@@ -634,7 +717,7 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
         tp->async_alive = true;
     }
     const char *wname = (eff_mode == TP_WIRE_Q8) ? "Q8_128 1.03B" : (eff_mode == TP_WIRE_BF16 ? "BF16 2B" : "FP32 exact");
-    fprintf(stderr, "  [TP=2 Rank %u] Link READY (%s AllReduce, AVX-512 pipelined + 500us spin + async overlap)\n",
+    fprintf(stderr, "  [TP=2 Rank %u] Link READY (%s AllReduce, 2-sock striped + 350us spin + async overlap)\n",
             rank, wname);
     return tp;
 }
@@ -656,7 +739,19 @@ void braid_tp_close(braid_tp_t *tp) {
         pthread_cond_destroy(&tp->async_cv_go);
         pthread_cond_destroy(&tp->async_cv_done);
     }
-    if (tp->fd >= 0) close(tp->fd);
+    if (tp->s2_alive) {
+        pthread_mutex_lock(&tp->s2_mu);
+        while (tp->s2_busy) pthread_cond_wait(&tp->s2_cv_done, &tp->s2_mu);
+        tp->s2_quit = true;
+        pthread_cond_signal(&tp->s2_cv_go);
+        pthread_mutex_unlock(&tp->s2_mu);
+        pthread_join(tp->s2_thr, NULL);
+        pthread_mutex_destroy(&tp->s2_mu);
+        pthread_cond_destroy(&tp->s2_cv_go);
+        pthread_cond_destroy(&tp->s2_cv_done);
+    }
+    if (tp->fd  >= 0) close(tp->fd);
+    if (tp->fd2 >= 0) close(tp->fd2);
     free(tp->tx_buf);
     free(tp->rx_buf);
     free(tp);
@@ -762,7 +857,7 @@ int braid_tp_allreduce_top2(braid_tp_t *tp, const float local_vals[2], const int
 int braid_tp_exchange_bytes(braid_tp_t *tp, const void *tx, void *rx, size_t len) {
     if (!tp || len == 0) return 0;
     uint64_t t0 = tp_now_ns();
-    int rc = exchange_full_duplex(tp->fd, tx, rx, len);
+    int rc = exchange_striped(tp, tx, rx, len);
     tp->comm_ns += tp_now_ns() - t0;
     return rc;
 }

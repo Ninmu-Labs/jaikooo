@@ -14,6 +14,7 @@ OBJ     := $(BUILD)/obj
 TARGET  := $(BUILD)/jaikooo
 BRAID   := $(BUILD)/jaikooo-braid
 NANO    := $(BUILD)/jaikooo-nano
+GLIMMER := $(BUILD)/jaikooo-glimmer
 SHLIB   := $(BUILD)/libjaikooo.so
 STLIB   := $(BUILD)/libjaikooo.a
 PKGCFG  := $(BUILD)/jaikooo.pc
@@ -23,6 +24,8 @@ HSACO2  := $(BUILD)/qwen4_ops.hsaco
 HSACO_DS41 := $(BUILD)/ds41_kernels.hsaco
 HSACO_NANO := $(BUILD)/nano_kernels.hsaco
 HSACO_NANO_ZST := $(BUILD)/nano_kernels.hsaco.zst
+HSACO_GLIM := $(BUILD)/glimmer_kernels.hsaco
+HSACO_GLIM_ZST := $(BUILD)/glimmer_kernels.hsaco.zst
 ASSETS     := $(BUILD)/assets.zst
 ASSETS_LIB := $(BUILD)/assets_lib.zst
 
@@ -58,7 +61,7 @@ LIB_API_OBJS   := $(patsubst src/%.c,$(OBJ)/%.o,$(LIB_API_SRCS))
 CLI_OBJS := $(HOT_OBJS) $(CORE_SIZE_OBJS) $(CLI_SIZE_OBJS)
 LIB_OBJS := $(HOT_OBJS) $(filter-out $(OBJ)/core/jko_assets.o,$(CORE_SIZE_OBJS)) $(OBJ)/core/jko_assets_lib.o $(LIB_API_OBJS)
 
-.PHONY: all lib braid nano install omarchy install-omarchy verify-omarchy verify clean test FORCE
+.PHONY: all lib braid nano glimmer install omarchy install-omarchy verify-omarchy verify clean test FORCE
 
 all: $(TARGET)
 
@@ -67,6 +70,20 @@ lib: $(SHLIB) $(STLIB) $(PKGCFG)
 braid: $(BRAID) $(HSACO0) $(HSACO_DS41)
 
 nano: $(NANO)
+
+glimmer: $(GLIMMER)
+
+$(HSACO_GLIM): src/kernels/gfx1151/glimmer_kernels.ll tools/gfx1151_build.py
+	@mkdir -p $(BUILD)
+	python3 tools/gfx1151_build.py src/kernels/gfx1151/glimmer_kernels.ll $@ $(BUILD)/glimmer_kernels.s
+
+$(HSACO_GLIM_ZST): $(HSACO_GLIM)
+	zstd -22 --ultra -q -f $< -o $@
+
+$(GLIMMER): $(HSACO_GLIM_ZST) src/glimmer/glimmer_assets.c src/glimmer/glimmer_engine.c src/glimmer/glimmer_server.c src/glimmer/glimmer_main.c src/glimmer/glimmer_engine.h src/braid/braid_tp.c src/braid/braid_tp.h src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c src/jaikooo.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS_SIZE) src/glimmer/glimmer_assets.c src/glimmer/glimmer_engine.c src/glimmer/glimmer_server.c src/glimmer/glimmer_main.c src/braid/braid_tp.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c -o $@ $(LDFLAGS)
+	@ls -lh $@
 
 $(HSACO_NANO): src/kernels/gfx1151/nano_kernels.ll src/kernels/gfx1151/nano_turbo.ll tools/gfx1151_build.py
 	@mkdir -p $(BUILD)
