@@ -6,9 +6,16 @@
   </picture>
 </h1>
 
-Run a 763B model or Mistral 5 Nano (95B-A7B) on an AMD Strix Halo mini PC. Connect a second one with a single 80 Gbps USB4 cable and DeepSeek-V4.1-Flash reaches **87.4 tok/s** while lossless Mistral 5 Nano hits **187.6 tok/s** on real repo edits, **182.6 tok/s** at 30.6K context, and **225.5 tok/s** across 8 concurrent sessions.
+Run Meta Muse Glimmer 1.5 (30B dense) on a $2,000 AMD Strix Halo mini PC at **174.5 tok/s** across six workloads. Connect a second PC with one USB4 cable and the mean rises to **220.6 tok/s**, including **245.8 tok/s** on a code edit and **770.8 tok/s** on a repository edit. The pair uses **8.63 GiB of shared GPU memory per PC** at 36,864 tokens, including the DFlash-2 drafter.
 
-`jaikooo` runs Qwen4-35B-A3B and Inkling 2 Mini. `jaikooo-braid` runs DeepSeek-V4.1-Flash across one or two machines. `jaikooo-nano` runs Mistral 5 Nano (NemoChonk-95B-A7B-Preview-MXFP4) across one or two machines in a standalone 163 KiB binary. Inference runs natively on Linux in C23 with hand-tuned `gfx1151` GPU kernels over AMD's HSA runtime. No Docker or PyTorch required.
+Four native Linux engines use C23 and hand-tuned `gfx1151` GPU kernels through AMD’s HSA runtime. No Docker or PyTorch required.
+
+| Engine | Models | Strix Halo PCs | Binary |
+| :--- | :--- | :---: | ---: |
+| `jaikooo-glimmer` | Meta Muse Glimmer 1.5 + DFlash-2 | 1–2 | 151 KiB |
+| `jaikooo-nano` | Mistral 5 Nano (95B-A7B) | 1–2 | 171 KiB |
+| `jaikooo-braid` | DeepSeek-V4.1-Flash (763B MoE) | 1–2 | 480 KiB |
+| `jaikooo` | Qwen4-35B-A3B and Inkling 2 Mini | 1 | 359 KiB |
 
 Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
@@ -23,9 +30,10 @@ Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
 ## Highlights
 
-- **Compact Linux binaries:** `jaikooo` is 359 KiB (`libjaikooo.so` is 290.5 KiB), `jaikooo-braid` is 480 KiB, and `jaikooo-nano` is 163 KiB, linking dynamically against `libhsa-runtime64` and `libzstd`. Cold start takes 1.7 s.
+- **Muse Glimmer 1.5** runs a dense 30B target and a five-layer drafter in 151 KiB of engine code. The 27 core LLVM IR kernels and five DFlash-2 kernels compile with zero scratch spills. GQA-16 WMMA FlashAttention-2 cuts single-PC 32K prefill from 134.0 s to 53.8 s. The OpenAI-compatible server translates native ATEM tool calls for coding agents.
+- **Compact Linux binaries** link against `libhsa-runtime64` and `libzstd`. Model files are separate. The core `jaikooo` server cold-starts in 1.7 s and its shared library `libjaikooo.so` is 290.5 KiB.
 - **Two-machine 763B MoE over one cable:** `jaikooo-braid` runs DeepSeek-V4.1-Flash-1214 directly from stock GGUFs at 37.0 tok/s on one Strix Halo, or 47.3–87.4 tok/s decode and 928.8–952.3 pp/s prefill across two machines over a single 80 Gbps USB4 cable on a stock Linux kernel, with 4-slot continuous batching.
-- **Two-machine 95B Mistral 5 Nano (`jaikooo-nano`, `v2.14.0`):** Runs unmodified stock `MXFP4` + lossless `Q8_0` weights in a 163 KiB binary across 1× (`124.5–149.7 tok/s`) or 2× Strix Halos over one 80 Gbps USB4 cable (`187.6 tok/s` repo edits, `182.6 tok/s` at 30.6K context, `225.5 tok/s` `S=8`, `955–1,076 pp/s` prefill, `~31 GiB` GTT/node) with **93.0% (40/42)** on 64K autonomous multi-file coding and bit-identical 1-node/2-node greedy parity (`451730eb569fd246`).
+- **Two-machine 95B Mistral 5 Nano (`jaikooo-nano`, `v2.14.0`):** Runs unmodified stock `MXFP4` + lossless `Q8_0` weights in a 171 KiB binary across 1× (`124.5–149.7 tok/s`) or 2× Strix Halos over one 80 Gbps USB4 cable (`187.6 tok/s` repo edits, `182.6 tok/s` at 30.6K context, `225.5 tok/s` `S=8`, `955–1,076 pp/s` prefill, `~31 GiB` GTT/node) with **93.0% (40/42)** on 64K autonomous multi-file coding and bit-identical 1-node/2-node greedy parity (`451730eb569fd246`).
 - **Higher precision and efficiency on single-node models:** On Qwen4-35B-A3B, `jaikooo` preserves lossless Q8_0 dense weights, passes executable coding tests where lower-precision `UD-Q4_K_XL` fails, and returns the first warm token sooner at lower power than `gufo`. On Inkling 2 Mini, `jaikooo` uses 235 MiB of host RAM and completes our 10-turn agentic suite 1.38× faster.
 - **4 GiB BIOS VRAM reservation:** A 4 GiB BIOS carve-out lets the GPU use up to 115.5 GiB of shared GTT memory on 128 GB machines, fitting up to 1M context (`--kv-q4`) in 23.66 GiB UMA with zero KV spill.
 - **OpenAI API and native library:** Streaming `/v1/chat/completions`, native `tools` (including incremental streaming DeepSeek-V4.1 DSML tool calling in `jaikooo-braid`), strict `json_schema` decoding at 188.8 tok/s, GPU vision (`--mmproj`), multi-session continuous batching with CoW/rolling KV prefix caching, `/v1/sessions/reset`, `/metrics`, `--telemetry-log`, and C, Python (`ctypes`), and Rust bindings.
@@ -48,9 +56,12 @@ Python and `llvm-libs` are used at build time to assemble `.hsaco` kernels, and 
 git clone https://github.com/Ninmu-Labs/jaikooo.git
 cd jaikooo
 
-make all lib braid nano
+make all lib braid nano glimmer
 make verify
-make install PREFIX=$HOME/.local
+make install PREFIX="$HOME/.local"
+# The install target currently covers the other three engines.
+install -Dm755 build/jaikooo-glimmer "$HOME/.local/bin/jaikooo-glimmer"
+export PATH="$HOME/.local/bin:$PATH"
 
 jaikooo doctor
 jaikooo probe
@@ -127,7 +138,7 @@ jaikooo-braid serve ~/models/deepseek-v4.1-flash-1214 \
 
 ### 4. Run Mistral 5 Nano (95B MoE) with `jaikooo-nano`
 
-`jaikooo-nano` is a standalone **163 KiB** binary with 38 zero-spill `gfx1151` Wave32 kernels covering Mistral 5 Nano's 3-stream Wide Residual (mHC), 32 Gated Delta Product (`num_householder=3`) layers with zero-snapshot ping-pong replay, 8 Sparse Lightning Indexer attention layers with zero-CPU-sync GPU radix Top-2048 selection, 28 512-expert MXFP4 MoE layers (128-bit fused `up -> softcap_relu_sqr -> Q8_32`), 32K active-session MTP + O(1) hash suffix/substitution speculative decoding, **2-node 80 Gbps USB4 `TP=2` with double-overlapped MoE AllReduce (`~31 GiB` GTT/node)**, and a production OpenAI-compatible HTTP/SSE server with rolling host-RAM prefix checkpoint caching and raw token-ID `[THINK]`/`[TOOL_CALLS]`/`[ARGS]` streaming.
+`jaikooo-nano` is a standalone **171 KiB** binary with 38 zero-spill `gfx1151` Wave32 kernels covering Mistral 5 Nano's 3-stream Wide Residual (mHC), 32 Gated Delta Product (`num_householder=3`) layers with zero-snapshot ping-pong replay, 8 Sparse Lightning Indexer attention layers with zero-CPU-sync GPU radix Top-2048 selection, 28 512-expert MXFP4 MoE layers (128-bit fused `up -> softcap_relu_sqr -> Q8_32`), 32K active-session MTP + O(1) hash suffix/substitution speculative decoding, **2-node 80 Gbps USB4 `TP=2` with double-overlapped MoE AllReduce (`~31 GiB` GTT/node)**, and a production OpenAI-compatible HTTP/SSE server with rolling host-RAM prefix checkpoint caching and raw token-ID `[THINK]`/`[TOOL_CALLS]`/`[ARGS]` streaming.
 
 Defaults to **100% lossless `--trunk q8`** (proven **90.0%–93.0% vs 69.5%** on 64K autonomous multi-file coding benchmarks); pass `--trunk i4-all` for opt-in turbo mode.
 
@@ -160,7 +171,70 @@ jaikooo-nano serve -m ~/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP
 
 </details>
 
+### 5. Run Meta Muse Glimmer 1.5 (30B dense) with `jaikooo-glimmer`
+
+For Glimmer alone, run `make glimmer` and use `./build/jaikooo-glimmer` directly. The examples below use the installed binary. Set these paths to your Q4_K G256 model and matching DFlash-2 GGUF on each PC.
+
+```bash
+MODEL=~/models/glimmer/target.gguf
+DRAFT=~/models/glimmer/dflash-2.gguf
+
+# One PC · raw batches, greedy parity, six workloads and 16K/32K prompts
+jaikooo-glimmer suite -m "$MODEL" --draft "$DRAFT" --long
+
+# One PC · OpenAI-compatible HTTP/SSE with native ATEM tool calling
+jaikooo-glimmer serve -m "$MODEL" --draft "$DRAFT" --ctx 65536 --port 11438
+```
+
+From another terminal, try the local API. Clients can pass standard OpenAI `tools` and receive `tool_calls` as JSON.
+
+```bash
+curl http://127.0.0.1:11438/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Muse-Glimmer-1.5-30B","messages":[{"role":"user","content":"Explain a ring buffer."}],"stream":true}'
+```
+
+For **two PCs over one USB4 cable**, stop the single-PC server and configure IP networking over USB4. Set `USB4_IP` on both PCs to the first PC’s USB4 IPv4 address. Start rank 0 first. Both ranks need the same model and drafter.
+
+```bash
+# First PC · listens for the worker and serves the local API
+jaikooo-glimmer serve -m "$MODEL" --draft "$DRAFT" --ctx 36864 --port 11438 \
+  --tp 2 --rank 0 --peer "${USB4_IP:?}:19420" --tp-wire q8
+
+# Second PC · worker
+jaikooo-glimmer worker -m "$MODEL" --draft "$DRAFT" --ctx 36864 \
+  --tp 2 --rank 1 --peer "${USB4_IP:?}:19420" --tp-wire q8
+```
+
+To benchmark the pair, replace `serve` with `suite` and `--ctx 36864 --port 11438` with `--long` on rank 0. Start the same worker on rank 1. Use the same wire format on both PCs.
+
 ## Benchmarks
+
+### Meta Muse Glimmer 1.5 (30B dense + DFlash-2)
+
+Each workload requests 128 tokens at temperature zero. The mean gives each workload equal weight. The repository edit copies much of the supplied C module, so prompt lookup can propose long runs of unchanged text.
+
+| Decode (tok/s) | 1 PC | 2 PCs · USB4 Q8 |
+| :--- | ---: | ---: |
+| Prose | 33.2 | 43.9 |
+| Code | 61.9 | 88.0 |
+| JSON table | 72.7 | 98.4 |
+| Code edit | 188.7 | 245.8 |
+| Repository edit | 635.3 | 770.8 |
+| Chat code | 55.5 | 76.8 |
+| **Six-workload mean** | **174.5** | **220.6** |
+
+| Setup | GTT per PC at `--ctx 36864` | 16K prefill / decode | 32K prefill / decode |
+| :--- | ---: | ---: | ---: |
+| 1 PC | 17.25 GiB | 671.6 pp/s / 298.9 tok/s | 608.8 pp/s / 271.3 tok/s |
+| 2 PCs · Q8 | 8.63 GiB | 782.3 pp/s / 393.2 tok/s | 700.3 pp/s / 344.8 tok/s |
+
+- **Memory** on one PC was 16.25 GiB at 8,192 tokens and 17.25 GiB at both 36,864 and 65,536. Two PCs split the target and drafter. `--tp-wire q8` sends GPU-packed Q8_32 for the target and BF16 for DFlash-2.
+- **Greedy parity** compares speculation off and on for a separate 64-token prose sample. The hashes matched within each tested setup, `4c4b2d45970f630d` on one PC and `6dce5786fe998494` on two with `--tp-wire bf16`. BF16 averaged **184.1 tok/s**, with 345.3 tok/s at 16K and 310.5 tok/s at 32K.
+- **Raw throughput** at `B=64` was 677.9 tok/s on one PC and 800.7 tok/s on two with Q8 (79.93 ms per step, including 15.85 ms of communication). This counts positions processed before speculative acceptance.
+- **64K Pi coding soak** on one PC generated 63,403 tokens across 49 requests. Glimmer passed 14/14 checks on `taskdag`, 18/18 on `ledgerkv` and 6/10 on `authproxy` (61.1% weighted score). It returned the exact needle at 62,705 prompt tokens and again on the follow-up, with a 99.97% cache hit and 138.8 ms to first token. No malformed ATEM calls or GPU errors were observed.
+
+[Read the engineering notes and full measurements](https://jaik.ooo/blog/muse-glimmer-15-two-mini-pcs/).
 
 ### Mistral 5 Nano (NemoChonk-95B-A7B-Preview-MXFP4)
 
