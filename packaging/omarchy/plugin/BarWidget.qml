@@ -14,7 +14,8 @@ BarWidget {
   // One entry per port. The first unit that is running, else enabled, is the one Start/Stop controls.
   property var servers: [
     { port: 11434, units: ["user/jaikooo.service", "system/jaikooo-serve.service"] },
-    { port: 11435, units: ["system/jaikooo-braid.service"] }
+    { port: 11435, units: ["system/jaikooo-braid.service"] },
+    { port: 11437, units: ["user/jaikooo-nano.service"] }
   ]
   property bool popupOpen: false
   property bool liveBarEnabled: setting("live", true) !== false
@@ -77,15 +78,17 @@ BarWidget {
     id: probe
     required property int port
     required property string path
-    signal received(var payload)
+    // curlCode is curl's exit code: 28 is a timeout, 7 a refused connection.
+    signal received(var payload, int curlCode)
     command: ["curl", "-q", "--noproxy", "*", "--fail", "--silent", "--max-time", "2",
-              "--max-filesize", "16384", "http://127.0.0.1:" + port + path]
+              "--max-filesize", "16384", "--write-out", "\n%{exitcode}", "http://127.0.0.1:" + port + path]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        const at = text.lastIndexOf("\n")
         let payload = null
-        try { payload = JSON.parse(text) } catch (e) {}
-        probe.received(payload)
+        try { payload = JSON.parse(text.slice(0, at)) } catch (e) {}
+        probe.received(payload, parseInt(text.slice(at + 1)) || 0)
       }
     }
   }
@@ -120,6 +123,7 @@ BarWidget {
     property bool online: false
     property bool busy: false
     property bool braid: false
+    property bool nano: false
     property string name: ""
     property real tps: 0
     property real memory: 0
@@ -156,19 +160,22 @@ BarWidget {
       controller.running = true
     }
     // A server deep in a long prompt can miss a reply or two, so one timeout does not mean it stopped.
-    function missed() {
+    function missed(curlCode) {
+      // Nano only answers between requests, so a timeout (not a refused connection) means it is generating.
+      if (nano && online && curlCode === 28) { busy = true; root.summarize(); return }
       misses++
       if (misses >= 3 || !online) { online = false; busy = false; lastTokens = -1 }
       root.summarize()
     }
-    function update(d) {
-      if (!d || typeof d.model !== "string" || !d.model.trim() || d.model.length > 256) { missed(); return }
+    function update(d, curlCode) {
+      if (!d || typeof d.model !== "string" || !d.model.trim() || d.model.length > 256) { missed(curlCode); return }
       misses = 0
       name = d.model.replace(/[\x00-\x1f\x7f]/g, " ").replace(/-\d{5}-of-\d{5}\.gguf$/, "").slice(0, 96)
       tps = root.metric(d.decode_tps)
       memory = root.metric(braid ? d.memory_gib : d.vram_gib)
       resident = root.metric(d.resident_pct)
       if (braid) busy = root.metric(d.active_slots) > 0
+      else if (nano) busy = false
       else {
         const tokens = root.metric(d.generated_tokens) + root.metric(d.context_pos)
         busy = lastTokens >= 0 && tokens !== lastTokens && tokens > 0
@@ -181,17 +188,18 @@ BarWidget {
     readonly property Probe health: Probe {
       port: server.port
       path: "/health"
-      onReceived: d => {
-        if (!d || d.status !== "ok") { server.missed(); return }
+      onReceived: (d, curlCode) => {
+        if (!d || d.status !== "ok") { server.missed(curlCode); return }
         server.braid = d.engine === "jaikooo-braid"
-        if (server.braid) server.update(d)
+        server.nano = d.engine === "jaikooo-nano"
+        if (server.braid || server.nano) server.update(d, curlCode)
         else telemetry.running = true
       }
     }
     readonly property Probe telemetry: Probe {
       port: server.port
       path: "/api/telemetry"
-      onReceived: d => server.update(d)
+      onReceived: (d, curlCode) => server.update(d, curlCode)
     }
     readonly property UnitProbe userProbe: UnitProbe {
       scope: "user"
