@@ -1441,9 +1441,9 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
                 snprintf(j, sizeof(j),
                          "{\"status\":\"ok\",\"engine\":\"jaikooo-braid\",\"model\":\"%s\","
                          "\"dspark\":%s,\"max_ctx\":%u,\"resident_pct\":%.1f,\"decode_tps\":%.2f,\"prefill_tps\":%.1f,"
-                         "\"active_slots\":%u,\"max_slots\":%u}",
+                         "\"active_slots\":%u,\"max_slots\":%u,\"memory_gib\":%.1f}",
                          mname, ds41_has_draft(eng) ? "true" : "false", ds41_max_ctx(eng),
-                         s.resident_pct, s.decode_tps, s.prefill_tps, n_active, max_sessions);
+                         s.resident_pct, s.decode_tps, s.prefill_tps, n_active, max_sessions, s.vram_gib);
                 send_http_json(cfd, 200, "OK", j);
                 close(cfd);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
@@ -1547,6 +1547,7 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
             }
         }
 
+        ds41_relieve_memory(eng); // no step is in flight here, idle or not
         if (n_active == 0U) continue;
 
         // Round-robin step ONE active slot per outer loop so /health & new arrivals stay instant!

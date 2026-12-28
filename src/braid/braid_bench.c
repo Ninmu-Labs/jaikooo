@@ -706,6 +706,7 @@ static int cmd_serve(int argc, char **argv) {
         fprintf(stderr, "Usage: jaikooo-braid serve <model_dir_or_shard0> [--bind 127.0.0.1] [--port 11434] [--sessions 1..4] [--vram-gib N] [--uma-gib auto|max|N] [--draft dspark.gguf] [--ctx N] [--telemetry-log path] [--tp 2 --rank 0|1 --listen|--peer host:port]\n");
         return (argc >= 3) ? 0 : 1;
     }
+    setvbuf(stdout, NULL, _IOLBF, 0); // keep load and memory messages visible in the journal
     const char *bind_host = "127.0.0.1";
     const char *telemetry_log = NULL;
     int port = 11434;

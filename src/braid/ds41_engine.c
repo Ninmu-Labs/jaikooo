@@ -5,6 +5,7 @@
 #include "ds41_engine.h"
 #include "ds41_quants.h"
 #include "braid_format.h"
+#include "braid_mem.h"
 #include "braid_pool.h"
 #include "braid_tp.h"
 #include "braid_uring.h"
@@ -476,7 +477,11 @@ struct ds41_engine {
     void   *t0_arenas[64];
     size_t  n_t0_arenas;
     void   *t1_arenas[128];
+    size_t  t1_arena_bytes[128];
     size_t  n_t1_arenas;
+    size_t  t1_exp_lo, t1_exp_hi;  /* [lo, hi) of t1_arenas hold evictable experts */
+    size_t  mem_headroom_kib;      /* RAM to leave free (0 = guard off) */
+    uint64_t mem_check_ns;
 
     // Global tensors & layers
     ds41_gpu_tensor_t tok_embd, output_norm, output;
@@ -876,6 +881,7 @@ typedef struct {
     size_t   cur_cap;
     size_t   total_alloc;
     size_t   budget;
+    size_t   reserve_kib; /* stop growing once free RAM would drop below this (0 = off) */
     bool     is_tier1;
     ds41_engine_t *eng;
 } bump_pool_t;
@@ -891,9 +897,24 @@ static void *bump_alloc(bump_pool_t *bp, size_t nbytes, size_t align) {
             chunk = (size_t)jkob_align_up(bp->budget - bp->total_alloc, 4096);
             if (chunk < nbytes) return NULL;
         }
+        if (bp->reserve_kib > 0) {
+            // GTT pages are committed on allocation, so MemAvailable here includes every earlier chunk
+            // and whatever other processes took since startup.
+            size_t avail = braid_mem_avail_kib();
+            if (!braid_mem_can_grow(avail, chunk >> 10, bp->reserve_kib)) {
+                printf("  [RAM-Safe] Tier-1 stopped at %.1f of %.1f GiB (%.1f GiB RAM left); the rest streams from NVMe\n",
+                       (double)bp->total_alloc / (double)(1ULL << 30), (double)bp->budget / (double)(1ULL << 30),
+                       (double)avail / (double)(1ULL << 20));
+                bp->budget = bp->total_alloc;
+                return NULL;
+            }
+        }
         void *mem = bp->is_tier1 ? braid_hsa_alloc_tier1_coarse(chunk) : braid_hsa_alloc_tier0(chunk);
         if (!mem) return NULL;
-        if (bp->is_tier1) bp->eng->t1_arenas[bp->eng->n_t1_arenas++] = mem;
+        if (bp->is_tier1) {
+            bp->eng->t1_arena_bytes[bp->eng->n_t1_arenas] = chunk;
+            bp->eng->t1_arenas[bp->eng->n_t1_arenas++]    = mem;
+        }
         else              bp->eng->t0_arenas[bp->eng->n_t0_arenas++] = mem;
         bp->cur_base = (uint8_t *)mem;
         bp->cur_used = 0;
@@ -996,18 +1017,8 @@ static void *load_hsaco_file(const char *path, size_t *sz) {
 }
 
 static size_t query_mem_avail_gib(void) {
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) return 32;
-    char line[256];
-    size_t kb = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "MemAvailable:", 13) == 0) {
-            kb = (size_t)strtoull(line + 13, NULL, 10);
-            break;
-        }
-    }
-    fclose(f);
-    return kb >> 20; // KiB -> GiB
+    size_t kib = braid_mem_avail_kib();
+    return kib ? kib >> 20 : 32U;
 }
 
 static void *ds41_alloc_cached(ds41_engine_t *e, size_t bytes) {
@@ -1230,10 +1241,8 @@ ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cf
         }
     }
     bool has_pt = kernel_has_iommu_pt();
-    // Wave 12D-1: Single-node 100%-resident IQ1_M 128 GB profile (--uma-gib max or single-node iommu=pt auto -> 4 GiB OS headroom!)
-    size_t os_headroom = (want_max_uma && (has_pt || cfg.force_uma)) ? 4U
-                       : (cfg.tp_size == 1U && has_pt && avail_gib >= 96U) ? (draft_gib == 0U ? 4U : 5U)
-                       : ((avail_gib >= 96U) ? 6U : ((avail_gib >= 64U) ? 8U : 12U));
+    // Only an explicit --uma-gib max may squeeze the OS; auto must stay safe beside other apps and servers.
+    size_t os_headroom = (want_max_uma && (has_pt || cfg.force_uma)) ? BRAID_HEADROOM_MAX_GIB : BRAID_HEADROOM_AUTO_GIB;
     size_t reserve_gib = (os_headroom + draft_gib) + t0_os_gib;
     size_t safe_cap    = (avail_gib > reserve_gib + 2U) ? (avail_gib - reserve_gib) : 2U;
     size_t iommu_cap   = cfg.draft_path ? 20U : 28U; // keep total Tier-1 GTT <= 28 GiB until reboot into iommu=pt!
@@ -1254,6 +1263,7 @@ ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cf
     ds41_engine_t *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
     e->max_ctx      = cfg.max_ctx;
+    e->mem_headroom_kib = cfg.force_uma ? 0U : BRAID_GIB_KIB(os_headroom);
     e->use_odirect  = cfg.use_odirect;
     e->use_tree     = cfg.use_tree;
     e->no_hot_cache = cfg.no_hot_cache;
@@ -1605,7 +1615,8 @@ ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cf
 
     // 3. Allocate Tier 0 (VRAM) dense spine + KV + Tier 0/1 single-copy routed experts!
     bump_pool_t t0_pool = { .budget = (10ULL + cfg.vram_expert_gib) << 30, .is_tier1 = false, .eng = e };
-    bump_pool_t t1_pool = { .budget = cfg.uma_expert_gib << 30,            .is_tier1 = true,  .eng = e };
+    bump_pool_t t1_pool = { .budget = cfg.uma_expert_gib << 30,            .is_tier1 = true,  .eng = e,
+                            .reserve_kib = cfg.force_uma ? 0U : BRAID_GIB_KIB(os_headroom + draft_gib) };
 
     size_t dense_bytes_loaded = 0;
     uint64_t t_load0 = jko_now_ns();
@@ -1813,6 +1824,7 @@ ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cf
 
     ds41_expert_loc_t **load_jobs = malloc((size_t)e->n_layers * e->n_experts * sizeof(*load_jobs));
     uint32_t n_load_jobs = 0;
+    e->t1_exp_lo = e->n_t1_arenas;
     size_t layer_t0_limit = (cfg.vram_expert_gib << 30) / e->n_layers;
     size_t layer_t1_limit = (cfg.uma_expert_gib  << 30) / e->n_layers;
     size_t layer_t0_used[DS41_MAX_LAYERS] = {0};
@@ -1935,6 +1947,7 @@ ds41_engine_t *ds41_load(const char *gguf_shard0_or_dir, const ds41_config_t *cf
             }
         }
     }
+    e->t1_exp_hi = e->n_t1_arenas;
     if (load_jobs && n_load_jobs > 0) {
         qsort(load_jobs, n_load_jobs, sizeof(*load_jobs), cmp_load_job);
         exp_load_ctx_t lctx = { .e = e, .jobs = load_jobs, .n_jobs = n_load_jobs, .cursor = 0 };
@@ -2374,6 +2387,64 @@ void ds41_reset_all_slots(ds41_engine_t *e) {
         }
     }
     if (orig < DS41_MAX_SLOTS && e->kv_slots[orig].allocated) ds41_switch_slot(e, orig);
+}
+
+// Hand Tier-1 blocks back to the OS when other programs need the RAM; their experts stream from NVMe instead.
+// Call only between ds41_session_step() calls: no dispatch may still reference an expert.
+size_t ds41_relieve_memory(ds41_engine_t *e) {
+    if (!e || e->mem_headroom_kib == 0 || e->tp_size != 1U) return 0;
+    uint64_t now = jko_now_ns();
+    if (now - e->mem_check_ns < 250000000ULL) return 0;
+    e->mem_check_ns = now;
+    size_t avail = braid_mem_avail_kib();
+    if (!braid_mem_must_shed(avail, e->mem_headroom_kib)) return 0;
+
+    jko_gpu_flush_sync(e->gpu, NULL);
+    size_t freed = 0;
+    while (avail < e->mem_headroom_kib) {
+        // Give up the least-used block. Later blocks were filled with colder experts, so they win ties.
+        size_t   best = SIZE_MAX;
+        uint64_t best_hits = UINT64_MAX;
+        for (size_t a = e->t1_exp_lo; a < e->t1_exp_hi; a++) {
+            if (!e->t1_arenas[a]) continue;
+            uintptr_t lo = (uintptr_t)e->t1_arenas[a], hi = lo + e->t1_arena_bytes[a];
+            uint64_t hits = 0;
+            for (uint32_t il = 0; il < e->n_layers; il++) {
+                for (uint32_t ex = 0; ex < e->n_experts; ex++) {
+                    const ds41_expert_loc_t *el = &e->layers[il].experts[ex];
+                    uintptr_t p = (uintptr_t)el->gate_gpu;
+                    if (el->tier == 2 && p >= lo && p < hi) hits += el->hit_cnt;
+                }
+            }
+            if (hits <= best_hits) { best_hits = hits; best = a; }
+        }
+        if (best == SIZE_MAX) break;
+        uintptr_t lo = (uintptr_t)e->t1_arenas[best], hi = lo + e->t1_arena_bytes[best];
+        for (uint32_t il = 0; il < e->n_layers; il++) {
+            for (uint32_t ex = 0; ex < e->n_experts; ex++) {
+                ds41_expert_loc_t *el = &e->layers[il].experts[ex];
+                uintptr_t p = (uintptr_t)el->gate_gpu;
+                if (el->tier != 2 || p < lo || p >= hi) continue;
+                el->tier = 0;
+                el->gate_gpu = el->up_gpu = el->down_gpu = NULL;
+                e->total_experts_resident--;
+                e->total_experts_nvme++;
+            }
+        }
+        braid_hsa_free(e->t1_arenas[best]);
+        e->t1_arenas[best] = NULL;
+        freed += e->t1_arena_bytes[best];
+        avail += e->t1_arena_bytes[best] >> 10; // count it now; the next check re-reads the real value
+    }
+    if (freed > 0) {
+        e->stats.resident_pct = 100.0 * (double)e->total_experts_resident /
+                                (double)(e->total_experts_resident + e->total_experts_nvme);
+        e->stats.vram_gib -= (double)freed / (double)(1ULL << 30);
+        printf("  [RAM-Safe] Low memory: released %.1f GiB of Tier-1; %.1f%% of experts resident, the rest stream from NVMe\n",
+               (double)freed / (double)(1ULL << 30), e->stats.resident_pct);
+        fflush(stdout);
+    }
+    return freed;
 }
 
 uint32_t ds41_max_ctx(const ds41_engine_t *e) {
