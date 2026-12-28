@@ -18,7 +18,7 @@ typedef struct {
 
 typedef struct {
     size_t   vram_expert_gib;   /* Tier 0 static VRAM budget for ultra-hot experts (default 14 GiB) */
-    size_t   uma_expert_gib;    /* Tier 1 zero-copy KFD/GTT UMA budget (0 = auto RAM-safe, leaves >=12 GiB free) */
+    size_t   uma_expert_gib;    /* Tier 1 zero-copy KFD/GTT UMA budget (0 = auto RAM-safe, leaves 12 GiB free) */
     bool     force_uma;         /* Bypass auto RAM-safe clamp on uma_expert_gib */
     uint32_t max_ctx;           /* Max sequence context (default 8192) */
     bool     use_engram;        /* Enable async io_uring NVMe Engram table (default true) */
@@ -90,6 +90,8 @@ ds41_stats_t ds41_last_stats(const ds41_engine_t *e);
 bool         ds41_has_draft(const ds41_engine_t *e);
 double       ds41_tp_comm_ms(const ds41_engine_t *e);
 uint32_t     ds41_max_ctx(const ds41_engine_t *e);
+// Release cached experts when free RAM runs low (returns bytes freed). Call only between session steps.
+size_t       ds41_relieve_memory(ds41_engine_t *e);
 void         ds41_reset_all_slots(ds41_engine_t *e);
 
 // Wave 12D: Multi-session C=1..4 zero-copy KV slot switching + quantum-steppable concurrent generation

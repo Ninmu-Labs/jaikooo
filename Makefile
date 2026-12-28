@@ -101,7 +101,7 @@ $(HSACO_DS41): src/kernels/gfx1151/ds41_kernels.ll src/kernels/gfx1151/ds41_phas
 	@mkdir -p $(BUILD)
 	python3 tools/gfx1151_build.py src/kernels/gfx1151/ds41_kernels.ll,src/kernels/gfx1151/ds41_phase2.ll,src/kernels/gfx1151/ds41_wave4.ll,src/kernels/gfx1151/ds41_wave5.ll,src/kernels/gfx1151/ds41_wave6.ll,src/kernels/gfx1151/ds41_wave7.ll,src/kernels/gfx1151/ds41_wave8.ll,src/kernels/gfx1151/ds41_wave8c.ll,src/kernels/gfx1151/ds41_wave9.ll,src/kernels/gfx1151/ds41_wave10.ll,src/kernels/gfx1151/ds41_wave11.ll,src/kernels/gfx1151/ds41_wave12.ll $@ $(BUILD)/ds41_kernels.s
 
-$(BRAID): src/braid/braid_uring.c src/braid/braid_pool.c src/braid/braid_tp.c src/braid/ds41_engine.c src/braid/braid_server.c src/braid/braid_bench.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c src/braid/braid_format.h src/braid/braid_uring.h src/braid/braid_pool.h src/braid/braid_tp.h src/braid/ds41_engine.h src/braid/ds41_quants.h src/jaikooo.h
+$(BRAID): src/braid/braid_uring.c src/braid/braid_pool.c src/braid/braid_tp.c src/braid/ds41_engine.c src/braid/braid_server.c src/braid/braid_bench.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c src/braid/braid_format.h src/braid/braid_uring.h src/braid/braid_pool.h src/braid/braid_tp.h src/braid/braid_mem.h src/braid/ds41_engine.h src/braid/ds41_quants.h src/jaikooo.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS_HOT) -DJKO_BRAID_TOK src/braid/braid_uring.c src/braid/braid_pool.c src/braid/braid_tp.c src/braid/ds41_engine.c src/braid/braid_server.c src/braid/braid_bench.c src/hal/hsa_kfd.c src/hal/sys_tune.c src/core/gguf.c src/core/tokenizer.c -o $@ $(LDFLAGS)
 	@ls -lh $@
@@ -201,6 +201,9 @@ verify: $(TARGET) $(SHLIB)
 	$(CC) -std=c23 -D_GNU_SOURCE -O2 -fsanitize=address,undefined -Wall -Wextra \
 		tests/formal/verify_cbatch_bfs.c -o $(BUILD)/verify_cbatch_bfs
 	./$(BUILD)/verify_cbatch_bfs
+	$(CC) -std=c23 -D_GNU_SOURCE -O2 -fsanitize=address,undefined -Wall -Wextra -Isrc \
+		tests/formal/verify_braid_mem.c -o $(BUILD)/verify_braid_mem
+	./$(BUILD)/verify_braid_mem
 	$(CC) -std=c23 -D_GNU_SOURCE -march=znver5 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Isrc -I/opt/rocm/include \
 		tests/formal/fuzz_parsers.c $(HOT_SRCS) $(CORE_SIZE_SRCS) $(LIB_API_SRCS) \
 		-o $(BUILD)/fuzz_parsers -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib -lhsa-runtime64 -lzstd -lm -pthread
@@ -209,7 +212,7 @@ verify: $(TARGET) $(SHLIB)
 		tests/formal/verify_gpu_oracle.c src/hal/sys_tune.c src/hal/hsa_kfd.c src/core/jko_assets.c \
 		-o $(BUILD)/verify_gpu_oracle -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib -lhsa-runtime64 -lzstd -lm -pthread
 	./$(BUILD)/verify_gpu_oracle
-	@rm -f $(BUILD)/verify_cbatch_bfs $(BUILD)/fuzz_parsers $(BUILD)/verify_gpu_oracle
+	@rm -f $(BUILD)/verify_cbatch_bfs $(BUILD)/verify_braid_mem $(BUILD)/fuzz_parsers $(BUILD)/verify_gpu_oracle
 
 test: $(TARGET)
 	./$(TARGET) probe
