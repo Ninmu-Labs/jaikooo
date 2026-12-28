@@ -39,10 +39,20 @@ if command -v omarchy >/dev/null; then
         mkdir -p "$(dirname "$dest")"
         cp -R "$src" "$dest"
     elif ! diff -qr "$src" "$dest" >/dev/null; then
-        echo "Kept the existing plugin. Compare $dest with $src to update it."
+        # Back up outside the plugins folder, or the shell would load both copies.
+        backup="$HOME/.local/state/jaikooo/omarchy-plugin-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$(dirname "$backup")"
+        if [[ -L $dest ]]; then
+            echo "Kept the linked plugin at $dest."
+        else
+            mv "$dest" "$backup"
+            cp -R "$src" "$dest"
+            echo "Updated the bar widget. The previous copy is in $backup."
+        fi
     fi
     omarchy plugin validate "$dest"
-    echo "Add the widget with omarchy bar put ninmu.jaikooo --section right"
+    # Leaves the widget where it is when it is already on the bar.
+    omarchy bar put ninmu.jaikooo --section right || echo "Add the widget with omarchy bar put ninmu.jaikooo --section right"
     skills="$HOME/.agents/skills"
     mkdir -p "$skills"
     if [[ ! -e $skills/jaikooo && ! -L $skills/jaikooo ]]; then

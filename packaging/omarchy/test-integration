@@ -24,10 +24,14 @@ python3 - <<'PY'
 import json, pathlib, re
 root = pathlib.Path("plugin")
 qml = (root / "BarWidget.qml").read_text()
-assert set(re.findall(r'strings.t\("([^"]+)"\)', qml)) == set(json.loads((root / "i18n/en.json").read_text()))
-assert re.findall(r'tooltipText: (.*)', qml) == ['strings.t("tooltip")']
-assert re.search(r'component Detail: Text \{[^}]*textFormat: Text.PlainText', qml)
-assert re.search(r'Detail \{\s+text: root.daemonOnline \? root.modelName', qml)
+keys = set(json.loads((root / "i18n/en.json").read_text()))
+used = set(re.findall(r'"([a-z]+(?:\.[a-z]+)?|controlError)"', qml))
+assert set(re.findall(r'strings.t\("([^"]+)"\)', qml)) <= keys
+assert keys <= used, keys - used
+tooltip = re.search(r'tooltipText: (.*?)\n    onPressed', qml, re.S).group(1)
+assert "strings.t(" in tooltip and ".name" not in tooltip
+assert re.search(r'component Label: Text \{[^}]*textFormat: Text.PlainText', qml)
+assert len(re.findall(r'(?<!function )server\.name\b', qml)) == 1
 PY
 
 prefix="$tmp/test prefix"
@@ -47,6 +51,14 @@ cat > "$prefix/bin/systemctl" <<'STUB'
 #!/bin/bash
 [[ $* == "--user daemon-reload" ]]
 STUB
+# Validate for real, but never touch the running bar.
+real_omarchy=$(command -v omarchy || true)
+if [[ -n $real_omarchy ]]; then
+    cat > "$prefix/bin/omarchy" <<STUB
+#!/bin/bash
+if [[ \$1 == bar ]]; then echo "\$*" >> "$tmp/bar"; else exec "$real_omarchy" "\$@"; fi
+STUB
+fi
 chmod +x "$prefix"/bin/*
 export PATH="$prefix/bin:$PATH"
 echo "keep" > "$HOME/.config/jaikooo/env"
@@ -56,6 +68,12 @@ grep -qx keep "$HOME/.config/jaikooo/env"
 [[ ! -e $HOME/.config/systemd/user/jaikooo.service ]]
 if command -v omarchy >/dev/null; then
     diff -r plugin "$HOME/.config/omarchy/plugins/ninmu.jaikooo"
+    grep -qx "bar put ninmu.jaikooo --section right" "$tmp/bar"
+    # An outdated copy is replaced and kept as a backup.
+    echo "old" > "$HOME/.config/omarchy/plugins/ninmu.jaikooo/BarWidget.qml"
+    jaikooo-setup
+    diff -r plugin "$HOME/.config/omarchy/plugins/ninmu.jaikooo"
+    grep -qx old "$HOME"/.local/state/jaikooo/omarchy-plugin-*/BarWidget.qml
     cmp skill/SKILL.md "$HOME/.agents/skills/jaikooo/SKILL.md"
 fi
 serve="$prefix/lib/jaikooo/jaikooo-serve"

@@ -190,7 +190,7 @@ install-omarchy: omarchy
 	install -Dm755 -t "$(STAGE)/bin" $(addprefix $(OMARCHY_DIR)/,jaikooo-setup jaikooo-tune-strix-halo jaikooo-models jaikooo-sanity)
 	install -Dm644 -t "$(STAGE)/share/jaikooo" $(OMARCHY_DIR)/hypr-jaikooo.*
 	install -Dm644 $(OMARCHY_DIR)/skill/SKILL.md "$(STAGE)/share/jaikooo/skill/SKILL.md"
-	install -Dm644 -t "$(STAGE)/share/jaikooo/omarchy-plugin" $(OMARCHY_DIR)/plugin/manifest.json $(OMARCHY_DIR)/plugin/BarWidget.qml
+	install -Dm644 -t "$(STAGE)/share/jaikooo/omarchy-plugin" $(OMARCHY_DIR)/plugin/manifest.json $(OMARCHY_DIR)/plugin/BarWidget.qml $(OMARCHY_DIR)/plugin/icon.png
 	install -Dm644 -t "$(STAGE)/share/jaikooo/omarchy-plugin/i18n" $(OMARCHY_DIR)/plugin/i18n/*.json
 
 verify: $(TARGET) $(SHLIB)
