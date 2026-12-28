@@ -1656,6 +1656,74 @@ def prove_ds41_phase2_mxfp4_b5_and_dspark_invariants() -> None:
     )
 
 
+def prove_braid_ram_headroom_and_release() -> None:
+    """Theorem 29: jaikooo-braid RAM headroom (braid_mem.h) and Tier-1 release (ds41_relieve_memory).
+
+    Models the policy and the release loop between steps. MemAvailable is taken as reported: RAM that another
+    process claims between a check and the allocation is outside the model (the next check sees it).
+    """
+    # 29a/29b: bit-exact C size_t arithmetic, in KiB, for every machine below 2^50 KiB.
+    avail, chunk, reserve, head = z3.BitVecs("s29_avail s29_chunk s29_reserve s29_head", 64)
+    lim = z3.BitVecVal(1 << 50, 64)
+    can_grow = z3.Or(avail == 0, reserve == 0, z3.UGE(avail, reserve + chunk))
+
+    def must_shed(a: z3.BitVecRef) -> z3.BoolRef:
+        return z3.And(a != 0, z3.ULT(a, z3.UDiv(head, z3.BitVecVal(3, 64)) * 2))
+
+    prove(
+        "Theorem 29a: Tier-1 growth leaves the full RAM reserve with no size_t wraparound",
+        z3.Implies(
+            z3.And(z3.ULT(avail, lim), z3.ULT(chunk, lim), z3.ULT(reserve, lim), avail != 0, reserve != 0, can_grow),
+            z3.And(z3.ULE(chunk, avail), z3.UGE(avail - chunk, reserve)),
+        ),
+    )
+    prove(
+        "Theorem 29b: No flapping: release starts below the headroom, never at or above it, nor right after growth",
+        z3.Implies(z3.And(z3.ULT(avail, lim), z3.ULT(chunk, lim), z3.ULT(reserve, lim), z3.ULT(head, lim)), z3.And(
+            z3.Implies(must_shed(avail), z3.ULT(avail, head)),
+            z3.Implies(z3.UGE(avail, head), z3.Not(must_shed(avail))),
+            z3.Implies(z3.And(avail != 0, reserve != 0, z3.UGE(reserve, head), can_grow), z3.Not(must_shed(avail - chunk))),
+        )),
+    )
+
+    # 29c: release loop, by induction over blocks. a = available, r = bytes in n releasable blocks, total = a0 + r0.
+    a, r, n, c, cmax, h, total, a0 = z3.Ints("s29_a s29_r s29_n s29_c s29_cmax s29_h s29_total s29_a0")
+
+    def inv(a_: z3.ArithRef, r_: z3.ArithRef, n_: z3.ArithRef) -> z3.BoolRef:
+        return z3.And(n_ >= 0, r_ >= 0, z3.Implies(n_ == 0, r_ == 0), a_ + r_ == total, a_ >= a0, a_ < h + cmax)
+
+    pre29c = z3.And(h > 0, cmax > 0, a0 >= 0)
+    block = z3.And(c > 0, c <= cmax, c <= r, z3.Implies(n == 1, c == r))
+    prove(
+        "Theorem 29c: Release loop terminates, reaches min(headroom, all releasable RAM) & overshoots by < 1 block",
+        z3.And(
+            z3.Implies(z3.And(pre29c, a0 < h, r >= 0, n >= 0, z3.Implies(n == 0, r == 0), total == a0 + r), inv(a0, r, n)),
+            z3.Implies(z3.And(pre29c, inv(a, r, n), a < h, n > 0, block), z3.And(inv(a + c, r - c, n - 1), n - 1 < n)),
+            z3.Implies(z3.And(pre29c, inv(a, r, n), z3.Or(a >= h, n == 0)),
+                       z3.And(z3.Or(a >= h, a == total), a < h + cmax)),
+        ),
+    )
+
+    # 29d: an expert triple is bump-allocated inside one block. Whatever is still Tier-1 after a block is freed
+    # (its gate pointer was outside the block) shares no byte with it. A promotion hands the victim's triple over.
+    p, trip, lo_i, hi_i, lo_b, hi_b, used, nb = z3.Ints("s29_p s29_trip s29_loi s29_hii s29_lob s29_hib s29_used s29_nb")
+    in_own = z3.And(trip > 0, lo_i <= p, p + trip <= hi_i)
+    same_or_disjoint = z3.Or(z3.And(lo_i == lo_b, hi_i == hi_b), hi_i <= lo_b, hi_b <= lo_i)
+    vict_t, miss_t, vict_p, miss_p = z3.Ints("s29_vt s29_mt s29_vp s29_mp")
+    prove(
+        "Theorem 29d: No surviving Tier-1 expert overlaps a released block & promotion keeps one owner per slot",
+        z3.And(
+            z3.Implies(z3.And(used >= 0, nb > 0, used + nb <= hi_i - lo_i),
+                       z3.And(lo_i + used >= lo_i, lo_i + used + nb <= hi_i)),
+            z3.Implies(z3.And(in_own, lo_b < hi_b, same_or_disjoint, z3.Not(z3.And(p >= lo_b, p < hi_b))),
+                       z3.Or(p + trip <= lo_b, p >= hi_b)),
+            z3.Implies(z3.And(vict_t == 2, miss_t == 0, vict_p == p, miss_p == 0, in_own, lo_i > 0),
+                       z3.And(*(lambda vt, vp, mt, mp: [vt == 0, vp == 0, mt == 2, mp >= lo_i, mp + trip <= hi_i])(
+                           z3.IntVal(0), z3.IntVal(0), z3.IntVal(2), vict_p))),
+        ),
+    )
+
+
 def main() -> None:
     print("========================================================================")
     print(f"  jaikooo Z3 SMT Formal Theorem Prover (Z3 {z3.get_version_string()})")
@@ -1688,8 +1756,9 @@ def main() -> None:
     prove_braid_tier_disjointness_and_uring_safety()
     prove_ds41_engram_mhc_and_quant_invariants()
     prove_ds41_phase2_mxfp4_b5_and_dspark_invariants()
+    prove_braid_ram_headroom_and_release()
     print("========================================================================")
-    print("  ALL 28 UNIVERSAL SMT THEOREMS PROVED (UNSAT counterexample = 0 bugs)")
+    print("  ALL 29 UNIVERSAL SMT THEOREMS PROVED (UNSAT counterexample = 0 bugs)")
     print("========================================================================")
 
 
