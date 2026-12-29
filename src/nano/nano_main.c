@@ -15,7 +15,7 @@
 
 static void print_usage(const char *argv0) {
     fprintf(stderr,
-        "jaikooo-nano v2.14.0 — Bare-Metal Mistral 5 Nano (95B-A7B) Engine for AMD Strix Halo (gfx1151)\n"
+        "jaikooo-nano v2.15.0 — Bare-Metal Mistral 5 Nano (95B-A7B) Engine for AMD Strix Halo (gfx1151)\n"
         "Usage:\n"
         "  %s verify -m <model.gguf> [-p <prompt>] [--trunk q8|i4|i4-all] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
         "  %s run    -m <model.gguf> [--mtp <mtp.gguf>] [-p <prompt>] [-n <toks>] [--trunk q8|i4|i4-all] [--temp <t>] [--no-plu] [--no-mtp] [--chat] [--tp 2 ...]\n"
