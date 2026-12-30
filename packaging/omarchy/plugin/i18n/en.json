@@ -28,6 +28,9 @@
   "models": "Models",
   "web": "Web chat",
   "copy": "Copy API URL",
+  "startup": "Start on startup",
+  "startup.on": "Loads %1",
+  "startup.off": "No model loads until you start one",
   "live": "Live stats in bar",
   "live.detail": "Checks the local servers every 5 seconds"
 }

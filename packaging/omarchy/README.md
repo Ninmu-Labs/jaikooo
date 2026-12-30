@@ -13,9 +13,10 @@ Alternatively run `makepkg -si` from this directory in a checkout, then run `jai
 Setup keeps existing model settings and user units. An older widget copy is replaced and backed up under `~/.local/state/jaikooo`. An old `~/.config/systemd/user/jaikooo.service` overrides the packaged unit. Check `systemctl --user cat jaikooo.service` and move an obsolete override aside before reloading.
 
 1. Run `jaikooo list` and choose a model with `jaikooo use <alias-or-file>`.
-2. Run `systemctl --user enable --now jaikooo.service` and open **Jaikooo Chat**. After changing models, restart the service when active requests have finished.
+2. Run `systemctl --user start jaikooo.service` and open **Jaikooo Chat**. After changing models, restart the service when active requests have finished.
 3. Setup puts the widget on the right of the bar. It shows generation speed while a model is working and turns red with the free RAM when memory runs low. Click it for memory, each server (core on port 11434, braid on 11435, nano on 11437) and Start/Stop; right-click opens chat when `jaikooo-chat` is installed. Start/Stop controls whichever unit runs the server: `jaikooo.service` and `jaikooo-nano.service` for your user, or the system units `jaikooo-serve.service` and `jaikooo-braid.service`, which ask for authorization. The widget polls loopback every five seconds, or two while open. Turn off **Live stats in bar** to stop background polling.
-4. For an optional shortcut, check `omarchy menu keybindings --print` before loading [hypr-jaikooo.lua](hypr-jaikooo.lua) from your bindings file. Use the path under your install prefix.
+4. No model loads when the computer starts unless you ask for it. Turn on **Start on startup** in the widget to pick a model, or use `jaikooo-startup choose`, `jaikooo-startup set <model>` and `jaikooo-startup off`. Only one model is ever set to load, and changing this leaves running servers alone. It covers your user services, not the system units. The main service has one model setting, so `jaikooo use` and the startup choice change the same model. Nano is offered when `jaikooo-nano.service` names its model with `-m`, and that unit needs an `[Install]` section. Glimmer has no service, so it is not offered.
+5. For an optional shortcut, check `omarchy menu keybindings --print` before loading [hypr-jaikooo.lua](hypr-jaikooo.lua) from your bindings file. Use the path under your install prefix.
 
 ## Chat and checks
 
