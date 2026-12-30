@@ -89,4 +89,41 @@ if env -i PATH="$PATH" JAIKOOO_ENGINE=braid JAIKOOO_MODEL="$tmp" JAIKOOO_SESSION
 else
     [[ $? == 78 ]]
 fi
+# Startup choice, against stub units and models. The real user manager is never called.
+(
+    s="$tmp/startup"; export HOME="$s/home" STATE="$s/state"
+    mkdir -p "$s/bin" "$STATE" "$HOME/models/m"
+    cp jaikooo-startup ../../tools/jaikooo-hub "$s/bin/"
+    cat > "$s/bin/systemctl" <<'STUB'
+#!/bin/bash
+[[ $1 == --user ]] || exit 9
+case $2 in
+    show)
+        if [[ $4 == *UnitFileState ]]; then [[ -e $STATE/$3 ]] && echo enabled || echo disabled
+        elif [[ $3 == jaikooo-nano.service ]]; then echo "{ argv[]=jaikooo-nano serve -m $HOME/models/m/NemoChonk-Nano-X.gguf --mtp x.gguf ; }"; fi ;;
+    enable) [[ ! -e $STATE/fail ]] && touch "$STATE/$3" ;;
+    disable) rm "$STATE/$3" ;;
+    *) exit 9 ;;
+esac
+STUB
+    chmod +x "$s/bin/systemctl"
+    export PATH="$s/bin:$PATH"
+    touch "$HOME/models/m/"{Qwen4-A-lossless.jko,Inkling-B.gguf,NemoChonk-Nano-X.gguf,NemoChonk-Nano-Other.gguf,mtp-NemoChonk-Nano-X.gguf,Muse-Glimmer-C.gguf}
+    [[ $(jaikooo-startup status --json) == '{"enabled": false, "model": ""}' ]]
+    [[ $(jaikooo-startup list | wc -l) == 3 ]]
+    jaikooo-startup set qwen4 >/dev/null
+    [[ $(ls "$STATE") == jaikooo.service ]]
+    grep -qx "JAIKOOO_MODEL=$HOME/models/m/Qwen4-A-lossless.jko" "$HOME/.config/jaikooo/env"
+    jaikooo-startup set nemochonk >/dev/null
+    [[ $(ls "$STATE") == jaikooo-nano.service ]]
+    [[ $(jaikooo-startup status --json) == '{"enabled": true, "model": "NemoChonk-Nano-X"}' ]]
+    if jaikooo-startup set glimmer 2>/dev/null; then exit 1; fi
+    if jaikooo-startup set n 2>/dev/null; then exit 1; fi
+    [[ $(ls "$STATE") == jaikooo-nano.service ]]
+    printf '0\n\n' | jaikooo-startup choose >/dev/null
+    [[ -z $(ls "$STATE") ]]
+    touch "$STATE/fail"
+    if jaikooo-startup set inkling >/dev/null 2>&1; then exit 1; fi
+    [[ $(ls "$STATE") == fail ]]
+)
 echo "Omarchy integration checks passed"

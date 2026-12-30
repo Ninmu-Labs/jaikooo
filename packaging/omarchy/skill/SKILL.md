@@ -12,4 +12,5 @@ Ninmu Labs · London, UK · [jaik.ooo](https://jaik.ooo) · sovereign.ai@jaik.oo
 - Open `jaikooo-chat` for streaming desktop chat. `jaikooo-sanity` runs the same four checks as **Sanity Check**. It sends three short prompts to the loaded model. Exit 0 means all passed.
 - Core serves the web UI at `/`, telemetry at `/api/telemetry` and `/metrics`, and final SSE statistics in `jaikooo_stats`. Braid reports active slots, residency and speed in `/health`, and final statistics in `timings`.
 - Select a model with `jaikooo use <alias-or-file>`. This rewrites `~/.config/jaikooo/env`. Restarting the service interrupts active work. Keep separate launch settings in `~/.config/jaikooo/serve.env`.
+- `jaikooo-startup status` shows which model loads when the computer starts. Change it only when asked, with `jaikooo-startup set <model>` or `jaikooo-startup off`.
 - Braid defaults to `--sessions 4 --uma-gib auto`. Set `JAIKOOO_UMA_GIB=max` only when the larger memory budget is intended. `JAIKOOO_TP_LISTEN` configures a rank-zero listener for a separately managed peer. `JAIKOOO_TP_INT8=1` adds `--tp-int8` for matching two-rank deployments.

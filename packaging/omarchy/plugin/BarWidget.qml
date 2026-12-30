@@ -22,6 +22,9 @@ BarWidget {
   property bool controlFailed: false
   property bool hasChat: false
   property bool hasModels: false
+  property bool hasStartup: false
+  property bool startupEnabled: false
+  property string startupModel: ""
 
   property real ramTotal: 0
   property real ramFree: 0
@@ -59,6 +62,7 @@ BarWidget {
   }
   function refreshUnits() {
     for (const s of rows) s.pollUnits()
+    if (hasStartup && !startup.running && !startupOff.running) startup.running = true
   }
 
   FileView {
@@ -236,13 +240,37 @@ BarWidget {
   // Only offer the desktop tools that are installed.
   Process {
     id: tools
-    command: ["sh", "-c", "command -v jaikooo-chat; command -v jaikooo-models"]
+    command: ["sh", "-c", "command -v jaikooo-chat; command -v jaikooo-models; command -v jaikooo-startup"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         root.hasChat = /\/jaikooo-chat$/m.test(text)
         root.hasModels = /\/jaikooo-models$/m.test(text)
+        root.hasStartup = /\/jaikooo-startup$/m.test(text)
+        if (root.popupOpen) root.refreshUnits()
       }
+    }
+  }
+  Process {
+    id: startup
+    command: ["jaikooo-startup", "status", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          const d = JSON.parse(text)
+          root.startupEnabled = d.enabled === true
+          root.startupModel = String(d.model || "").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 96)
+        } catch (e) {}
+      }
+    }
+  }
+  Process {
+    id: startupOff
+    command: ["jaikooo-startup", "off"]
+    onExited: code => {
+      root.controlFailed = code !== 0
+      startup.running = true
     }
   }
 
@@ -508,6 +536,20 @@ BarWidget {
             const s = root.rows.find(s => s.online)
             if (s) root.launch("printf %s http://127.0.0.1:" + s.port + "/v1 | wl-copy")
           }
+        }
+      }
+      Toggle {
+        visible: root.hasStartup
+        width: parent.width
+        label: strings.t("startup")
+        description: root.startupEnabled ? strings.t("startup.on").arg(root.startupModel) : strings.t("startup.off")
+        checked: root.startupEnabled
+        foreground: Commons.Color.popups.text
+        titleSize: Style.font.body
+        // Turning it on means choosing a model, so that opens the picker.
+        onClicked: {
+          if (!root.startupEnabled) root.launch("omarchy-launch-tui jaikooo-startup choose")
+          else if (!startupOff.running) startupOff.running = true
         }
       }
       Toggle {

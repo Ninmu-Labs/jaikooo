@@ -388,7 +388,7 @@ def scan_local_models() -> tuple[list[dict], list[str]]:
                 continue
             full = os.path.join(root, fn)
             low = fn.lower()
-            if "dflash" in low or "dspark" in low:
+            if "dflash" in low or "dspark" in low or low.startswith("mtp-"):
                 drafts.append(full)
                 continue
             if "ple-embd" in low or "mmproj" in low or "engram" in low:
@@ -406,6 +406,10 @@ def scan_local_models() -> tuple[list[dict], list[str]]:
                 kind = "Inkling2"
             elif "swift" in low:
                 kind = "Swift-Qwen4"
+            elif "nemochonk-nano" in low:
+                kind = "Nano"      # runs on jaikooo-nano
+            elif "glimmer" in low:
+                kind = "Glimmer"   # runs on jaikooo-glimmer
             else:
                 kind = "Qwen4"
             models.append({"path": full, "name": fn, "size": sz, "kind": kind})

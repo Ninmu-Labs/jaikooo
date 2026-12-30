@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Choose which model, if any, is loaded when the computer starts.
+
+At most one user service is enabled, so two models never load together.
+Nothing here starts or stops a server that is running now.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+CORE, NANO = "jaikooo.service", "jaikooo-nano.service"
+ENV = os.path.expanduser("~/.config/jaikooo/env")
+USAGE = "Usage: jaikooo-startup [status [--json] | list | set <model> | off | choose]"
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def show(unit, prop):
+    return systemctl("show", unit, f"--property={prop}", "--value").stdout.strip()
+
+
+def nano_model():
+    """The nano unit names its own model, so read it from there."""
+    found = re.search(r"\s(?:-m|--model)\s+(\S+\.gguf)", show(NANO, "ExecStart"))
+    return found[1] if found else ""
+
+
+def core_model():
+    try:
+        with open(ENV, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("JAIKOOO_MODEL="):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def enabled():
+    return [u for u in (CORE, NANO) if show(u, "UnitFileState") == "enabled"]
+
+
+def label(path):
+    return re.sub(r"(-\d{5}-of-\d{5})?\.(gguf|jko)$", "", os.path.basename(path))
+
+
+def hub(*args, **kwargs):
+    beside = os.path.join(os.path.dirname(os.path.realpath(__file__)), "jaikooo-hub")
+    path = beside if os.path.exists(beside) else shutil.which("jaikooo-hub")
+    if not path:
+        sys.exit("jaikooo-startup: jaikooo-hub is not installed")
+    return subprocess.run([path, *args], text=True, **kwargs)
+
+
+def choices():
+    """Models a user service can run, as (path, size, unit)."""
+    listed = hub("list", "--json", stdout=subprocess.PIPE, check=True).stdout
+    nano = os.path.realpath(nano_model()) if nano_model() else ""
+    out = []
+    for m in json.loads(listed)["models"]:
+        if m["kind"] == "Nano":
+            if os.path.realpath(m["path"]) == nano:
+                out.append((m["path"], m["size"], NANO))
+        elif m["kind"] != "Glimmer":
+            out.append((m["path"], m["size"], CORE))
+    return out
+
+
+def turn_off(units=(CORE, NANO)):
+    for unit in units:
+        if show(unit, "UnitFileState") == "enabled":
+            done = systemctl("disable", unit)
+            if done.returncode:
+                sys.exit(f"jaikooo-startup: could not disable {unit}: {done.stderr.strip()}")
+
+
+def turn_on(choice):
+    path, _, unit = choice
+    if unit == CORE and os.path.realpath(core_model() or "/") != os.path.realpath(path):
+        if hub("use", "--", path).returncode:
+            sys.exit(1)
+    # Turn the other one off first: a failure then leaves nothing enabled, not two models.
+    turn_off([u for u in (CORE, NANO) if u != unit])
+    done = systemctl("enable", unit)
+    if done.returncode:
+        sys.exit(f"jaikooo-startup: could not enable {unit}: {done.stderr.strip()}")
+    print(f"{label(path)} will load when the computer starts.")
+
+
+def status(as_json):
+    units = enabled()
+    models = [label(core_model() if u == CORE else nano_model()) for u in units]
+    if as_json:
+        print(json.dumps({"enabled": bool(units), "model": ", ".join(m for m in models if m)}))
+    elif units:
+        print("Loads on startup: " + ", ".join(m or u for m, u in zip(models, units)))
+    else:
+        print("No model loads on startup.")
+
+
+def show_choices(found):
+    on = enabled()
+    for n, (path, size, unit) in enumerate(found, 1):
+        current = unit in on and os.path.realpath(path) == os.path.realpath(
+            core_model() if unit == CORE else nano_model())
+        print(f" {'*' if current else ' '}{n:2}  {size / 2**30:6.1f} GiB  {label(path)}")
+
+
+def choose():
+    status(False)
+    found = choices()
+    print("\n   0  Do not load a model on startup")
+    show_choices(found)
+    answer = input("\nLoad on startup (number, Enter to keep) > ").strip()
+    if not answer:
+        return
+    if not answer.isdecimal() or int(answer) > len(found):
+        sys.exit("Not one of the choices.")
+    if int(answer) == 0:
+        turn_off()
+        status(False)
+    else:
+        turn_on(found[int(answer) - 1])
+
+
+def main(args):
+    if args in ([], ["status"], ["status", "--json"]):
+        status("--json" in args)
+    elif args == ["list"]:
+        show_choices(choices())
+    elif args == ["off"]:
+        turn_off()
+        status(False)
+    elif len(args) == 2 and args[0] == "set":
+        wanted = os.path.expanduser(args[1])
+        found = choices()
+        match = [c for c in found if os.path.realpath(c[0]) == os.path.realpath(wanted)] \
+            or [c for c in found if wanted.lower() in label(c[0]).lower()]
+        if len(match) != 1:
+            print("No model matches." if not match else "More than one model matches:", file=sys.stderr)
+            for c in match or found:
+                print("  " + c[0], file=sys.stderr)
+            sys.exit(1)
+        turn_on(match[0])
+    elif args == ["choose"]:
+        # Keep the terminal window open long enough to read the result.
+        try:
+            choose()
+        except SystemExit as e:
+            if isinstance(e.code, str):
+                print(e.code)
+        except (EOFError, KeyboardInterrupt):
+            return
+        try:
+            input("Press Enter to close.")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    else:
+        sys.exit(USAGE)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
