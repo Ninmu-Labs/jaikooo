@@ -23,6 +23,8 @@ BarWidget {
   property bool hasChat: false
   property bool hasModels: false
   property bool hasStartup: false
+  // Known only once systemd has answered. Until then the switch stays hidden.
+  property bool startupKnown: false
   property bool startupEnabled: false
   property string startupModel: ""
 
@@ -253,6 +255,7 @@ BarWidget {
   }
   Process {
     id: startup
+    property bool again: false
     command: ["jaikooo-startup", "status", "--json"]
     stdout: StdioCollector {
       waitForEnd: true
@@ -261,8 +264,14 @@ BarWidget {
           const d = JSON.parse(text)
           root.startupEnabled = d.enabled === true
           root.startupModel = String(d.model || "").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 96)
-        } catch (e) {}
+          root.startupKnown = true
+        } catch (e) { root.startupKnown = false }
       }
+    }
+    onExited: {
+      if (!again) return
+      again = false
+      running = true
     }
   }
   Process {
@@ -270,7 +279,9 @@ BarWidget {
     command: ["jaikooo-startup", "off"]
     onExited: code => {
       root.controlFailed = code !== 0
-      startup.running = true
+      // A check that began before the change shows the old state, so ask again after it.
+      if (startup.running) startup.again = true
+      else startup.running = true
     }
   }
 
@@ -539,7 +550,7 @@ BarWidget {
         }
       }
       Toggle {
-        visible: root.hasStartup
+        visible: root.hasStartup && root.startupKnown
         width: parent.width
         label: strings.t("startup")
         description: root.startupEnabled ? strings.t("startup.on").arg(root.startupModel) : strings.t("startup.off")

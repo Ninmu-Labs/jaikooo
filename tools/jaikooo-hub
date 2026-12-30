@@ -20,6 +20,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -378,6 +379,25 @@ def read_env_map() -> dict[str, str]:
     return out
 
 
+def model_kind(low: str, folder: str) -> str:
+    """Name the model family, which decides the engine that can run it."""
+    if "deepseek-v4" in low or "deepseek_v4" in low:
+        return "Braid-DS41"
+    if "inkling" in low:
+        return "Inkling2"
+    if "swift" in low:
+        return "Swift-Qwen4"
+    if "qwen4" in low:
+        return "Qwen4"
+    # These run on engines of their own, and are often saved under a plain name such as target.gguf.
+    for where in (low, folder):
+        if "glimmer" in where:
+            return "Glimmer"
+        if any(n in where for n in ("nemochonk-nano", "mistral5-nano", "mistral-5-nano")):
+            return "Nano"
+    return "Other"
+
+
 def scan_local_models() -> tuple[list[dict], list[str]]:
     models, drafts = [], []
     if not os.path.isdir(MODELS_ROOT):
@@ -387,31 +407,24 @@ def scan_local_models() -> tuple[list[dict], list[str]]:
             if not fn.endswith((".jko", ".gguf")):
                 continue
             full = os.path.join(root, fn)
+            if not os.path.isfile(full):   # e.g. a link to a model that was deleted
+                continue
             low = fn.lower()
             if "dflash" in low or "dspark" in low or low.startswith("mtp-"):
                 drafts.append(full)
                 continue
             if "ple-embd" in low or "mmproj" in low or "engram" in low:
                 continue
-            if any(f"-0000{n}-of-" in low for n in range(2, 10)):
+            shard = re.search(r"-(\d{5})-of-\d{5}", low)
+            if shard and int(shard[1]) != 1:
                 continue
             sz = os.path.getsize(full)
-            if "deepseek-v4" in low or "deepseek_v4" in low:
-                kind = "Braid-DS41"
+            kind = model_kind(low, os.path.basename(root).lower())
+            if kind == "Braid-DS41":
                 # Sum all shard sizes in directory for honest display
                 d = os.path.dirname(full)
                 sz = sum(os.path.getsize(os.path.join(d, x)) for x in os.listdir(d)
-                         if x.endswith(".gguf") and "dspark" not in x.lower() and "mmproj" not in x.lower())
-            elif "inkling" in low:
-                kind = "Inkling2"
-            elif "swift" in low:
-                kind = "Swift-Qwen4"
-            elif "nemochonk-nano" in low:
-                kind = "Nano"      # runs on jaikooo-nano
-            elif "glimmer" in low:
-                kind = "Glimmer"   # runs on jaikooo-glimmer
-            else:
-                kind = "Qwen4"
+                         if x.endswith(".gguf") and os.path.isfile(os.path.join(d, x)) and "dspark" not in x.lower() and "mmproj" not in x.lower())
             models.append({"path": full, "name": fn, "size": sz, "kind": kind})
     models.sort(key=lambda m: (0 if m["path"].endswith(".jko") else 1, m["name"].lower()))
     return models, drafts
@@ -488,8 +501,10 @@ def cmd_use(args) -> int:
         if same_dir:
             draft_path = same_dir[0]
         if not draft_path and not is_braid:
+            # Elsewhere, take only a drafter made for the same model family.
+            family = "inkling" if want == "dspark" else "qwen4"
             for d in drafts:
-                if want in os.path.basename(d).lower():
+                if want in os.path.basename(d).lower() and family in os.path.basename(d).lower():
                     draft_path = d
                     break
 
@@ -514,7 +529,7 @@ def cmd_use(args) -> int:
         if rc == 0:
             print("[+] Restarted systemd user service: jaikooo.service")
         else:
-            print("[!] Could not restart jaikooo.service (not active? Start with: systemctl --user enable --now jaikooo)")
+            print("[!] Could not restart jaikooo.service (not active? Start with: systemctl --user start jaikooo)")
     return 0
 
 

@@ -61,5 +61,8 @@ if command -v omarchy >/dev/null; then
 fi
 echo "Check hardware with jaikooo doctor"
 echo "Start with systemctl --user start jaikooo.service"
-echo "No model loads when the computer starts unless you pick one with jaikooo-startup choose"
+if [[ -x $here/jaikooo-startup ]]; then
+    "$here/jaikooo-startup" status || true
+    echo "Choose what loads when the computer starts with jaikooo-startup choose"
+fi
 echo "Open Jaikooo Chat in the launcher or run jaikooo-sanity"

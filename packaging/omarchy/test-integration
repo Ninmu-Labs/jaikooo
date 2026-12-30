@@ -97,33 +97,79 @@ fi
     cat > "$s/bin/systemctl" <<'STUB'
 #!/bin/bash
 [[ $1 == --user ]] || exit 9
+unit=${3:?}
 case $2 in
     show)
-        if [[ $4 == *UnitFileState ]]; then [[ -e $STATE/$3 ]] && echo enabled || echo disabled
-        elif [[ $3 == jaikooo-nano.service ]]; then echo "{ argv[]=jaikooo-nano serve -m $HOME/models/m/NemoChonk-Nano-X.gguf --mtp x.gguf ; }"; fi ;;
-    enable) [[ ! -e $STATE/fail ]] && touch "$STATE/$3" ;;
-    disable) rm "$STATE/$3" ;;
+        if [[ -e $STATE/nobus ]]; then echo "Failed to connect to bus" >&2; exit 1; fi
+        if [[ $4 == *UnitFileState ]]; then [[ -e $STATE/$unit ]] && echo enabled || echo disabled
+        elif [[ $unit == jaikooo-nano.service ]]; then echo "{ argv[]=jaikooo-nano serve -m $HOME/models/m/NemoChonk-Nano X.gguf --mtp x.gguf ; }"; fi ;;
+    enable)
+        [[ ! -e $STATE/fail ]] || exit 1
+        [[ -e $STATE/static ]] || touch "$STATE/$unit" ;;
+    disable) [[ -e $STATE/global ]] || rm "${STATE:?}/$unit" ;;
     *) exit 9 ;;
 esac
 STUB
     chmod +x "$s/bin/systemctl"
     export PATH="$s/bin:$PATH"
-    touch "$HOME/models/m/"{Qwen4-A-lossless.jko,Inkling-B.gguf,NemoChonk-Nano-X.gguf,NemoChonk-Nano-Other.gguf,mtp-NemoChonk-Nano-X.gguf,Muse-Glimmer-C.gguf}
+    touch "$HOME/models/m/"{Qwen4-A-lossless.jko,Inkling-B.gguf,"NemoChonk-Nano X.gguf",NemoChonk-Nano-Other.gguf}
+    touch "$HOME/models/m/"{mtp-NemoChonk-Nano-X.gguf,Muse-Glimmer-C.gguf,Llama-3.gguf}
+    mkdir "$HOME/models/glimmer" "$HOME/models/d"
+    touch "$HOME/models/glimmer/target.gguf" "$HOME/models/d/dspark-DeepSeek.gguf" "$HOME/models/d/DeepSeek-V4-D-000"{01,02,10,12}-of-00012.gguf
+    ln -s missing.gguf "$HOME/models/m/Qwen4-gone.gguf"
+    jaikooo-hub list --json | python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+assert "mtp-NemoChonk-Nano-X.gguf" in map(os.path.basename, d["drafts"])
+kinds = {m["name"]: m["kind"] for m in d["models"]}
+assert kinds["target.gguf"] == "Glimmer" and kinds["Llama-3.gguf"] == "Other", kinds'
+    refuses() { if jaikooo-startup "$@" >/dev/null 2>&1; then echo "Expected a failure: $*" >&2; exit 1; fi; }
     [[ $(jaikooo-startup status --json) == '{"enabled": false, "model": ""}' ]]
-    [[ $(jaikooo-startup list | wc -l) == 3 ]]
+    # Qwen4, Inkling, DeepSeek once, and the one Nano model its unit names.
+    [[ $(jaikooo-startup list | wc -l) == 4 ]]
     jaikooo-startup set qwen4 >/dev/null
     [[ $(ls "$STATE") == jaikooo.service ]]
     grep -qx "JAIKOOO_MODEL=$HOME/models/m/Qwen4-A-lossless.jko" "$HOME/.config/jaikooo/env"
     jaikooo-startup set nemochonk >/dev/null
     [[ $(ls "$STATE") == jaikooo-nano.service ]]
-    [[ $(jaikooo-startup status --json) == '{"enabled": true, "model": "NemoChonk-Nano-X"}' ]]
-    if jaikooo-startup set glimmer 2>/dev/null; then exit 1; fi
-    if jaikooo-startup set n 2>/dev/null; then exit 1; fi
+    [[ $(jaikooo-startup status --json) == '{"enabled": true, "model": "NemoChonk-Nano X"}' ]]
+    refuses set glimmer
+    refuses set target
+    refuses set n
     [[ $(ls "$STATE") == jaikooo-nano.service ]]
     printf '0\n\n' | jaikooo-startup choose >/dev/null
     [[ -z $(ls "$STATE") ]]
+    jaikooo-startup set nemochonk >/dev/null
+    jaikooo-startup set inkling >/dev/null
+    [[ $(ls "$STATE") == jaikooo.service ]]
+    # A DeepSeek drafter does not belong to Inkling.
+    if grep -q JAIKOOO_DRAFT "$HOME/.config/jaikooo/env"; then exit 1; fi
+    # The other model is off before the new one fails, and success is never claimed.
     touch "$STATE/fail"
-    if jaikooo-startup set inkling >/dev/null 2>&1; then exit 1; fi
+    refuses set nemochonk
     [[ $(ls "$STATE") == fail ]]
+    rm "${STATE:?}/fail"
+    touch "$STATE/static"
+    refuses set nemochonk
+    rm "${STATE:?}/static"
+    # A unit enabled for every user survives a user's own disable.
+    jaikooo-startup set qwen4 >/dev/null
+    touch "$STATE/global"
+    refuses off
+    refuses set nemochonk
+    [[ ! -e $STATE/jaikooo-nano.service ]]
+    rm "${STATE:?}/global"
+    touch "$STATE/nobus"
+    refuses off
+    refuses status --json
+    rm "${STATE:?}/nobus"
+    echo "JAIKOOO_MODEL=/elsewhere/Qwen4-S.jko" > "$HOME/.config/jaikooo/serve.env"
+    [[ $(jaikooo-startup status) == *Qwen4-S ]]
+    refuses set inkling
+    rm "${HOME:?}/.config/jaikooo/serve.env"
+    # Every command the widget runs has to exist.
+    grep -oP '(?<="jaikooo-startup", )[^]]+' plugin/BarWidget.qml | tr -d '",' > "$s/commands"
+    [[ $(wc -l < "$s/commands") == 2 ]]
+    while read -ra args; do jaikooo-startup "${args[@]}" < /dev/null >/dev/null; done < "$s/commands"
 )
 echo "Omarchy integration checks passed"

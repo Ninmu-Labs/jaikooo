@@ -12,7 +12,8 @@ import subprocess
 import sys
 
 CORE, NANO = "jaikooo.service", "jaikooo-nano.service"
-ENV = os.path.expanduser("~/.config/jaikooo/env")
+CONFIG = os.path.expanduser("~/.config/jaikooo")
+CORE_KINDS = ("Qwen4", "Swift-Qwen4", "Inkling2", "Braid-DS41")
 USAGE = "Usage: jaikooo-startup [status [--json] | list | set <model> | off | choose]"
 
 
@@ -21,28 +22,39 @@ def systemctl(*args):
 
 
 def show(unit, prop):
-    return systemctl("show", unit, f"--property={prop}", "--value").stdout.strip()
+    # A missing unit still succeeds here, so a failure means systemd itself did not answer.
+    done = systemctl("show", unit, f"--property={prop}", "--value")
+    if done.returncode:
+        sys.exit(f"jaikooo-startup: could not ask systemd about {unit}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def is_on(unit):
+    return show(unit, "UnitFileState").startswith("enabled")
 
 
 def nano_model():
     """The nano unit names its own model, so read it from there."""
-    found = re.search(r"\s(?:-m|--model)\s+(\S+\.gguf)", show(NANO, "ExecStart"))
+    found = re.search(r"\s(?:-m|--model)\s+(.+?\.gguf)(?=\s+-|\s*;)", show(NANO, "ExecStart"))
     return found[1] if found else ""
 
 
 def core_model():
-    try:
-        with open(ENV, encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("JAIKOOO_MODEL="):
-                    return line.split("=", 1)[1].strip().strip("\"'")
-    except OSError:
-        pass
-    return ""
+    """The unit reads env and then serve.env, so the last setting wins."""
+    model = ""
+    for name in ("env", "serve.env"):
+        try:
+            with open(os.path.join(CONFIG, name), encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("JAIKOOO_MODEL="):
+                        model = line.split("=", 1)[1].strip().strip("\"'")
+        except OSError:
+            pass
+    return model
 
 
 def enabled():
-    return [u for u in (CORE, NANO) if show(u, "UnitFileState") == "enabled"]
+    return [u for u in (CORE, NANO) if is_on(u)]
 
 
 def label(path):
@@ -59,46 +71,56 @@ def hub(*args, **kwargs):
 
 def choices():
     """Models a user service can run, as (path, size, unit)."""
-    listed = hub("list", "--json", stdout=subprocess.PIPE, check=True).stdout
+    listed = hub("list", "--json", stdout=subprocess.PIPE)
+    if listed.returncode:
+        sys.exit("jaikooo-startup: could not list the installed models")
     nano = os.path.realpath(nano_model()) if nano_model() else ""
     out = []
-    for m in json.loads(listed)["models"]:
+    for m in json.loads(listed.stdout)["models"]:
         if m["kind"] == "Nano":
             if os.path.realpath(m["path"]) == nano:
                 out.append((m["path"], m["size"], NANO))
-        elif m["kind"] != "Glimmer":
+        elif m["kind"] in CORE_KINDS:
             out.append((m["path"], m["size"], CORE))
     return out
 
 
 def turn_off(units=(CORE, NANO)):
     for unit in units:
-        if show(unit, "UnitFileState") == "enabled":
+        if is_on(unit):
             done = systemctl("disable", unit)
             if done.returncode:
                 sys.exit(f"jaikooo-startup: could not disable {unit}: {done.stderr.strip()}")
+            if is_on(unit):
+                sys.exit(f"jaikooo-startup: {unit} is still enabled outside your own settings. "
+                         f"Try: sudo systemctl --global disable {unit}")
 
 
 def turn_on(choice):
     path, _, unit = choice
-    if unit == CORE and os.path.realpath(core_model() or "/") != os.path.realpath(path):
-        if hub("use", "--", path).returncode:
-            sys.exit(1)
     # Turn the other one off first: a failure then leaves nothing enabled, not two models.
     turn_off([u for u in (CORE, NANO) if u != unit])
+    if unit == CORE and os.path.realpath(core_model() or "/") != os.path.realpath(path):
+        if hub("use", "--", path).returncode:
+            sys.exit("jaikooo-startup: could not select that model")
+        if os.path.realpath(core_model()) != os.path.realpath(path):
+            sys.exit(f"jaikooo-startup: JAIKOOO_MODEL in {CONFIG}/serve.env overrides this choice. Remove it first.")
     done = systemctl("enable", unit)
     if done.returncode:
         sys.exit(f"jaikooo-startup: could not enable {unit}: {done.stderr.strip()}")
+    # systemctl also succeeds for a unit without an [Install] section, which never starts by itself.
+    if not is_on(unit):
+        sys.exit(f"jaikooo-startup: {unit} cannot start by itself. Add an [Install] section with WantedBy=default.target.")
     print(f"{label(path)} will load when the computer starts.")
 
 
 def status(as_json):
     units = enabled()
-    models = [label(core_model() if u == CORE else nano_model()) for u in units]
+    models = [label(core_model() if u == CORE else nano_model()) or u.removesuffix(".service") for u in units]
     if as_json:
-        print(json.dumps({"enabled": bool(units), "model": ", ".join(m for m in models if m)}))
+        print(json.dumps({"enabled": bool(units), "model": ", ".join(models)}))
     elif units:
-        print("Loads on startup: " + ", ".join(m or u for m, u in zip(models, units)))
+        print("Loads on startup: " + ", ".join(models))
     else:
         print("No model loads on startup.")
 
@@ -140,6 +162,7 @@ def main(args):
         wanted = os.path.expanduser(args[1])
         found = choices()
         match = [c for c in found if os.path.realpath(c[0]) == os.path.realpath(wanted)] \
+            or [c for c in found if wanted.lower() == label(c[0]).lower()] \
             or [c for c in found if wanted.lower() in label(c[0]).lower()]
         if len(match) != 1:
             print("No model matches." if not match else "More than one model matches:", file=sys.stderr)
@@ -149,17 +172,19 @@ def main(args):
         turn_on(match[0])
     elif args == ["choose"]:
         # Keep the terminal window open long enough to read the result.
+        failed = None
         try:
             choose()
         except SystemExit as e:
-            if isinstance(e.code, str):
-                print(e.code)
+            failed = e.code
+            print(failed)
         except (EOFError, KeyboardInterrupt):
             return
         try:
             input("Press Enter to close.")
         except (EOFError, KeyboardInterrupt):
             pass
+        sys.exit(1 if failed else 0)
     else:
         sys.exit(USAGE)
 
