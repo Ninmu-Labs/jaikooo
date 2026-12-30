@@ -124,6 +124,7 @@ double glimmer_read_gpu_gib(const glimmer_engine_t *e);
 double glimmer_read_rss_mib(void);
 double glimmer_read_watts(void);
 uint32_t glimmer_max_ctx(const glimmer_engine_t *e);
+uint32_t glimmer_max_sessions(const glimmer_engine_t *e);
 bool     glimmer_has_dflash(const glimmer_engine_t *e);
 
 #ifdef __cplusplus

@@ -29,7 +29,6 @@
 #define GLIM_LOGIT_SOFTCAP 20.0f
 #define GLIM_SFX_BKT       32768
 #define GLIM_SUB_CAP       16
-#define GLIM_CKPT_SLOTS    16
 
 static const uint32_t GLIM_DF_TAPS[GLIM_DF_LAYERS] = { 2, 14, 26, 38, 50 };
 
@@ -186,14 +185,43 @@ typedef struct {
     glim_g256_t wdown;
 } glim_df_layer_t;
 
+#define GLIM_MAX_SESSIONS 4
+#define GLIM_CKPT_SLOTS   4
+#define GLIM_TP_CKPT_SAVE 40U
+#define GLIM_TP_CKPT_LOAD 41U
+
 typedef struct {
     bool     valid;
     uint32_t pos;
+    uint32_t df_ctx_len;
+    uint32_t swa_slots;
+    uint32_t df_slots;
     uint64_t lru_seq;
     bool     pinned;
     bool     has_greedy;
     uint32_t next_greedy_tok;
+    void    *swa_buf;   // Host RAM: 39 * 2 * GLIM_SWA_WIN * local_n_kv * 128 * 2 B (lazy)
+    void    *df_buf;    // Host RAM: 5 * 2 * GLIM_SWA_WIN * df_local_n_kv * 128 * 2 B (lazy)
 } glim_ckpt_t;
+
+typedef struct {
+    void       *kv_swa_k[39];
+    void       *kv_swa_v[39];
+    void       *kv_glb_k[13];
+    void       *kv_glb_v[13];
+    void       *df_ctx_k[GLIM_DF_LAYERS];
+    void       *df_ctx_v[GLIM_DF_LAYERS];
+    uint32_t   *cache_toks;
+    uint32_t    cache_len;
+    uint32_t    pos;
+    uint32_t    df_ctx_len;
+    uint32_t    swa_hwm;
+    bool        cache_has_greedy;
+    uint32_t    cache_greedy_tok;
+    uint64_t    lru_seq;
+    glim_ckpt_t ckpts[GLIM_CKPT_SLOTS];
+    uint64_t    ckpt_seq;
+} glim_session_t;
 
 struct glimmer_engine {
     jko_gpu_t       *gpu;
@@ -295,7 +323,13 @@ struct glimmer_engine {
     float          *u_df_t16v;    // [16, 16] fine UMA
     int32_t        *u_df_t16i;    // [16, 16] fine UMA
 
-    // History, Prefix Cache & PLU
+    // Multi-session KV pool (1..GLIM_MAX_SESSIONS)
+    glim_session_t  sessions[GLIM_MAX_SESSIONS];
+    uint32_t        n_sessions;
+    uint32_t        cur_session;
+    uint64_t        session_seq;
+
+    // History, Prefix Cache & PLU (active session mirrors sessions[cur_session])
     uint32_t        pos;
     uint32_t       *hist;
     uint32_t        hist_len;
@@ -1666,17 +1700,28 @@ glimmer_engine_t *glimmer_open(const char *model_path, const char *draft_path, c
         madvise((uint8_t *)gp->mmap_base + pg, gp->file_size - pg, MADV_DONTNEED);
     }
 
-    // Allocate KV caches (+64 scratch slots per SWA layer for zero-clobber 64-node DDTree verification!)
+    // Allocate per-session KV caches (+64 scratch slots per SWA layer for zero-clobber 64-node DDTree verification!)
+    e->n_sessions = cfg->max_sessions;
+    if (e->n_sessions < 1U) e->n_sessions = 1U;
+    if (e->n_sessions > GLIM_MAX_SESSIONS) e->n_sessions = GLIM_MAX_SESSIONS;
+    e->cur_session = 0;
     size_t swa_kv_b = (size_t)(GLIM_SWA_WIN + 64U) * e->local_n_kv * 128ULL * sizeof(uint16_t);
-    for (int i = 0; i < 39; i++) {
-        e->kv_swa_k[i] = glim_alloc_gtt(e, swa_kv_b, 256);
-        e->kv_swa_v[i] = glim_alloc_gtt(e, swa_kv_b, 256);
-    }
     size_t glb_kv_b = (size_t)e->max_ctx * e->local_n_kv * 128ULL * sizeof(uint16_t);
-    for (int i = 0; i < 13; i++) {
-        e->kv_glb_k[i] = glim_alloc_gtt(e, glb_kv_b, 256);
-        e->kv_glb_v[i] = glim_alloc_gtt(e, glb_kv_b, 256);
+    for (uint32_t s = 0; s < e->n_sessions; s++) {
+        glim_session_t *S = &e->sessions[s];
+        for (int i = 0; i < 39; i++) {
+            S->kv_swa_k[i] = glim_alloc_gtt(e, swa_kv_b, 256);
+            S->kv_swa_v[i] = glim_alloc_gtt(e, swa_kv_b, 256);
+        }
+        for (int i = 0; i < 13; i++) {
+            S->kv_glb_k[i] = glim_alloc_gtt(e, glb_kv_b, 256);
+            S->kv_glb_v[i] = glim_alloc_gtt(e, glb_kv_b, 256);
+        }
+        S->cache_toks = calloc(e->max_ctx + 64, sizeof(uint32_t));
     }
+    for (int i = 0; i < 39; i++) { e->kv_swa_k[i] = e->sessions[0].kv_swa_k[i]; e->kv_swa_v[i] = e->sessions[0].kv_swa_v[i]; }
+    for (int i = 0; i < 13; i++) { e->kv_glb_k[i] = e->sessions[0].kv_glb_k[i]; e->kv_glb_v[i] = e->sessions[0].kv_glb_v[i]; }
+    e->cache_toks = e->sessions[0].cache_toks;
 
     // Target scratch buffers
     uint32_t B = e->max_batch;
@@ -1777,9 +1822,15 @@ glimmer_engine_t *glimmer_open(const char *model_path, const char *draft_path, c
             jko_gguf_close(&dg);
             if (dok) {
                 size_t df_kv_b = (size_t)GLIM_SWA_WIN * e->df_local_n_kv * 128ULL * sizeof(uint16_t);
+                for (uint32_t s = 0; s < e->n_sessions; s++) {
+                    for (int l = 0; l < GLIM_DF_LAYERS; l++) {
+                        e->sessions[s].df_ctx_k[l] = glim_alloc_gtt(e, df_kv_b, 256);
+                        e->sessions[s].df_ctx_v[l] = glim_alloc_gtt(e, df_kv_b, 256);
+                    }
+                }
                 for (int l = 0; l < GLIM_DF_LAYERS; l++) {
-                    e->df_ctx_k[l] = glim_alloc_gtt(e, df_kv_b, 256);
-                    e->df_ctx_v[l] = glim_alloc_gtt(e, df_kv_b, 256);
+                    e->df_ctx_k[l] = e->sessions[0].df_ctx_k[l];
+                    e->df_ctx_v[l] = e->sessions[0].df_ctx_v[l];
                 }
                 e->d_taps      = glim_alloc_gtt(e, (size_t)B * GLIM_DF_LAYERS * e->d_model * sizeof(float), 256);
                 e->df_hid      = glim_alloc_gtt(e, 16ULL * e->d_model * sizeof(float), 256);
@@ -1799,9 +1850,8 @@ glimmer_engine_t *glimmer_open(const char *model_path, const char *draft_path, c
         }
     }
 
-    e->hist       = calloc(e->max_ctx + 64, sizeof(uint32_t));
-    e->cache_toks = calloc(e->max_ctx + 64, sizeof(uint32_t));
-    e->sfx_tbl    = calloc(GLIM_SFX_BKT, sizeof(glim_sfx_bkt_t));
+    e->hist    = calloc(e->max_ctx + 64, sizeof(uint32_t));
+    e->sfx_tbl = calloc(GLIM_SFX_BKT, sizeof(glim_sfx_bkt_t));
 
     if (e->tp_world == 2) {
         e->tp = braid_tp_init(e->tp_rank, 2, cfg->tp_peer, cfg->tp_wire_mode);
@@ -1812,10 +1862,238 @@ glimmer_engine_t *glimmer_open(const char *model_path, const char *draft_path, c
     }
 
     double load_s = (double)(jko_now_ns() - t0) / 1e9;
-    printf("[jaikooo-glimmer] Ready in %.2fs | Muse-Glimmer-1.5 30B G256 | TP=%u/%u | ctx=%u | GTT=%.2f GiB | DFlash2=%s (K=%u, hotV=%u) | PLU=%s\n",
-           load_s, e->tp_rank, e->tp_world, e->max_ctx, (double)e->total_gtt_bytes / (1024.0*1024.0*1024.0),
+    printf("[jaikooo-glimmer] Ready in %.2fs | Muse-Glimmer-1.5 30B G256 | TP=%u/%u | ctx=%u | sess=%u | GTT=%.2f GiB | DFlash2=%s (K=%u, hotV=%u) | PLU=%s\n",
+           load_s, e->tp_rank, e->tp_world, e->max_ctx, e->n_sessions, (double)e->total_gtt_bytes / (1024.0*1024.0*1024.0),
            e->has_dflash ? "ON" : "OFF", e->df_block, e->df_hot_vocab, e->cfg.enable_plu ? "ON" : "OFF");
     return e;
+}
+
+static void glim_sync_active_to_session(glimmer_engine_t *e) {
+    if (!e || e->cur_session >= e->n_sessions) return;
+    glim_session_t *S = &e->sessions[e->cur_session];
+    S->pos              = e->pos;
+    S->df_ctx_len       = e->df_ctx_len;
+    S->cache_len        = e->cache_len;
+    S->swa_hwm          = e->swa_hwm;
+    S->cache_has_greedy = e->cache_has_greedy;
+    S->cache_greedy_tok = e->cache_greedy_tok;
+}
+
+static void glim_bind_session_local(glimmer_engine_t *e, uint32_t slot) {
+    if (!e || slot >= e->n_sessions) return;
+    if (slot == e->cur_session) { glim_sync_active_to_session(e); return; }
+    glim_sync_active_to_session(e);
+    e->cur_session = slot;
+    glim_session_t *S = &e->sessions[slot];
+    for (int i = 0; i < 39; i++) {
+        e->kv_swa_k[i] = S->kv_swa_k[i];
+        e->kv_swa_v[i] = S->kv_swa_v[i];
+        e->u_kv_ptrs[i] = S->kv_swa_k[i];
+        e->u_kv_ptrs[39 + i] = S->kv_swa_v[i];
+    }
+    for (int i = 0; i < 13; i++) {
+        e->kv_glb_k[i] = S->kv_glb_k[i];
+        e->kv_glb_v[i] = S->kv_glb_v[i];
+        e->u_kv_ptrs[78 + i] = S->kv_glb_k[i];
+        e->u_kv_ptrs[91 + i] = S->kv_glb_v[i];
+    }
+    for (int l = 0; l < GLIM_DF_LAYERS; l++) {
+        e->df_ctx_k[l] = S->df_ctx_k[l];
+        e->df_ctx_v[l] = S->df_ctx_v[l];
+    }
+    e->cache_toks       = S->cache_toks;
+    e->cache_len        = S->cache_len;
+    e->pos              = S->pos;
+    e->df_ctx_len       = S->df_ctx_len;
+    e->swa_hwm          = S->swa_hwm;
+    e->cache_has_greedy = S->cache_has_greedy;
+    e->cache_greedy_tok = S->cache_greedy_tok;
+    jko_gpu_invalidate_gl2(e->gpu);
+}
+
+static void glim_switch_session(glimmer_engine_t *e, uint32_t slot) {
+    if (!e || slot >= e->n_sessions) return;
+    if (slot != e->cur_session) {
+        if (e->tp_world == 2 && e->tp_rank == 0) {
+            braid_tp_msg_t m = { .cmd = TP_CMD_SWITCH_SLOT, .pos0 = slot };
+            braid_tp_send_cmd(e->tp, &m);
+        }
+        glim_bind_session_local(e, slot);
+    }
+    e->sessions[slot].lru_seq = ++e->session_seq;
+}
+
+static void glim_ckpt_save_local(glimmer_engine_t *e, bool pinned, bool has_greedy, uint32_t next_greedy_tok) {
+    if (!e || e->pos == 0 || e->pos > e->max_ctx) return;
+    glim_session_t *S = &e->sessions[e->cur_session];
+
+    int slot = -1;
+    for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+        if (S->ckpts[i].valid && S->ckpts[i].pos == e->pos) { slot = i; break; }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+            if (!S->ckpts[i].valid) { slot = i; break; }
+        }
+    }
+    if (slot < 0) {
+        uint64_t best_lru = UINT64_MAX;
+        for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+            if (S->ckpts[i].pinned && !pinned) continue;
+            if (S->ckpts[i].lru_seq < best_lru) { best_lru = S->ckpts[i].lru_seq; slot = i; }
+        }
+        if (slot < 0) slot = 0;
+    }
+
+    size_t swa_slot_b = (size_t)e->local_n_kv * 128ULL * sizeof(uint16_t);
+    size_t swa_lay_b  = (size_t)GLIM_SWA_WIN * swa_slot_b;
+    size_t df_slot_b  = (size_t)e->df_local_n_kv * 128ULL * sizeof(uint16_t);
+    size_t df_lay_b   = (size_t)GLIM_SWA_WIN * df_slot_b;
+    glim_ckpt_t *ck   = &S->ckpts[slot];
+    if (!ck->swa_buf) ck->swa_buf = malloc(39ULL * 2ULL * swa_lay_b);
+    if (!ck->swa_buf) return;
+    if (e->has_dflash && !ck->df_buf) {
+        ck->df_buf = malloc((size_t)GLIM_DF_LAYERS * 2ULL * df_lay_b);
+        if (!ck->df_buf) return;
+    }
+
+    jko_gpu_flush_sync(e->gpu, NULL);
+    uint32_t swa_n = e->pos < GLIM_SWA_WIN ? e->pos : GLIM_SWA_WIN;
+    size_t swa_cp  = (size_t)swa_n * swa_slot_b;
+    uint8_t *dst   = (uint8_t *)ck->swa_buf;
+    for (int i = 0; i < 39; i++) {
+        memcpy(dst, e->kv_swa_k[i], swa_cp); dst += swa_lay_b;
+        memcpy(dst, e->kv_swa_v[i], swa_cp); dst += swa_lay_b;
+    }
+    uint32_t df_n = 0;
+    if (e->has_dflash && ck->df_buf) {
+        df_n = e->df_ctx_len < GLIM_SWA_WIN ? e->df_ctx_len : GLIM_SWA_WIN;
+        size_t df_cp = (size_t)df_n * df_slot_b;
+        uint8_t *dd  = (uint8_t *)ck->df_buf;
+        for (int l = 0; l < GLIM_DF_LAYERS; l++) {
+            if (df_cp > 0) {
+                memcpy(dd, e->df_ctx_k[l], df_cp);
+                memcpy(dd + df_lay_b, e->df_ctx_v[l], df_cp);
+            }
+            dd += 2ULL * df_lay_b;
+        }
+    }
+
+    ck->valid           = true;
+    ck->pos             = e->pos;
+    ck->df_ctx_len      = e->df_ctx_len;
+    ck->swa_slots       = swa_n;
+    ck->df_slots        = df_n;
+    ck->lru_seq         = ++S->ckpt_seq;
+    ck->pinned          = pinned;
+    ck->has_greedy      = has_greedy;
+    ck->next_greedy_tok = next_greedy_tok;
+}
+
+static void glim_ckpt_save(glimmer_engine_t *e, bool pinned, bool has_greedy, uint32_t next_greedy_tok) {
+    if (!e || e->pos == 0 || e->pos > e->max_ctx) return;
+    if (e->tp_world == 2 && e->tp_rank == 0) {
+        braid_tp_msg_t m = { .cmd = GLIM_TP_CKPT_SAVE, .pos0 = e->pos, .count = e->df_ctx_len, .flags = pinned ? 1U : 0U };
+        braid_tp_send_cmd(e->tp, &m);
+    }
+    glim_ckpt_save_local(e, pinned, has_greedy, next_greedy_tok);
+}
+
+static bool glim_ckpt_restore_local(glimmer_engine_t *e, uint32_t target_pos) {
+    if (!e) return false;
+    glim_session_t *S = &e->sessions[e->cur_session];
+    int best = -1;
+    for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+        if (S->ckpts[i].valid && S->ckpts[i].pos == target_pos && S->ckpts[i].swa_buf) { best = i; break; }
+    }
+    if (best < 0) return false;
+    glim_ckpt_t *ck = &S->ckpts[best];
+    size_t swa_slot_b = (size_t)e->local_n_kv * 128ULL * sizeof(uint16_t);
+    size_t swa_lay_b  = (size_t)GLIM_SWA_WIN * swa_slot_b;
+    size_t swa_cp     = (size_t)ck->swa_slots * swa_slot_b;
+    const uint8_t *src = (const uint8_t *)ck->swa_buf;
+    for (int i = 0; i < 39; i++) {
+        if (swa_cp > 0) {
+            memcpy(e->kv_swa_k[i], src, swa_cp);
+            memcpy(e->kv_swa_v[i], src + swa_lay_b, swa_cp);
+        }
+        src += 2ULL * swa_lay_b;
+    }
+    if (e->has_dflash && ck->df_buf) {
+        size_t df_slot_b = (size_t)e->df_local_n_kv * 128ULL * sizeof(uint16_t);
+        size_t df_lay_b  = (size_t)GLIM_SWA_WIN * df_slot_b;
+        size_t df_cp     = (size_t)ck->df_slots * df_slot_b;
+        const uint8_t *ds = (const uint8_t *)ck->df_buf;
+        for (int l = 0; l < GLIM_DF_LAYERS; l++) {
+            if (df_cp > 0) {
+                memcpy(e->df_ctx_k[l], ds, df_cp);
+                memcpy(e->df_ctx_v[l], ds + df_lay_b, df_cp);
+            }
+            ds += 2ULL * df_lay_b;
+        }
+    }
+    e->pos        = ck->pos;
+    e->swa_hwm    = ck->pos;
+    e->df_ctx_len = ck->df_ctx_len;
+    ck->lru_seq   = ++S->ckpt_seq;
+    for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+        if (S->ckpts[i].valid && S->ckpts[i].pos > target_pos) S->ckpts[i].valid = false;
+    }
+    jko_gpu_invalidate_gl2(e->gpu);
+    return true;
+}
+
+static bool glim_ckpt_restore(glimmer_engine_t *e, uint32_t target_pos) {
+    if (!glim_ckpt_restore_local(e, target_pos)) return false;
+    if (e->tp_world == 2 && e->tp_rank == 0) {
+        braid_tp_msg_t m = { .cmd = GLIM_TP_CKPT_LOAD, .pos0 = target_pos };
+        braid_tp_send_cmd(e->tp, &m);
+    }
+    return true;
+}
+
+static uint32_t glim_session_eff_match(const glim_session_t *S, const uint32_t *prompt_toks, uint32_t n_prompt) {
+    uint32_t kv_lim = S->pos < S->cache_len ? S->pos : S->cache_len;
+    uint32_t m = 0;
+    while (m < n_prompt && m < kv_lim && prompt_toks[m] == S->cache_toks[m]) m++;
+    if (m == 0) return 0;
+    if (m == S->swa_hwm || S->swa_hwm <= GLIM_SWA_WIN) return m;
+    uint32_t best = 0;
+    for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+        if (S->ckpts[i].valid && S->ckpts[i].pos <= m && S->ckpts[i].pos > best)
+            best = S->ckpts[i].pos;
+    }
+    return best;
+}
+
+static uint32_t glim_select_session(glimmer_engine_t *e, const uint32_t *prompt_toks, uint32_t n_prompt, uint32_t ckpt_hint_pos) {
+    glim_sync_active_to_session(e);
+    uint32_t best_conv = UINT32_MAX, best_conv_m = 0;
+    uint64_t best_conv_lru = 0;
+    uint32_t empty_slot = UINT32_MAX;
+    uint32_t lru_slot = 0;
+    uint64_t min_lru = UINT64_MAX;
+
+    for (uint32_t s = 0; s < e->n_sessions; s++) {
+        const glim_session_t *S = &e->sessions[s];
+        if (S->cache_len == 0) {
+            if (empty_slot == UINT32_MAX) empty_slot = s;
+            continue;
+        }
+        if (S->lru_seq < min_lru) { min_lru = S->lru_seq; lru_slot = s; }
+        uint32_t em = glim_session_eff_match(S, prompt_toks, n_prompt);
+        // Only treat as a same-conversation hit if it matches strictly past the shared system prompt
+        // (or matches the entire prompt / entire cached slot).
+        bool is_conv_match = (em > 0) && (em > ckpt_hint_pos + 4U || em == n_prompt || em == S->pos);
+        if (is_conv_match && (em > best_conv_m || (em == best_conv_m && S->lru_seq > best_conv_lru))) {
+            best_conv_m   = em;
+            best_conv     = s;
+            best_conv_lru = S->lru_seq;
+        }
+    }
+    if (best_conv != UINT32_MAX) return best_conv;
+    if (empty_slot != UINT32_MAX) return empty_slot;
+    return lru_slot;
 }
 
 void glimmer_close(glimmer_engine_t *e) {
@@ -1844,7 +2122,13 @@ void glimmer_close(glimmer_engine_t *e) {
     free(e->df_sel_prev);
     free(e->df_sel_next);
     free(e->hist);
-    free(e->cache_toks);
+    for (uint32_t s = 0; s < e->n_sessions; s++) {
+        free(e->sessions[s].cache_toks);
+        for (int k = 0; k < GLIM_CKPT_SLOTS; k++) {
+            free(e->sessions[s].ckpts[k].swa_buf);
+            free(e->sessions[s].ckpts[k].df_buf);
+        }
+    }
     free(e->sfx_tbl);
     if (e->tok) jko_tokenizer_free(e->tok);
     if (e->gguf.mmap_base) jko_gguf_close(&e->gguf);
@@ -1852,23 +2136,48 @@ void glimmer_close(glimmer_engine_t *e) {
     free(e);
 }
 
+static void glim_reset_slot_local(glimmer_engine_t *e, uint32_t s) {
+    glim_session_t *S = &e->sessions[s];
+    S->pos = 0;
+    S->df_ctx_len = 0;
+    S->cache_len = 0;
+    S->swa_hwm = 0;
+    S->cache_has_greedy = false;
+    S->lru_seq = 0;
+    for (int k = 0; k < GLIM_CKPT_SLOTS; k++) S->ckpts[k].valid = false;
+    if (s == e->cur_session) {
+        e->pos = 0;
+        e->df_ctx_len = 0;
+        e->cache_len = 0;
+        e->swa_hwm = 0;
+        e->cache_has_greedy = false;
+    }
+}
+
 void glimmer_reset(glimmer_engine_t *e) {
     if (!e) return;
-    e->pos = 0;
-    e->df_ctx_len = 0;
+    glim_reset_slot_local(e, e->cur_session);
     e->hist_len = 0;
     e->n_subs = 0;
-    e->cache_len = 0;
-    e->swa_hwm = 0;
-    e->cache_has_greedy = false;
     if (e->sfx_tbl) memset(e->sfx_tbl, 0, GLIM_SFX_BKT * sizeof(glim_sfx_bkt_t));
     if (e->tp_world == 2 && e->tp_rank == 0) {
-        braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV };
+        braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV, .flags = 0 };
         braid_tp_send_cmd(e->tp, &m);
     }
 }
 
-void glimmer_reset_all_sessions(glimmer_engine_t *e) { glimmer_reset(e); }
+void glimmer_reset_all_sessions(glimmer_engine_t *e) {
+    if (!e) return;
+    for (uint32_t s = 0; s < e->n_sessions; s++) glim_reset_slot_local(e, s);
+    glim_bind_session_local(e, 0);
+    e->hist_len = 0;
+    e->n_subs = 0;
+    if (e->sfx_tbl) memset(e->sfx_tbl, 0, GLIM_SFX_BKT * sizeof(glim_sfx_bkt_t));
+    if (e->tp_world == 2 && e->tp_rank == 0) {
+        braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV, .flags = 1U };
+        braid_tp_send_cmd(e->tp, &m);
+    }
+}
 
 void glimmer_set_spec(glimmer_engine_t *e, bool enable_dflash, bool enable_plu) {
     if (!e) return;
@@ -1897,6 +2206,10 @@ double glimmer_read_gpu_gib(const glimmer_engine_t *e) {
 
 uint32_t glimmer_max_ctx(const glimmer_engine_t *e) {
     return e ? e->max_ctx : 0U;
+}
+
+uint32_t glimmer_max_sessions(const glimmer_engine_t *e) {
+    return e ? e->n_sessions : 1U;
 }
 
 bool glimmer_has_dflash(const glimmer_engine_t *e) {
@@ -2009,53 +2322,94 @@ int glimmer_generate_ex(
     uint32_t ckpt_hint_pos, int max_new_tokens, const glimmer_sample_t *sample,
     glimmer_tok_cb_t cb, void *cb_user, glimmer_stats_t *out_stats)
 {
-    (void)ckpt_hint_pos;
     if (!e || !prompt_toks || n_prompt == 0 || max_new_tokens <= 0) return -1;
     glimmer_stats_t st = {0};
     st.prompt_tokens = (int)n_prompt;
     uint64_t t_start = jko_now_ns();
     if (e->tp) braid_tp_reset_stats(e->tp);
 
-    // Compute longest matching prefix with existing KV cache!
-    // (Note: SWA layers are ring-2048 so we can only reuse prefix if new pos stays valid:
-    //  all SWA slots in [match - 2048 .. match - 1] were untouched iff cache_len == match OR cache_len - match == 0!)
-    // For safety with ring-2048 SWA: reuse prefix whenever cache_len == n_prompt (0ms exact retry!)
-    // OR when cache_len <= n_prompt + 2048 and match <= cache_len and (cache_len - match) == 0 (pure append)!
-    // Wait: if cache_len > match and cache_len - match > 0, ring slots might have been overwritten if cache_len - match >= 2048
-    // or overwritten at [match .. cache_len-1] which is AFTER match, so [match-2048 .. match-1] is intact iff (cache_len - match) < 2048
-    // AND wait: [cache_len-1] wraps to (cache_len-1)%2048 which does NOT clobber [match-2048 .. match-1] ONLY if cache_len - match == 0!
-    // Actually: pos p writes slot p % 2048. For p in [match .. cache_len-1], p % 2048 overwrites slot (p - 2048)!
-    // So slots for [match - 2048 .. match - 1] are untouched ONLY for positions > cache_len - 2048!
-    // Thus if match == cache_len (pure multi-turn append!) ALL 2048 SWA slots are 100% intact!
-    // If match < cache_len, we only need to re-prefill max(0, match - 2048) if SWA was clobbered, OR if cache_len - match == 0 reuse 100%!
-    uint32_t match = 0;
-    while (match < n_prompt && match < e->cache_len && prompt_toks[match] == e->cache_toks[match]) match++;
-    if (match < e->swa_hwm && e->swa_hwm > GLIM_SWA_WIN) {
-        if (match > GLIM_SWA_WIN) match -= GLIM_SWA_WIN;
-        else match = 0;
+    // Multi-session routing: pick the KV slot with the longest valid conversation prefix match (or empty/LRU)
+    if (e->n_sessions > 1U) {
+        uint32_t best_slot = glim_select_session(e, prompt_toks, n_prompt, ckpt_hint_pos);
+        glim_switch_session(e, best_slot);
     }
+    glim_session_t *S = &e->sessions[e->cur_session];
+
+    // Compute longest matching prefix with KV-populated cache_toks[0 .. min(pos, cache_len)-1].
+    // SWA ring (2048 slots) holds [swa_hwm - 2048 .. swa_hwm - 1] once swa_hwm > 2048.
+    // Whenever match < swa_hwm at swa_hwm > 2048, we MUST restore an exact host-RAM SWA+DFlash
+    // checkpoint with ck->pos <= match (never subtract 2048, which would attend to future keys!),
+    // or fall back to clean prefill from pos=0.
+    uint32_t kv_lim = e->pos < e->cache_len ? e->pos : e->cache_len;
+    uint32_t match = 0;
+    while (match < n_prompt && match < kv_lim && prompt_toks[match] == e->cache_toks[match]) match++;
 
     uint32_t first_tok = 0;
-    bool exact_retry = (match == n_prompt && match == e->cache_len && e->cache_has_greedy && (!sample || sample->temperature <= 0.0f));
-    if (exact_retry) {
+    bool greedy = (!sample || sample->temperature <= 0.0f);
+    bool exact_retry = false;
+
+    if (greedy && match == n_prompt && match == e->cache_len && match == e->swa_hwm && e->cache_has_greedy) {
+        exact_retry = true;
         st.cached_tokens = (int)n_prompt;
         first_tok = e->cache_greedy_tok;
-    } else {
-        if (match == n_prompt && match > 0) match--; // need logits at last prompt token
-        e->pos = match;
-        e->df_ctx_len = match;
-        st.cached_tokens = (int)match;
-        if (e->tp_world == 2 && e->tp_rank == 0) {
-            braid_tp_msg_t m = { .cmd = TP_CMD_ROLLBACK_KV, .pos0 = match };
-            braid_tp_send_cmd(e->tp, &m);
+    } else if (greedy && match == n_prompt) {
+        for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+            if (S->ckpts[i].valid && S->ckpts[i].pos == n_prompt && S->ckpts[i].has_greedy && S->ckpts[i].swa_buf) {
+                if (glim_ckpt_restore(e, n_prompt)) {
+                    exact_retry = true;
+                    st.cached_tokens = (int)n_prompt;
+                    first_tok = S->ckpts[i].next_greedy_tok;
+                }
+                break;
+            }
         }
+    }
+
+    if (!exact_retry) {
+        if (match == n_prompt && match > 0) match--; // need logits at last prompt token
+        bool restored_ckpt = false;
+        if (match < e->swa_hwm && e->swa_hwm > GLIM_SWA_WIN) {
+            uint32_t best_ck = 0;
+            for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+                if (S->ckpts[i].valid && S->ckpts[i].pos <= match && S->ckpts[i].pos > best_ck && S->ckpts[i].swa_buf)
+                    best_ck = S->ckpts[i].pos;
+            }
+            if (best_ck > 0 && glim_ckpt_restore(e, best_ck)) {
+                match = best_ck;
+                restored_ckpt = true;
+            } else {
+                match = 0;
+            }
+        }
+        if (!restored_ckpt) {
+            e->pos = match;
+            if (e->df_ctx_len > match) e->df_ctx_len = match;
+            if (match == 0) e->swa_hwm = 0;
+            if (e->tp_world == 2 && e->tp_rank == 0) {
+                braid_tp_msg_t m = { .cmd = TP_CMD_ROLLBACK_KV, .pos0 = match };
+                braid_tp_send_cmd(e->tp, &m);
+            }
+        }
+        for (int i = 0; i < GLIM_CKPT_SLOTS; i++) {
+            if (S->ckpts[i].valid && S->ckpts[i].pos > match) S->ckpts[i].valid = false;
+        }
+        st.cached_tokens = (int)match;
+
+        // Populate cache_toks upfront so any checkpoint saved mid-prefill matches cache_toks[0..pos-1]
+        for (uint32_t i = match; i < n_prompt; i++) e->cache_toks[i] = prompt_toks[i];
+        e->cache_len = n_prompt;
 
         uint32_t rem = n_prompt - match;
         uint32_t off = match;
+        bool want_pin_ckpt = (ckpt_hint_pos > match && ckpt_hint_pos < n_prompt);
         while (rem > 0) {
             uint32_t ch = rem > e->max_batch ? e->max_batch : rem;
+            if (want_pin_ckpt && off < ckpt_hint_pos && off + ch > ckpt_hint_pos)
+                ch = ckpt_hint_pos - off;
             bool is_last = (rem == ch);
-            bool taps = e->has_dflash && (off + ch > (n_prompt > GLIM_SWA_WIN ? n_prompt - GLIM_SWA_WIN : 0));
+            bool taps = e->has_dflash &&
+                ((off + ch > (n_prompt > GLIM_SWA_WIN ? n_prompt - GLIM_SWA_WIN : 0)) ||
+                 (want_pin_ckpt && off + ch <= ckpt_hint_pos && off + ch > (ckpt_hint_pos > GLIM_SWA_WIN ? ckpt_hint_pos - GLIM_SWA_WIN : 0)));
             if (glim_forward_chunk(e, prompt_toks + off, ch, false, taps, false, is_last ? &first_tok : NULL) != 0)
                 return -1;
             if (taps) {
@@ -2064,8 +2418,15 @@ int glimmer_generate_ex(
             }
             off += ch;
             rem -= ch;
+            if (e->pos > e->swa_hwm) e->swa_hwm = e->pos;
+            if (want_pin_ckpt && off == ckpt_hint_pos) {
+                glim_ckpt_save(e, true, false, 0);
+                want_pin_ckpt = false;
+            }
         }
-        if (e->pos > e->swa_hwm) e->swa_hwm = e->pos;
+        if (ckpt_hint_pos > 0) {
+            glim_ckpt_save(e, false, true, first_tok);
+        }
     }
 
     // Update history & PLU index
@@ -2356,6 +2717,7 @@ int glimmer_generate_ex(
     }
 
     if (pending_compact) jko_gpu_flush_sync(e->gpu, NULL);
+    glim_sync_active_to_session(e);
 
     uint64_t t_end = jko_now_ns();
     st.generated_tokens = gen;
@@ -2423,11 +2785,24 @@ int glimmer_worker_loop(glimmer_engine_t *e) {
         if (braid_tp_recv_cmd(e->tp, &msg) != 0) break;
         if (msg.cmd == TP_CMD_QUIT) break;
         if (msg.cmd == TP_CMD_RESET_KV) {
-            e->pos = 0;
-            e->df_ctx_len = 0;
+            if (msg.flags & 1U) {
+                for (uint32_t s = 0; s < e->n_sessions; s++) glim_reset_slot_local(e, s);
+                glim_bind_session_local(e, 0);
+            } else {
+                glim_reset_slot_local(e, e->cur_session);
+            }
+        } else if (msg.cmd == TP_CMD_SWITCH_SLOT) {
+            glim_bind_session_local(e, msg.pos0);
+        } else if (msg.cmd == GLIM_TP_CKPT_SAVE) {
+            e->pos = msg.pos0;
+            e->df_ctx_len = msg.count;
+            glim_ckpt_save_local(e, (msg.flags & 1U) != 0, false, 0);
+        } else if (msg.cmd == GLIM_TP_CKPT_LOAD) {
+            glim_ckpt_restore_local(e, msg.pos0);
         } else if (msg.cmd == TP_CMD_ROLLBACK_KV) {
             e->pos = msg.pos0;
             if (e->df_ctx_len > msg.pos0) e->df_ctx_len = msg.pos0;
+            if (msg.pos0 == 0) e->swa_hwm = 0;
         } else if (msg.cmd == TP_CMD_DSPARK_INJECT) {
             glim_dflash_inject(e, e->d_taps, msg.pos0, msg.count, false);
             jko_gpu_flush_sync(e->gpu, NULL);
