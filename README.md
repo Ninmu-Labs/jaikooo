@@ -6,7 +6,7 @@
   </picture>
 </h1>
 
-Run Meta Muse Glimmer 1.5 (30B dense) on a $2,000 AMD Strix Halo mini PC at **174.5 tok/s** across six workloads. Connect a second PC with one USB4 cable and the mean rises to **220.6 tok/s**, including **245.8 tok/s** on a code edit and **770.8 tok/s** on a repository edit. The pair uses **8.63 GiB of shared GPU memory per PC** at 36,864 tokens, including the DFlash-2 drafter.
+Run Meta Muse Glimmer 1.5 (30B dense) on a ~$3,000 AMD Strix Halo mini PC at **174.5 tok/s** across six workloads. Connect a second PC with one USB4 cable and the mean rises to **220.6 tok/s**, including **245.8 tok/s** on a code edit and **770.8 tok/s** peak speculative decode on a repository edit. The pair uses **8.63 GiB of shared GPU memory per PC** at 36,864 tokens, including the DFlash-2 drafter.
 
 Four native Linux engines use C23 and hand-tuned `gfx1151` GPU kernels through AMD’s HSA runtime. No Docker or PyTorch required.
 
