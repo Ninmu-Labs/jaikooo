@@ -39,10 +39,10 @@ def nano_model():
     return found[1] if found else ""
 
 
-def core_model():
+def core_model(files=("env", "serve.env")):
     """The unit reads env and then serve.env, so the last setting wins."""
     model = ""
-    for name in ("env", "serve.env"):
+    for name in files:
         try:
             with open(os.path.join(CONFIG, name), encoding="utf-8") as f:
                 for line in f:
@@ -85,10 +85,21 @@ def choices():
     return out
 
 
+def disable(unit):
+    """systemd also deletes a unit file that is itself a link, as dotfile managers make them. Put it back."""
+    path = os.path.expanduser(f"~/.config/systemd/user/{unit}")
+    target = os.readlink(path) if os.path.islink(path) else ""
+    done = systemctl("disable", unit)
+    if target and not os.path.lexists(path):
+        os.symlink(target, path)
+        systemctl("daemon-reload")
+    return done
+
+
 def turn_off(units=(CORE, NANO)):
     for unit in units:
         if is_on(unit):
-            done = systemctl("disable", unit)
+            done = disable(unit)
             if done.returncode:
                 sys.exit(f"jaikooo-startup: could not disable {unit}: {done.stderr.strip()}")
             if is_on(unit):
@@ -98,13 +109,16 @@ def turn_off(units=(CORE, NANO)):
 
 def turn_on(choice):
     path, _, unit = choice
+    # Refuse before changing anything: the unit would keep loading the model named in serve.env.
+    override = core_model(("serve.env",))
+    if unit == CORE and override and os.path.realpath(override) != os.path.realpath(path):
+        sys.exit(f"jaikooo-startup: JAIKOOO_MODEL in {CONFIG}/serve.env overrides this choice. Remove it first.")
     # Turn the other one off first: a failure then leaves nothing enabled, not two models.
     turn_off([u for u in (CORE, NANO) if u != unit])
-    if unit == CORE and os.path.realpath(core_model() or "/") != os.path.realpath(path):
+    # env also holds the engine and drafter, so it has to name this model itself.
+    if unit == CORE and os.path.realpath(core_model(("env",)) or "/") != os.path.realpath(path):
         if hub("use", "--", path).returncode:
             sys.exit("jaikooo-startup: could not select that model")
-        if os.path.realpath(core_model()) != os.path.realpath(path):
-            sys.exit(f"jaikooo-startup: JAIKOOO_MODEL in {CONFIG}/serve.env overrides this choice. Remove it first.")
     done = systemctl("enable", unit)
     if done.returncode:
         sys.exit(f"jaikooo-startup: could not enable {unit}: {done.stderr.strip()}")
