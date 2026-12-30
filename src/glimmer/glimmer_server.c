@@ -315,8 +315,8 @@ static void extract_msg_content(const char *val, sbuf_t *out) {
 // ---------- Tool Schema Registry (For 100% Schema-Accurate ATEM -> JSON Typing) ----------
 
 #define GLIM_MAX_PARAM_SCHEMAS 256
-#define GLIM_TC_CACHE_CAP      64
-#define GLIM_TXT_CACHE_CAP     32
+#define GLIM_TC_CACHE_CAP      128
+#define GLIM_TXT_CACHE_CAP     64
 #define GLIM_MAX_TCS           64
 
 enum { PTYPE_UNKNOWN = 0, PTYPE_STRING = 1, PTYPE_NUMBER = 2, PTYPE_BOOL = 3, PTYPE_JSON = 4 };
@@ -671,8 +671,9 @@ static void lookup_tool_name_by_id(const char *msgs_arr, const char *tcid, sbuf_
 
 static void build_atem_tokens(
     const glim_srv_t *srv, const glimmer_engine_t *e, const char *body,
-    int reasoning_strength, tokvec_t *tv, schema_reg_t *reg)
+    int reasoning_strength, tokvec_t *tv, schema_reg_t *reg, uint32_t *out_ckpt_hint)
 {
+    if (out_ckpt_hint) *out_ckpt_hint = 0;
     tv_push(tv, GLIM_BOS_TOK);
 
     // Handle /v1/completions raw prompt
@@ -750,6 +751,7 @@ static void build_atem_tokens(
     tv_push(tv, GLIM_MSG_TOK);
     if (sys_body.data) tv_push_plain(tv, e, sys_body.data);
     tv_push(tv, GLIM_EOT_TOK);
+    if (out_ckpt_hint && tv->len >= 16U) *out_ckpt_hint = tv->len;
     sbuf_free(&sys_body); sbuf_free(&sys_instr); sbuf_free(&tool_defs); sbuf_free(&first_tool);
 
     // Emit remaining messages
@@ -1381,9 +1383,9 @@ static void *handle_conn(void *arg) {
         char b[512];
         int bl = snprintf(b, sizeof(b),
             "{\"status\":\"ok\",\"engine\":\"jaikooo-glimmer\",\"model\":\"%s\","
-            "\"max_ctx\":%u,\"dflash\":%s,\"requests_total\":%llu,"
+            "\"max_ctx\":%u,\"sessions\":%u,\"dflash\":%s,\"requests_total\":%llu,"
             "\"decode_tps\":%.2f,\"prefill_tps\":%.1f}",
-            srv->model_name, glimmer_max_ctx(srv->e),
+            srv->model_name, glimmer_max_ctx(srv->e), glimmer_max_sessions(srv->e),
             glimmer_has_dflash(srv->e) ? "true" : "false",
             (unsigned long long)rseq, ls.decode_tps, ls.prefill_tps);
         char hdr[256];
@@ -1411,9 +1413,10 @@ static void *handle_conn(void *arg) {
             "# TYPE jaikooo_glimmer_gpu_gib gauge\njaikooo_glimmer_gpu_gib %.2f\n"
             "# TYPE jaikooo_glimmer_rss_mib gauge\njaikooo_glimmer_rss_mib %.1f\n"
             "# TYPE jaikooo_glimmer_watts gauge\njaikooo_glimmer_watts %.1f\n"
+            "# TYPE jaikooo_glimmer_sessions gauge\njaikooo_glimmer_sessions %u\n"
             "# TYPE jaikooo_glimmer_requests_total counter\njaikooo_glimmer_requests_total %llu\n",
             ls.decode_tps, ls.prefill_ms, ls.prefill_tps, ls.spec_accept_len, hit_pct,
-            ls.gpu_gib, rss, watts > 0.0 ? watts : 0.0, (unsigned long long)rseq);
+            ls.gpu_gib, rss, watts > 0.0 ? watts : 0.0, glimmer_max_sessions(srv->e), (unsigned long long)rseq);
         char hdr[256];
         int hl = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", ml);
@@ -1485,7 +1488,25 @@ static void *handle_conn(void *arg) {
 
         pthread_mutex_lock(&srv->eng_mu);
         uint64_t seq = ++srv->req_seq;
-        build_atem_tokens(srv, srv->e, body, reasoning_strength, &toks, reg);
+        uint32_t ckpt_hint = 0;
+        build_atem_tokens(srv, srv->e, body, reasoning_strength, &toks, reg, &ckpt_hint);
+        if (toks.len == 0 || toks.len >= mctx) {
+            pthread_mutex_unlock(&srv->eng_mu);
+            char eb[256];
+            int el = snprintf(eb, sizeof(eb),
+                "{\"error\":{\"message\":\"Prompt length %u exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}",
+                toks.len, mctx);
+            char eh[256];
+            int ehl = snprintf(eh, sizeof(eh),
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", el);
+            send_all(fd, eh, (size_t)ehl);
+            send_all(fd, eb, (size_t)el);
+            free(reg);
+            free(toks.toks);
+            free(buf);
+            close(fd);
+            return NULL;
+        }
 
         stream_ctx_t ctx = {0};
         ctx.fd = fd;
@@ -1505,8 +1526,8 @@ static void *handle_conn(void *arg) {
 
         glimmer_sample_t sp = { .temperature = temp, .top_p = top_p, .top_k = top_k, .repeat_penalty = 1.0f, .seed = 42 };
         glimmer_stats_t st = {0};
-        if (toks.len > 0 && toks.len < mctx && ctx.client_alive) {
-            glimmer_generate_ex(srv->e, toks.toks, toks.len, 0, max_toks, &sp, glim_srv_tok_cb, &ctx, &st);
+        if (ctx.client_alive) {
+            glimmer_generate_ex(srv->e, toks.toks, toks.len, ckpt_hint ? ckpt_hint : 1U, max_toks, &sp, glim_srv_tok_cb, &ctx, &st);
         }
         if (ctx.client_alive) {
             finalize_atem_tool(&ctx);
@@ -1674,8 +1695,8 @@ int glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
         .telem_path = telemetry_jsonl
     };
     pthread_mutex_init(&srv.eng_mu, NULL);
-    fprintf(stderr, "[jaikooo-glimmer] Serving OpenAI ATEM API on http://%s:%d (model=%s, ctx=%u, dflash=%s, prefix-cache=ON)\n",
-            host, port, srv.model_name, glimmer_max_ctx(e), glimmer_has_dflash(e) ? "ON" : "OFF");
+    fprintf(stderr, "[jaikooo-glimmer] Serving OpenAI ATEM API on http://%s:%d (model=%s, ctx=%u, sessions=%u, dflash=%s, prefix-cache=ON)\n",
+            host, port, srv.model_name, glimmer_max_ctx(e), glimmer_max_sessions(e), glimmer_has_dflash(e) ? "ON" : "OFF");
 
     while (!g_glim_stop) {
         int fd = accept(srv_fd, NULL, NULL);

@@ -6,13 +6,13 @@
   </picture>
 </h1>
 
-Run Meta Muse Glimmer 1.5 (30B dense) on a $2,000 AMD Strix Halo mini PC at **174.5 tok/s** across six workloads. Connect a second PC with one USB4 cable and the mean rises to **220.6 tok/s**, including **245.8 tok/s** on a code edit and **770.8 tok/s** on a repository edit. The pair uses **8.63 GiB of shared GPU memory per PC** at 36,864 tokens, including the DFlash-2 drafter.
+Run Meta Muse Glimmer 1.5 (30B dense) on a ~$3,000 AMD Strix Halo mini PC at **174.5 tok/s** across six workloads. Connect a second PC with one USB4 cable and the mean rises to **220.6 tok/s**, including **245.8 tok/s** on a code edit and **770.8 tok/s** peak speculative decode on a repository edit. The pair uses **8.63 GiB of shared GPU memory per PC** at 36,864 tokens, including the DFlash-2 drafter.
 
 Four native Linux engines use C23 and hand-tuned `gfx1151` GPU kernels through AMD’s HSA runtime. No Docker or PyTorch required.
 
 | Engine | Models | Strix Halo PCs | Binary |
 | :--- | :--- | :---: | ---: |
-| `jaikooo-glimmer` | Meta Muse Glimmer 1.5 + DFlash-2 | 1–2 | 151 KiB |
+| `jaikooo-glimmer` | Meta Muse Glimmer 1.5 + DFlash-2 | 1–2 | 155 KiB |
 | `jaikooo-nano` | Mistral 5 Nano (95B-A7B) | 1–2 | 171 KiB |
 | `jaikooo-braid` | DeepSeek-V4.1-Flash (763B MoE) | 1–2 | 480 KiB |
 | `jaikooo` | Qwen4-35B-A3B and Inkling 2 Mini | 1 | 359 KiB |
@@ -30,7 +30,7 @@ Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
 ## Highlights
 
-- **Muse Glimmer 1.5** runs a dense 30B target and a five-layer drafter in 151 KiB of engine code. The 27 core LLVM IR kernels and five DFlash-2 kernels compile with zero scratch spills. GQA-16 WMMA FlashAttention-2 cuts single-PC 32K prefill from 134.0 s to 53.8 s. The OpenAI-compatible server translates native ATEM tool calls for coding agents.
+- **Muse Glimmer 1.5** runs a dense 30B target and a five-layer drafter in 155 KiB of engine code. The 27 core LLVM IR kernels and five DFlash-2 kernels compile with zero scratch spills. GQA-16 WMMA FlashAttention-2 cuts single-PC 32K prefill from 134.0 s to 53.8 s. The OpenAI-compatible server translates native ATEM tool calls, pools up to four concurrent KV sessions (`--sessions 1..4`), and uses rolling host-RAM SWA checkpoints for bit-exact multi-turn prefix reuse.
 - **Compact Linux binaries** link against `libhsa-runtime64` and `libzstd`. Model files are separate. The core `jaikooo` server cold-starts in 1.7 s and its shared library `libjaikooo.so` is 290.5 KiB.
 - **Two-machine 763B MoE over one cable:** `jaikooo-braid` runs DeepSeek-V4.1-Flash-1214 directly from stock GGUFs at 37.0 tok/s on one Strix Halo, or 47.3–87.4 tok/s decode and 928.8–952.3 pp/s prefill across two machines over a single 80 Gbps USB4 cable on a stock Linux kernel, with 4-slot continuous batching.
 - **Two-machine 95B Mistral 5 Nano (`jaikooo-nano`, `v2.14.0`):** Runs unmodified stock `MXFP4` + lossless `Q8_0` weights in a 171 KiB binary across 1× (`124.5–149.7 tok/s`) or 2× Strix Halos over one 80 Gbps USB4 cable (`187.6 tok/s` repo edits, `182.6 tok/s` at 30.6K context, `225.5 tok/s` `S=8`, `955–1,076 pp/s` prefill, `~31 GiB` GTT/node) with **93.0% (40/42)** on 64K autonomous multi-file coding and bit-identical 1-node/2-node greedy parity (`451730eb569fd246`).
@@ -232,7 +232,7 @@ Each workload requests 128 tokens at temperature zero. The mean gives each workl
 - **Memory** on one PC was 16.25 GiB at 8,192 tokens and 17.25 GiB at both 36,864 and 65,536. Two PCs split the target and drafter. `--tp-wire q8` sends GPU-packed Q8_32 for the target and BF16 for DFlash-2.
 - **Greedy parity** compares speculation off and on for a separate 64-token prose sample. The hashes matched within each tested setup, `4c4b2d45970f630d` on one PC and `6dce5786fe998494` on two with `--tp-wire bf16`. BF16 averaged **184.1 tok/s**, with 345.3 tok/s at 16K and 310.5 tok/s at 32K.
 - **Raw throughput** at `B=64` was 677.9 tok/s on one PC and 800.7 tok/s on two with Q8 (79.93 ms per step, including 15.85 ms of communication). This counts positions processed before speculative acceptance.
-- **64K Pi coding soak** on one PC generated 63,403 tokens across 49 requests. Glimmer passed 14/14 checks on `taskdag`, 18/18 on `ledgerkv` and 6/10 on `authproxy` (61.1% weighted score). It returned the exact needle at 62,705 prompt tokens and again on the follow-up, with a 99.97% cache hit and 138.8 ms to first token. No malformed ATEM calls or GPU errors were observed.
+- **64K Pi coding soak** on one PC passed **42/42 (100%)** across all three long-horizon repos: `14/14` on `taskdag`, `18/18` on `ledgerkv`, and `10/10` on `authproxy` (up from `6/10` after adding rolling host-RAM SWA checkpoints to eliminate ring-2048 rollback corruption on stripped-reasoning multi-turn prompts). It returned the exact needle at 62,705 prompt tokens and again on the follow-up, with a 99.97% cache hit and 138.8 ms to first token. No malformed ATEM calls or GPU errors were observed.
 
 [Read the engineering notes and full measurements](https://jaik.ooo/blog/muse-glimmer-15-two-mini-pcs/).
 

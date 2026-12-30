@@ -15,8 +15,8 @@ static void print_usage(const char *argv0) {
         "  %s verify -m <model.gguf> [-p <prompt>] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
         "  %s run    -m <model.gguf> [--draft <dflash.gguf>] [-p <prompt>] [-n <toks>] [--df-block <2..16>] [--hot-vocab <n>] [--no-plu] [--no-df] [--chat] [--tp 2 ...]\n"
         "  %s suite  -m <model.gguf> [--draft <dflash.gguf>] [--df-block <2..16>] [--hot-vocab <n>] [--long] [--tp 2 ...]\n"
-        "  %s serve  -m <model.gguf> [--draft <dflash.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--telemetry-jsonl <path>] [--tp 2 ...]\n"
-        "  %s worker -m <model.gguf> [--ctx <n>] --tp 2 --rank 1 --peer <rank0-ip:port> [--tp-wire fp32|bf16|q8]\n",
+        "  %s serve  -m <model.gguf> [--draft <dflash.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--sessions <1..4>] [--telemetry-jsonl <path>] [--tp 2 ...]\n"
+        "  %s worker -m <model.gguf> [--ctx <n>] [--sessions <1..4>] --tp 2 --rank 1 --peer <rank0-ip:port> [--tp-wire fp32|bf16|q8]\n",
         argv0, argv0, argv0, argv0, argv0);
 }
 
@@ -236,17 +236,18 @@ static int cmd_suite(int argc, char **argv) {
 static int cmd_worker(int argc, char **argv) {
     const char *model = NULL, *draft = NULL, *tp_peer = NULL;
     int df_block = 16;
-    uint32_t max_ctx = 32768, tp_w = 2, tp_r = 1, tp_wm = 0;
+    uint32_t max_ctx = 32768, max_sessions = 1, tp_w = 2, tp_r = 1, tp_wm = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
         else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
         else if (strcmp(argv[i], "--df-block") == 0 && i + 1 < argc) df_block = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) max_sessions = (uint32_t)atoi(argv[++i]);
         else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model || !tp_peer) { fprintf(stderr, "worker requires -m <model> --peer <ip:port>\n"); return 1; }
     glimmer_config_t cfg = {
-        .max_ctx = max_ctx, .max_batch = 512, .max_sessions = 1,
+        .max_ctx = max_ctx, .max_batch = 512, .max_sessions = max_sessions,
         .enable_dflash = (draft != NULL), .df_block = df_block,
         .tp_world = 2, .tp_rank = 1, .tp_wire_mode = tp_wm, .tp_peer = tp_peer
     };
@@ -262,7 +263,7 @@ static int cmd_serve(int argc, char **argv) {
     const char *mname = "Muse-Glimmer-1.5-30B";
     int port = 11438, df_block = 16, hot_vocab = GLIM_VOCAB, plu_max = 63;
     bool use_tree = true;
-    uint32_t max_ctx = 65536, tp_w = 1, tp_r = 0, tp_wm = 0;
+    uint32_t max_ctx = 65536, max_sessions = 1, tp_w = 1, tp_r = 0, tp_wm = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
         else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
@@ -270,6 +271,7 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) max_sessions = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--df-block") == 0 && i + 1 < argc) df_block = atoi(argv[++i]);
         else if (strcmp(argv[i], "--hot-vocab") == 0 && i + 1 < argc) hot_vocab = atoi(argv[++i]);
         else if (strcmp(argv[i], "--plu-max") == 0 && i + 1 < argc) plu_max = atoi(argv[++i]);
@@ -279,7 +281,7 @@ static int cmd_serve(int argc, char **argv) {
     }
     if (!model) { fprintf(stderr, "serve requires -m <model.gguf>\n"); return 1; }
     glimmer_config_t cfg = {
-        .max_ctx = max_ctx, .max_batch = 512, .max_sessions = 1,
+        .max_ctx = max_ctx, .max_batch = 512, .max_sessions = max_sessions,
         .enable_dflash = (draft != NULL), .enable_plu = true, .enable_tree = use_tree,
         .df_block = df_block, .df_hot_vocab = hot_vocab, .plu_max_draft = plu_max,
         .tp_world = tp_w, .tp_rank = tp_r, .tp_wire_mode = tp_wm, .tp_peer = tp_peer
