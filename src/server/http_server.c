@@ -594,18 +594,17 @@ static bool build_prompt_tokens_from_messages(
     const char *ta = json_member(root, "tools");
     if (ta && *ta == '[' && !request_tool_choice_none(root)) {
         const char *te = find_json_balanced(ta, '[', ']');
-        if (te && (size_t)(te - ta) < 32768) {
-            if (!tv_push_lit(tv, tok,
-                    "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
-                    "Function signatures within <tools></tools> XML tags:\n<tools>\n") ||
-                !tv_push_lit_n(tv, tok, ta, (size_t)(te - ta)) ||
-                !tv_push_lit(tv, tok,
-                    "\n</tools>\n"
-                    "For each function call, return a json object with function name and arguments within "
-                    "<tool_call></tool_call> XML tags:\n<tool_call>\n"
-                    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"))
-                return false;
-        }
+        if (!te || (size_t)(te - ta) >= 32768u) return false;
+        if (!tv_push_lit(tv, tok,
+                "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
+                "Function signatures within <tools></tools> XML tags:\n<tools>\n") ||
+            !tv_push_lit_n(tv, tok, ta, (size_t)(te - ta)) ||
+            !tv_push_lit(tv, tok,
+                "\n</tools>\n"
+                "For each function call, return a json object with function name and arguments within "
+                "<tool_call></tool_call> XML tags:\n<tool_call>\n"
+                "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"))
+            return false;
     }
 
     // Exp F2: Support OpenAI response_format: {"type":"json_schema", ...} & "json_object"

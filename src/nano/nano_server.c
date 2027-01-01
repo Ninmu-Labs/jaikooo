@@ -55,16 +55,17 @@ static void nano_on_sig(int s) {
 
 // ---------- Dynamic String Buffer & Token Vector ----------
 
-typedef struct { char *data; size_t len, cap; } sbuf_t;
+typedef struct { char *data; size_t len, cap; bool err; } sbuf_t;
 
-static void sbuf_free(sbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
+static void sbuf_free(sbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; b->err = false; }
 
 static bool sbuf_reserve(sbuf_t *b, size_t extra) {
+    if (b->err) return false;
     if (b->len + extra + 1 <= b->cap) return true;
     size_t ncap = b->cap ? b->cap * 2 : 256;
     while (ncap < b->len + extra + 1) ncap *= 2;
     char *nd = realloc(b->data, ncap);
-    if (!nd) return false;
+    if (!nd) { b->err = true; return false; }
     b->data = nd; b->cap = ncap;
     return true;
 }
@@ -111,7 +112,7 @@ static bool sbuf_appendf(sbuf_t *b, const char *fmt, ...) {
     return true;
 }
 
-typedef struct { uint32_t *toks; uint32_t len, cap; bool err; } tokvec_t;
+typedef struct { uint32_t *toks; uint32_t len, cap; bool err; bool oom; } tokvec_t;
 
 static void tv_push(tokvec_t *tv, uint32_t id) {
     if (!tv->toks || tv->err || tv->len >= tv->cap) { tv->err = true; return; }
@@ -515,6 +516,7 @@ static void build_mistral_tokens(
         sbuf_t pr = {0};
         const char *pv = json_obj_get(body, "prompt");
         if (pv) json_parse_str(pv, &pr);
+        if (pr.err) { tv->oom = tv->err = true; sbuf_free(&pr); return; }
         tv_push(tv, TOK_SETTINGS_OPEN);
         char set_j[96];
         snprintf(set_j, sizeof(set_j), "{\"reasoning_effort\": \"%s\"}", effort);
@@ -537,15 +539,20 @@ static void build_mistral_tokens(
         if (!end) break;
         if (*p == '{') {
             if (n_msgs >= mcap) {
-                mcap = mcap ? mcap * 2 : 16;
-                msgs = realloc(msgs, (size_t)mcap * sizeof(parsed_msg_t));
+                int ncap = mcap ? mcap * 2 : 16;
+                parsed_msg_t *nm = realloc(msgs, (size_t)ncap * sizeof(parsed_msg_t));
+                if (!nm) { tv->oom = tv->err = true; break; }
+                msgs = nm;
+                mcap = ncap;
             }
             parsed_msg_t *m = &msgs[n_msgs++];
             memset(m, 0, sizeof(*m));
             sbuf_t rs = {0};
             const char *rv = json_obj_get(p, "role");
             if (rv) json_parse_str(rv, &rs);
+            if (rs.err) { sbuf_free(&rs); tv->oom = tv->err = true; break; }
             m->role = rs.data ? rs.data : strdup("user");
+            if (!m->role) { tv->oom = tv->err = true; break; }
             const char *cv = json_obj_get(p, "content");
             const char *rc = json_obj_get(p, "reasoning_content");
             if (rc && *skip_ws(rc) == '"') json_parse_str(rc, &m->reasoning);
@@ -553,6 +560,10 @@ static void build_mistral_tokens(
                 (strcmp(m->role, "assistant") == 0 && m->reasoning.len == 0) ? &m->reasoning : NULL);
             const char *tcid = json_obj_get(p, "tool_call_id");
             if (tcid && *skip_ws(tcid) == '"') json_parse_str(tcid, &m->tool_call_id);
+            if (m->content.err || m->reasoning.err || m->tool_call_id.err) {
+                tv->oom = tv->err = true;
+                break;
+            }
             m->tool_calls_raw = json_obj_get(p, "tool_calls");
         }
         p = skip_ws(end);
@@ -560,7 +571,7 @@ static void build_mistral_tokens(
     }
 
     bool first_user = true;
-    for (int i = 0; i < n_msgs; i++) {
+    for (int i = 0; i < n_msgs && !tv->err; i++) {
         parsed_msg_t *m = &msgs[i];
         bool is_first_of_role = (i == 0 || strcmp(msgs[i - 1].role, m->role) != 0);
         bool is_last_of_role  = (i + 1 == n_msgs || strcmp(msgs[i + 1].role, m->role) != 0);
@@ -577,6 +588,7 @@ static void build_mistral_tokens(
                 if (has_tools) {
                     sbuf_t tj = {0};
                     append_tools_json(tools_v, &tj);
+                    if (tj.err) { tv->oom = tv->err = true; sbuf_free(&tj); break; }
                     tv_push(tv, TOK_AVAIL_TOOLS_O);
                     if (tj.data) tv_push_plain(tv, e, tj.data);
                     tv_push(tv, TOK_AVAIL_TOOLS_C);
@@ -633,6 +645,11 @@ static void build_mistral_tokens(
                                     const char *ae = json_skip_val(av);
                                     if (ae && ae > av) sbuf_append(&fargs, av, (size_t)(ae - av));
                                 }
+                            }
+                            if (fid.err || fname.err || fargs.err) {
+                                tv->oom = tv->err = true;
+                                sbuf_free(&fid); sbuf_free(&fname); sbuf_free(&fargs);
+                                break;
                             }
                             const char *args_str = (fargs.data && fargs.len) ? fargs.data : "{}";
                             const tc_raw_entry_t *ce = tc_cache_lookup(srv, fid.data, fname.data, args_str);
@@ -1130,15 +1147,17 @@ static void *handle_conn(void *arg) {
         pthread_mutex_lock(&srv->eng_mu);
         uint64_t seq = ++srv->req_seq;
         build_mistral_tokens(srv, srv->e, body, enable_thinking, effort, &toks, &ckpt_hint);
-        if (toks.err || toks.len == 0 || toks.len >= mctx) {
+        if (toks.oom || toks.err || toks.len == 0 || toks.len >= mctx) {
             pthread_mutex_unlock(&srv->eng_mu);
+            const char *status = toks.oom ? "500 Internal Server Error" : "400 Bad Request";
             char eb[256];
-            int el = snprintf(eb, sizeof(eb),
-                "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}",
-                mctx);
+            int el = toks.oom
+                ? snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Out of memory building prompt\",\"type\":\"server_error\"}}")
+                : snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}", mctx);
             char eh[256];
             int ehl = snprintf(eh, sizeof(eh),
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", el);
+                "HTTP/1.1 %s\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+                status, el);
             send_all(fd, eh, (size_t)ehl);
             send_all(fd, eb, (size_t)el);
             free(toks.toks);

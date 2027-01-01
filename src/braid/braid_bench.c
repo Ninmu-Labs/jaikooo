@@ -664,7 +664,12 @@ static int cmd_run(int argc, char **argv) {
     }
     ds41_stats_t st = {0};
     printf("\n--- %s Output ---\n", ds41_model_name(eng));
-    ds41_generate(eng, prompt, max_tok, raw_prompt, &st);
+    if (ds41_generate(eng, prompt, max_tok, raw_prompt, &st) < 0) {
+        fprintf(stderr, "\n[jaikooo-braid] generation failed (prompt exceeds context or allocation failure)\n");
+        ds41_free(eng);
+        free(file_prompt);
+        return 1;
+    }
     printf("---------------------------------------\n");
     printf("  Prompt : %u tok | %.1f ms (%.1f tok/s)\n", st.prompt_tokens, st.prefill_ms, st.prefill_tps);
     printf("  Decode : %u tok | %.1f ms (%.2f tok/s)\n", st.gen_tokens, st.decode_ms, st.decode_tps);

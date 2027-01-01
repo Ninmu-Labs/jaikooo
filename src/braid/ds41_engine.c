@@ -7840,7 +7840,8 @@ int ds41_generate_stream(ds41_engine_t *e, const char *prompt, uint32_t max_toke
     e->prof_attn_ns = e->prof_moe_ns = e->prof_prom_ns = e->prof_lm_ns = e->prof_prom_cnt = 0;
     if (e->sampler.temp > 0.0f) ds41_ensure_prob_bufs(e);
 
-    uint32_t max_ids = (e->max_ctx > 4096U) ? e->max_ctx : 4096U;
+    if (e->max_ctx <= 16U) return -1;
+    uint32_t max_ids = e->max_ctx - 16U;
     uint32_t *ids = malloc((size_t)max_ids * sizeof(uint32_t));
     if (!ids) return -1;
     int n_prompt = 0;
@@ -7865,6 +7866,7 @@ int ds41_generate_stream(ds41_engine_t *e, const char *prompt, uint32_t max_toke
         n_prompt += n3;
     }
     if (n_prompt == 0) { ids[0] = 0; n_prompt = 1; }
+    if ((uint32_t)n_prompt + 8U >= e->max_ctx) { free(ids); return -1; }
     if (base_pos + (uint32_t)n_prompt + 8U >= e->max_ctx) {
         if (e->tp && e->tp_rank == 0) {
             braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV };

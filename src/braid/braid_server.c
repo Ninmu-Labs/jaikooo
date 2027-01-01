@@ -72,7 +72,10 @@ int braid_cmd_chat(ds41_engine_t *eng, uint32_t max_tok) {
         printf("\033[1;32mDeepSeek>\033[0m ");
         fflush(stdout);
         ds41_stats_t st = {0};
-        ds41_generate_stream(eng, line, max_tok, false, cur_pos == 0, &cur_pos, chat_stream_cb, NULL, &st);
+        if (ds41_generate_stream(eng, line, max_tok, false, cur_pos == 0, &cur_pos, chat_stream_cb, NULL, &st) < 0) {
+            fprintf(stderr, "\n[jaikooo-braid] generation failed (prompt exceeds context or allocation failure)\n\n");
+            continue;
+        }
         printf("\n\033[2m  [%u tok | %.2f tok/s | prefill %.1f tok/s | ctx %u]\033[0m\n\n",
                st.gen_tokens, st.decode_tps, st.prefill_tps, cur_pos);
     }

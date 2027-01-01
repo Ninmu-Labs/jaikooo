@@ -341,6 +341,7 @@ struct jko_engine {
     uint8_t *ckpt_df_kv_vram; // aliases sessions[cur_session].ckpt_df_kv_vram
     size_t   ckpt_df_kv_sz;
 
+    pthread_mutex_t stats_mu; // Leaf mutex for deadlock-free jko_engine_get_stats() from callbacks
     jko_gen_stats_t last_stats;
     double          load_s;
     double          vram_gib;
@@ -1963,8 +1964,9 @@ static void q4_forward_batch(
                 if (last_only_logits) out_preds[B - 1] = tok;
                 else out_preds[0] = tok;
             } else {
-                if (last_only_logits) out_preds[B - 1] = e->am_out_ids[0];
-                else out_preds[0] = e->am_out_ids[0];
+                uint32_t fb = e->js_active ? jko_tok_eos(e->tok) : e->am_out_ids[0];
+                if (last_only_logits) out_preds[B - 1] = fb;
+                else out_preds[0] = fb;
             }
         } else if (last_only_logits) out_preds[B - 1] = e->am_out_ids[0];
         else for (uint32_t b = 0; b < lm_B; b++) out_preds[b] = e->am_out_ids[b];
@@ -2146,7 +2148,10 @@ void jko_engine_reset_session(jko_engine_t *e, const char *session_id) {
             }
         }
     }
-    e->last_stats.kv_pages_used = e->kv_pool.num_pages - e->kv_pool.free_top;
+    uint32_t used_pages = e->kv_pool.num_pages - e->kv_pool.free_top;
+    pthread_mutex_lock(&e->stats_mu);
+    e->last_stats.kv_pages_used = used_pages;
+    pthread_mutex_unlock(&e->stats_mu);
     pthread_mutex_unlock(&e->mu);
     if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
 }
@@ -2268,6 +2273,7 @@ jko_engine_t *jko_engine_open_ex(
     jko_engine_t *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
     pthread_mutex_init(&e->mu, NULL);
+    pthread_mutex_init(&e->stats_mu, NULL);
 
     uint64_t t_open0 = jko_now_ns();
     const char *src_gguf_path = model_path;
@@ -2278,9 +2284,15 @@ jko_engine_t *jko_engine_open_ex(
                model_path, (double)e->jko_file.file_size / (1024.0*1024.0*1024.0), e->jko_file.hdr.n_tensors);
     }
 
-    if (jko_gguf_open(src_gguf_path, &e->gguf) != 0) { free(e); return NULL; }
+    if (jko_gguf_open(src_gguf_path, &e->gguf) != 0) {
+        pthread_mutex_destroy(&e->stats_mu);
+        pthread_mutex_destroy(&e->mu);
+        free(e);
+        return NULL;
+    }
     if (!e->use_jko && strcmp(e->gguf.arch, "inkling2_loop") == 0) {
         jko_gguf_close(&e->gguf);
+        pthread_mutex_destroy(&e->stats_mu);
         pthread_mutex_destroy(&e->mu);
         free(e);
         return jko_ink_open_ex(model_path, draft_gguf_path, gemv_hsaco, gemv_hsaco_sz, ops_hsaco, ops_hsaco_sz, req_ctx, req_sessions);
@@ -2838,6 +2850,7 @@ void jko_engine_close(jko_engine_t *e) {
     if (e->tok) jko_tokenizer_free(e->tok);
     jko_gguf_close(&e->gguf);
     if (e->jko_file.mmap_base) jko_file_close(&e->jko_file);
+    pthread_mutex_destroy(&e->stats_mu);
     pthread_mutex_destroy(&e->mu);
     free(e);
 }
@@ -2846,10 +2859,9 @@ void jko_engine_get_stats(const jko_engine_t *e, jko_gen_stats_t *out) {
     if (!e || !out) return;
     if (jko_engine_is_inkling2(e)) { jko_ink_get_stats(e, out); return; }
     jko_engine_t *me = (jko_engine_t *)e;
-    pthread_mutex_lock(&me->mu);
+    pthread_mutex_lock(&me->stats_mu);
     *out = me->last_stats;
-    out->kv_pages_used = me->kv_pool.num_pages - me->kv_pool.free_top;
-    pthread_mutex_unlock(&me->mu);
+    pthread_mutex_unlock(&me->stats_mu);
 }
 
 static uint32_t engine_verify_schema_slot(jko_engine_t *e, uint32_t slot, uint32_t raw_pred) {
@@ -2859,7 +2871,7 @@ static uint32_t engine_verify_schema_slot(jko_engine_t *e, uint32_t slot, uint32
     size_t slen = strlen(sbuf);
     if (slen > 0 && jko_js_pda_can_accept(&e->js_pda, sbuf, slen)) return raw_pred;
     if (!e->host_logits) e->host_logits = jko_gpu_alloc_uma(e->gpu, (size_t)Q4_VOCAB * sizeof(float));
-    if (!e->host_logits) return raw_pred;
+    if (!e->host_logits) return jko_tok_eos(e->tok);
     jko_gpu_copy_d2h(e->gpu, e->host_logits, e->logits + (size_t)slot * Q4_VOCAB, (size_t)Q4_VOCAB * sizeof(float));
     return jko_select_schema_tok(e, e->host_logits, Q4_VOCAB);
 }
@@ -2944,7 +2956,10 @@ void jko_engine_set_pending_image(jko_engine_t *e, const float *embeds, uint32_t
             e->pending_img_tokens = n_tokens;
         }
     }
-    e->last_stats.kv_pages_used = e->kv_pool.num_pages - e->kv_pool.free_top;
+    uint32_t used_pages = e->kv_pool.num_pages - e->kv_pool.free_top;
+    pthread_mutex_lock(&e->stats_mu);
+    e->last_stats.kv_pages_used = used_pages;
+    pthread_mutex_unlock(&e->stats_mu);
     pthread_mutex_unlock(&e->mu);
 }
 
@@ -3361,7 +3376,9 @@ int jko_engine_generate_tokens_ex(
                         &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
                         &e->rng_state, &e->pending_img_embeds, &e->pending_img_tokens, &e->pending_img_base_pos);
 
-    if (e->pending_img_tokens > 0 && n_prompt + (int)e->pending_img_tokens + 16 >= (int)e->max_ctx) {
+    if ((e->pending_img_tokens > 0 && n_prompt + (int)e->pending_img_tokens + 16 >= (int)e->max_ctx) ||
+        (e->js_active && !e->host_logits &&
+         (e->host_logits = jko_gpu_alloc_uma(e->gpu, (size_t)Q4_VOCAB * sizeof(float))) == NULL)) {
         jko_req_scope_leave(&req_scope, jko_js_reset_shared, &e->js_schema,
                             &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
                             &e->rng_state, &e->pending_img_embeds, &e->pending_img_tokens, &e->pending_img_base_pos);
@@ -3755,7 +3772,9 @@ int jko_engine_generate_tokens_ex(
     st.max_sessions       = e->max_sessions;
     st.kv_pages_total     = e->kv_pool.num_pages;
     st.kv_pages_used      = e->kv_pool.num_pages - e->kv_pool.free_top;
+    pthread_mutex_lock(&e->stats_mu);
     e->last_stats = st;
+    pthread_mutex_unlock(&e->stats_mu);
     if (out_stats) *out_stats = st;
 
     jko_req_scope_leave(&req_scope, jko_js_reset_shared, &e->js_schema,
@@ -4079,7 +4098,9 @@ static void cb_finish_slot(jko_engine_t *e, cb_slot_t *sl) {
     st.max_sessions       = e->max_sessions;
     st.kv_pages_total     = e->kv_pool.num_pages;
     st.kv_pages_used      = e->kv_pool.num_pages - e->kv_pool.free_top;
+    pthread_mutex_lock(&e->stats_mu);
     e->last_stats = st;
+    pthread_mutex_unlock(&e->stats_mu);
     if (r->out_stats) *r->out_stats = st;
     r->out_ngen = sl->n_gen;
 
@@ -4836,7 +4857,7 @@ int jko_engine_submit_tokens_ex(
     bool is_stoch = false;
     if (opts && opts->sample_params) {
         is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
-    } else if (!opts) {
+    } else {
         pthread_mutex_lock(&e->mu);
         is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
         pthread_mutex_unlock(&e->mu);

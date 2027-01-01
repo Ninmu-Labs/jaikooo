@@ -128,7 +128,7 @@ static inline void jko_req_scope_enter(
     sc->prev_sample       = *sample_cfg;
     sc->prev_stoch        = stoch_active ? *stoch_active : false;
     sc->prev_rng          = rng_state ? *rng_state : 0ULL;
-    sc->restore_rng       = false;
+    sc->restore_rng       = (rng_state != NULL);
     sc->prev_img_embeds   = pending_img_embeds ? *pending_img_embeds : NULL;
     sc->prev_img_tokens   = pending_img_tokens ? *pending_img_tokens : 0u;
     sc->prev_img_base_pos = pending_img_base_pos ? *pending_img_base_pos : 0u;
@@ -143,8 +143,7 @@ static inline void jko_req_scope_enter(
     if (opts->sample_params) {
         *sample_cfg = *opts->sample_params;
         if (rng_state && opts->sample_params->seed != 0ULL) {
-            *rng_state      = opts->sample_params->seed;
-            sc->restore_rng = true;
+            *rng_state = opts->sample_params->seed;
         }
     }
     if (pending_img_embeds && pending_img_tokens && pending_img_base_pos) {

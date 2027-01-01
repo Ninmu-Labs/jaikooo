@@ -39,18 +39,19 @@ static void glim_on_sig(int s) {
 
 // ---------- Dynamic String & Token Buffers ----------
 
-typedef struct { char *data; size_t len, cap; } sbuf_t;
+typedef struct { char *data; size_t len, cap; bool err; } sbuf_t;
 typedef struct { uint32_t *data; uint32_t len, cap; } u32buf_t;
 
-static void sbuf_free(sbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
-static void sbuf_clear(sbuf_t *b) { b->len = 0; if (b->data) b->data[0] = '\0'; }
+static void sbuf_free(sbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; b->err = false; }
+static void sbuf_clear(sbuf_t *b) { b->len = 0; b->err = false; if (b->data) b->data[0] = '\0'; }
 
 static bool sbuf_reserve(sbuf_t *b, size_t extra) {
+    if (b->err) return false;
     if (b->len + extra + 1 <= b->cap) return true;
     size_t ncap = b->cap ? b->cap * 2 : 256;
     while (ncap < b->len + extra + 1) ncap *= 2;
     char *nd = realloc(b->data, ncap);
-    if (!nd) return false;
+    if (!nd) { b->err = true; return false; }
     b->data = nd; b->cap = ncap;
     return true;
 }
@@ -118,30 +119,32 @@ static bool sbuf_append_atem_esc(sbuf_t *b, const char *s, size_t len) {
 
 static bool sbuf_append_atem_header(sbuf_t *b, const char *s, size_t len) {
     sbuf_t tmp = {0};
-    sbuf_append_atem_esc(&tmp, s, len);
+    if (!sbuf_append_atem_esc(&tmp, s, len)) { b->err = true; sbuf_free(&tmp); return false; }
     for (size_t i = 0; i < tmp.len; i++) {
         char c = tmp.data[i];
         if (c == '\r' || c == '\n') c = ' ';
-        sbuf_append(b, &c, 1);
+        if (!sbuf_append(b, &c, 1)) { sbuf_free(&tmp); return false; }
     }
     sbuf_free(&tmp);
-    return true;
+    return !b->err;
 }
 
 static bool sbuf_append_atem_attr(sbuf_t *b, const char *s, size_t len) {
     sbuf_t tmp = {0};
-    sbuf_append_atem_header(&tmp, s, len);
+    if (!sbuf_append_atem_header(&tmp, s, len)) { b->err = true; sbuf_free(&tmp); return false; }
     for (size_t i = 0; i < tmp.len; i++) {
         char c = tmp.data[i];
-        if      (c == '&')  sbuf_appends(b, "&amp;");
-        else if (c == '"')  sbuf_appends(b, "&quot;");
-        else if (c == '\'') sbuf_appends(b, "&#39;");
-        else if (c == '<')  sbuf_appends(b, "&lt;");
-        else if (c == '>')  sbuf_appends(b, "&gt;");
-        else                sbuf_append(b, &c, 1);
+        bool ok;
+        if      (c == '&')  ok = sbuf_appends(b, "&amp;");
+        else if (c == '"')  ok = sbuf_appends(b, "&quot;");
+        else if (c == '\'') ok = sbuf_appends(b, "&#39;");
+        else if (c == '<')  ok = sbuf_appends(b, "&lt;");
+        else if (c == '>')  ok = sbuf_appends(b, "&gt;");
+        else                ok = sbuf_append(b, &c, 1);
+        if (!ok) { sbuf_free(&tmp); return false; }
     }
     sbuf_free(&tmp);
-    return true;
+    return !b->err;
 }
 
 static void u32buf_free(u32buf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
@@ -155,7 +158,7 @@ static void u32buf_push(u32buf_t *b, uint32_t v) {
     b->data[b->len++] = v;
 }
 
-typedef struct { uint32_t *toks; uint32_t len, cap; bool err; } tokvec_t;
+typedef struct { uint32_t *toks; uint32_t len, cap; bool err; bool oom; } tokvec_t;
 
 static void tv_push(tokvec_t *tv, uint32_t id) {
     if (!tv->toks || tv->err || tv->len >= tv->cap) { tv->err = true; return; }
@@ -719,7 +722,8 @@ static void build_atem_tokens(
         if (pr && *skip_ws(pr) == '"') {
             sbuf_t ps = {0};
             json_parse_str(pr, &ps);
-            if (ps.data) tv_push_plain(tv, e, ps.data);
+            if (ps.err) tv->oom = tv->err = true;
+            else if (ps.data) tv_push_plain(tv, e, ps.data);
             sbuf_free(&ps);
         }
         return;
@@ -733,10 +737,12 @@ static void build_atem_tokens(
         const char *rv = json_obj_get(first_rest, "role");
         sbuf_t role0 = {0};
         if (rv && *skip_ws(rv) == '"') json_parse_str(rv, &role0);
-        if (role0.data && (strcmp(role0.data, "system") == 0 || strcmp(role0.data, "developer") == 0)) {
+        if (role0.err) tv->oom = tv->err = true;
+        if (!tv->err && role0.data && (strcmp(role0.data, "system") == 0 || strcmp(role0.data, "developer") == 0)) {
             sbuf_t raw_c = {0};
             extract_msg_content(json_obj_get(first_rest, "content"), &raw_c);
-            if (raw_c.data && raw_c.len > 0) sbuf_append_atem_esc(&sys_instr, raw_c.data, raw_c.len);
+            if (raw_c.err) tv->oom = tv->err = true;
+            else if (raw_c.data && raw_c.len > 0) sbuf_append_atem_esc(&sys_instr, raw_c.data, raw_c.len);
             sbuf_free(&raw_c);
             const char *nxt = json_skip_val(first_rest);
             first_rest = nxt ? skip_ws(nxt) : first_rest;
@@ -782,6 +788,12 @@ static void build_atem_tokens(
     }
     sbuf_appends(&sys_body, ", \"user\".");
 
+    if (sys_instr.err || tool_defs.err || first_tool.err || sys_body.err) {
+        tv->oom = tv->err = true;
+        sbuf_free(&sys_body); sbuf_free(&sys_instr); sbuf_free(&tool_defs); sbuf_free(&first_tool);
+        return;
+    }
+
     tv_push(tv, GLIM_START_TOK);
     tv_push_plain(tv, e, "system");
     tv_push(tv, GLIM_MSG_TOK);
@@ -792,12 +804,17 @@ static void build_atem_tokens(
 
     // Emit remaining messages
     const char *p = first_rest;
-    while (*p && *p != ']') {
+    while (*p && *p != ']' && !tv->err) {
         if (*p == '{') {
             sbuf_t role = {0}, content = {0};
             const char *rv = json_obj_get(p, "role");
             if (rv && *skip_ws(rv) == '"') json_parse_str(rv, &role);
             extract_msg_content(json_obj_get(p, "content"), &content);
+            if (role.err || content.err) {
+                tv->oom = tv->err = true;
+                sbuf_free(&role); sbuf_free(&content);
+                break;
+            }
 
             // Check next message's role for <|eom|> vs <|eot|>
             const char *after_cur = json_skip_val(p);
@@ -808,40 +825,49 @@ static void build_atem_tokens(
                 const char *nrv = json_obj_get(next_m, "role");
                 sbuf_t nrole = {0};
                 if (nrv && *skip_ws(nrv) == '"') json_parse_str(nrv, &nrole);
-                if (nrole.data && strcmp(nrole.data, role.data) == 0) same_next_role = true;
+                if (nrole.err) tv->oom = tv->err = true;
+                else if (nrole.data && strcmp(nrole.data, role.data) == 0) same_next_role = true;
                 sbuf_free(&nrole);
+                if (tv->err) { sbuf_free(&role); sbuf_free(&content); break; }
             }
             uint32_t end_tok = same_next_role ? GLIM_EOM_TOK : GLIM_EOT_TOK;
 
             if (role.data && (strcmp(role.data, "system") == 0 || strcmp(role.data, "developer") == 0)) {
                 sbuf_t esc = {0};
                 if (content.data) sbuf_append_atem_esc(&esc, content.data, content.len);
-                tv_push(tv, GLIM_START_TOK);
-                tv_push_plain(tv, e, role.data);
-                tv_push(tv, GLIM_MSG_TOK);
-                if (esc.data) tv_push_plain(tv, e, esc.data);
-                tv_push(tv, GLIM_EOT_TOK);
+                if (esc.err) tv->oom = tv->err = true;
+                else {
+                    tv_push(tv, GLIM_START_TOK);
+                    tv_push_plain(tv, e, role.data);
+                    tv_push(tv, GLIM_MSG_TOK);
+                    if (esc.data) tv_push_plain(tv, e, esc.data);
+                    tv_push(tv, GLIM_EOT_TOK);
+                }
                 sbuf_free(&esc);
             } else if (role.data && strcmp(role.data, "user") == 0) {
                 sbuf_t esc = {0};
                 if (content.data) sbuf_append_atem_esc(&esc, content.data, content.len);
-                tv_push(tv, GLIM_START_TOK);
-                tv_push_plain(tv, e, "user");
-                tv_push(tv, GLIM_MSG_TOK);
-                if (esc.data) tv_push_plain(tv, e, esc.data);
-                tv_push(tv, GLIM_EOT_TOK);
+                if (esc.err) tv->oom = tv->err = true;
+                else {
+                    tv_push(tv, GLIM_START_TOK);
+                    tv_push_plain(tv, e, "user");
+                    tv_push(tv, GLIM_MSG_TOK);
+                    if (esc.data) tv_push_plain(tv, e, esc.data);
+                    tv_push(tv, GLIM_EOT_TOK);
+                }
                 sbuf_free(&esc);
             } else if (role.data && strcmp(role.data, "tool") == 0) {
                 sbuf_t tname = {0};
                 const char *nv = json_obj_get(p, "name");
                 if (nv && *skip_ws(nv) == '"') json_parse_str(nv, &tname);
-                if (tname.len == 0) {
+                if (tname.len == 0 && !tname.err) {
                     const char *tcidv = json_obj_get(p, "tool_call_id");
                     sbuf_t tcid = {0};
                     if (tcidv && *skip_ws(tcidv) == '"') json_parse_str(tcidv, &tcid);
-                    if (tcid.data) {
+                    if (tcid.err) tv->oom = tv->err = true;
+                    else if (tcid.data) {
                         lookup_tool_name_by_id(msgs, tcid.data, &tname);
-                        if (tname.len == 0) {
+                        if (tname.len == 0 && !tname.err) {
                             const tc_raw_entry_t *ce = tc_cache_find(srv, tcid.data);
                             if (ce && ce->name[0]) sbuf_appends(&tname, ce->name);
                             else sbuf_appends(&tname, tcid.data);
@@ -849,27 +875,34 @@ static void build_atem_tokens(
                     }
                     sbuf_free(&tcid);
                 }
-                if (tname.len == 0) sbuf_appends(&tname, "tool");
+                if (tname.len == 0 && !tname.err) sbuf_appends(&tname, "tool");
                 sbuf_t hdr = {0}, body_t = {0};
-                sbuf_appends(&hdr, "tool ");
-                sbuf_append_atem_header(&hdr, tname.data, tname.len);
-                sbuf_appends(&body_t, "<tool_output name=\"");
-                sbuf_append_atem_attr(&body_t, tname.data, tname.len);
-                sbuf_appends(&body_t, "\">\n");
-                if (content.data) sbuf_append_atem_esc(&body_t, content.data, content.len);
-                sbuf_appends(&body_t, "\n</tool_output>");
-                tv_push(tv, GLIM_START_TOK);
-                tv_push_plain(tv, e, hdr.data);
-                tv_push(tv, GLIM_MSG_TOK);
-                tv_push_plain(tv, e, body_t.data);
-                tv_push(tv, GLIM_EOT_TOK);
+                if (!tv->err && !tname.err && tname.data) {
+                    sbuf_appends(&hdr, "tool ");
+                    sbuf_append_atem_header(&hdr, tname.data, tname.len);
+                    sbuf_appends(&body_t, "<tool_output name=\"");
+                    sbuf_append_atem_attr(&body_t, tname.data, tname.len);
+                    sbuf_appends(&body_t, "\">\n");
+                    if (content.data) sbuf_append_atem_esc(&body_t, content.data, content.len);
+                    sbuf_appends(&body_t, "\n</tool_output>");
+                }
+                if (tv->err || tname.err || hdr.err || body_t.err) {
+                    tv->oom = tv->err = true;
+                } else {
+                    tv_push(tv, GLIM_START_TOK);
+                    tv_push_plain(tv, e, hdr.data);
+                    tv_push(tv, GLIM_MSG_TOK);
+                    tv_push_plain(tv, e, body_t.data);
+                    tv_push(tv, GLIM_EOT_TOK);
+                }
                 sbuf_free(&tname); sbuf_free(&hdr); sbuf_free(&body_t);
             } else if (role.data && strcmp(role.data, "assistant") == 0) {
                 sbuf_t reas = {0};
                 const char *rc = json_obj_get(p, "reasoning_content");
                 if (!rc) rc = json_obj_get(p, "reasoning");
                 if (rc && *skip_ws(rc) == '"') json_parse_str(rc, &reas);
-                if (reas.data && reas.len > 0) {
+                if (reas.err) tv->oom = tv->err = true;
+                if (!tv->err && reas.data && reas.len > 0) {
                     tv_push(tv, GLIM_START_TOK);
                     tv_push_plain(tv, e, "assistant to=self");
                     tv_push(tv, GLIM_MSG_TOK);
@@ -879,7 +912,8 @@ static void build_atem_tokens(
                     } else {
                         sbuf_t esc = {0};
                         sbuf_append_atem_esc(&esc, reas.data, reas.len);
-                        tv_push_plain(tv, e, esc.data);
+                        if (esc.err) tv->oom = tv->err = true;
+                        else tv_push_plain(tv, e, esc.data);
                         sbuf_free(&esc);
                     }
                     tv_push(tv, GLIM_EOM_TOK);
@@ -887,7 +921,7 @@ static void build_atem_tokens(
 
                 const char *tcs = json_obj_get(p, "tool_calls");
                 bool has_tcs = (tcs && *skip_ws(tcs) == '[' && *skip_ws(skip_ws(tcs) + 1) == '{');
-                if (has_tcs) {
+                if (!tv->err && has_tcs) {
                     if (content.data && content.len > 0) {
                         tv_push(tv, GLIM_START_TOK);
                         tv_push_plain(tv, e, "assistant to=commentary");
@@ -898,13 +932,14 @@ static void build_atem_tokens(
                         } else {
                             sbuf_t esc = {0};
                             sbuf_append_atem_esc(&esc, content.data, content.len);
-                            tv_push_plain(tv, e, esc.data);
+                            if (esc.err) tv->oom = tv->err = true;
+                            else tv_push_plain(tv, e, esc.data);
                             sbuf_free(&esc);
                         }
                         tv_push(tv, GLIM_EOM_TOK);
                     }
                     const char *q = skip_ws(skip_ws(tcs) + 1);
-                    while (*q && *q != ']') {
+                    while (*q && *q != ']' && !tv->err) {
                         const char *after_tc = json_skip_val(q);
                         const char *nxt_tc = after_tc ? skip_ws(after_tc) : NULL;
                         bool is_last_tc = (!nxt_tc || *nxt_tc != ',');
@@ -928,26 +963,31 @@ static void build_atem_tokens(
                             sbuf_t hdr = {0};
                             sbuf_appends(&hdr, "assistant to=");
                             sbuf_append_atem_header(&hdr, nm, strlen(nm));
-                            tv_push(tv, GLIM_START_TOK);
-                            tv_push_plain(tv, e, hdr.data);
-                            tv_push(tv, GLIM_MSG_TOK);
-                            const tc_raw_entry_t *ce = tc_cache_find(srv, tcid.data);
-                            if (ce && ce->n_toks > 0) {
-                                for (uint32_t k = 0; k < ce->n_toks; k++) tv_push(tv, ce->toks[k]);
+                            if (tcid.err || fn_name.err || fn_args.err || hdr.err) {
+                                tv->oom = tv->err = true;
                             } else {
-                                sbuf_t atem = {0};
-                                render_json_args_to_atem(nm, fn_args.data, &atem);
-                                tv_push_plain(tv, e, atem.data);
-                                sbuf_free(&atem);
+                                tv_push(tv, GLIM_START_TOK);
+                                tv_push_plain(tv, e, hdr.data);
+                                tv_push(tv, GLIM_MSG_TOK);
+                                const tc_raw_entry_t *ce = tc_cache_find(srv, tcid.data);
+                                if (ce && ce->n_toks > 0) {
+                                    for (uint32_t k = 0; k < ce->n_toks; k++) tv_push(tv, ce->toks[k]);
+                                } else {
+                                    sbuf_t atem = {0};
+                                    render_json_args_to_atem(nm, fn_args.data, &atem);
+                                    if (atem.err) tv->oom = tv->err = true;
+                                    else tv_push_plain(tv, e, atem.data);
+                                    sbuf_free(&atem);
+                                }
+                                tv_push(tv, is_last_tc ? end_tok : GLIM_EOM_TOK);
                             }
-                            tv_push(tv, is_last_tc ? end_tok : GLIM_EOM_TOK);
                             sbuf_free(&hdr); sbuf_free(&tcid); sbuf_free(&fn_name); sbuf_free(&fn_args);
                         }
                         if (!after_tc) break;
                         q = skip_ws(after_tc);
                         if (*q == ',') q = skip_ws(q + 1);
                     }
-                } else {
+                } else if (!tv->err) {
                     tv_push(tv, GLIM_START_TOK);
                     tv_push_plain(tv, e, "assistant to=user");
                     tv_push(tv, GLIM_MSG_TOK);
@@ -958,7 +998,8 @@ static void build_atem_tokens(
                         } else {
                             sbuf_t esc = {0};
                             sbuf_append_atem_esc(&esc, content.data, content.len);
-                            tv_push_plain(tv, e, esc.data);
+                            if (esc.err) tv->oom = tv->err = true;
+                            else tv_push_plain(tv, e, esc.data);
                             sbuf_free(&esc);
                         }
                     }
@@ -1558,15 +1599,17 @@ static void *handle_conn(void *arg) {
         uint64_t seq = ++srv->req_seq;
         uint32_t ckpt_hint = 0;
         build_atem_tokens(srv, srv->e, body, reasoning_strength, &toks, reg, &ckpt_hint);
-        if (toks.err || toks.len == 0 || toks.len >= mctx) {
+        if (toks.oom || toks.err || toks.len == 0 || toks.len >= mctx) {
             pthread_mutex_unlock(&srv->eng_mu);
+            const char *status = toks.oom ? "500 Internal Server Error" : "400 Bad Request";
             char eb[256];
-            int el = snprintf(eb, sizeof(eb),
-                "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}",
-                mctx);
+            int el = toks.oom
+                ? snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Out of memory building prompt\",\"type\":\"server_error\"}}")
+                : snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}", mctx);
             char eh[256];
             int ehl = snprintf(eh, sizeof(eh),
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", el);
+                "HTTP/1.1 %s\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+                status, el);
             send_all(fd, eh, (size_t)ehl);
             send_all(fd, eb, (size_t)el);
             free(reg);

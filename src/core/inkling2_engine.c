@@ -264,7 +264,9 @@ typedef struct {
     double              load_s;
     size_t              vram_bytes;
     char                model_name[128];
+    pthread_mutex_t     stats_mu; // Leaf mutex for deadlock-free jko_ink_get_stats() from callbacks
     jko_gen_stats_t     last_stats;
+    uint32_t            stats_pages_used;
 
     // Continuous batching worker state
     bool             cb_started;
@@ -1607,6 +1609,7 @@ jko_engine_t *jko_ink_open_ex(
     if (!e) return NULL;
     e->arch_kind = JKO_ARCH_INKLING2;
     pthread_mutex_init(&e->mu, NULL);
+    pthread_mutex_init(&e->stats_mu, NULL);
     jko_cb_gate_init(&e->cb_gate);
     e->sp = (jko_sample_params_t){ .temperature = 0.0f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 40, .repeat_penalty = 1.0f };
     e->rng_state = jko_now_ns() ^ 0x9E3779B97F4A7C15ULL;
@@ -2077,6 +2080,7 @@ void jko_ink_close(jko_engine_t *eng) {
     if (e->tok) jko_tokenizer_free(e->tok);
     if (e->ds_gguf.mmap_base) jko_gguf_close(&e->ds_gguf);
     jko_gguf_close(&e->gguf);
+    pthread_mutex_destroy(&e->stats_mu);
     pthread_mutex_destroy(&e->mu);
     free(e);
 }
@@ -2087,6 +2091,10 @@ void jko_ink_reset(jko_engine_t *eng) {
     pthread_mutex_lock(&e->mu);
     for (uint32_t i = 0; i < e->max_sessions; i++) ink_reset_session_locked(e, &e->sess[i]);
     ink_reset_session_locked(e, &e->ckpt);
+    uint32_t pu = e->pages_used;
+    pthread_mutex_lock(&e->stats_mu);
+    e->stats_pages_used = pu;
+    pthread_mutex_unlock(&e->stats_mu);
     pthread_mutex_unlock(&e->mu);
     if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
 }
@@ -2111,16 +2119,20 @@ void jko_ink_reset_session(jko_engine_t *eng, const char *session_id) {
             }
         }
     }
+    uint32_t pu = e->pages_used;
+    pthread_mutex_lock(&e->stats_mu);
+    e->stats_pages_used = pu;
+    pthread_mutex_unlock(&e->stats_mu);
     pthread_mutex_unlock(&e->mu);
     if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
 }
 
 void jko_ink_get_stats(const jko_engine_t *eng, jko_gen_stats_t *out) {
     jko_ink_t *e = (jko_ink_t *)eng;
-    pthread_mutex_lock(&e->mu);
+    pthread_mutex_lock(&e->stats_mu);
     *out = e->last_stats;
-    out->kv_pages_used  = e->pages_used;
-    pthread_mutex_unlock(&e->mu);
+    out->kv_pages_used  = e->stats_pages_used;
+    pthread_mutex_unlock(&e->stats_mu);
     out->load_s         = e->load_s;
     out->vram_gib       = (double)e->vram_bytes / (1024.0 * 1024.0 * 1024.0);
     out->rss_mib        = jko_sys_read_rss_mib();
@@ -2256,7 +2268,10 @@ static __attribute__((noinline)) void ink_fill_stats(
     st->kv_pages_used      = e->pages_used;
     st->kv_pages_total     = e->total_pages;
     snprintf(st->model_name, sizeof(st->model_name), "%s", e->model_name);
-    e->last_stats = *st;
+    pthread_mutex_lock(&e->stats_mu);
+    e->last_stats       = *st;
+    e->stats_pages_used = e->pages_used;
+    pthread_mutex_unlock(&e->stats_mu);
 }
 
 static bool ink_check_stop_tail(jko_ink_t *e, char *tail_buf, size_t *tail_len, const char *piece, int plen);
@@ -2640,7 +2655,7 @@ static __attribute__((noinline)) void ink_cb_commit_spec(
     }
 }
 
-static void ink_cb_finish_slot(jko_ink_t *e, uint32_t sid, ink_cb_slot_t *sl) {
+static void ink_cb_finish_slot(jko_ink_t *e, uint32_t sid, ink_cb_slot_t *sl, bool failed) {
     ink_cb_req_t *r = sl->req;
     ink_session_t *s = &e->sess[sid];
     uint64_t t_dec1 = jko_now_ns();
@@ -2660,7 +2675,7 @@ static void ink_cb_finish_slot(jko_ink_t *e, uint32_t sid, ink_cb_slot_t *sl) {
 
     free(r->prompt_toks);
     r->prompt_toks = NULL;
-    r->result = sl->n_gen;
+    r->result = failed ? -1 : sl->n_gen;
     memset(sl, 0, sizeof(*sl));
 
     pthread_mutex_lock(&r->done_mu);
@@ -2838,7 +2853,8 @@ static void *ink_cbatch_worker(void *arg) {
 
         jko_cb_step_guard_t cb_guard;
         jko_cb_step_guard_enter(&cb_guard, &e->js_active, NULL);
-        bool greedy = (e->sp.temperature <= 0.0f && e->sp.repeat_penalty <= 1.0f);
+        // Batched worker strictly serves greedy requests (stochastic requests route to synchronous generate)
+        bool greedy = true;
 
         // 2. Priority Prefill: pick ONE prefilling slot (preferring one already started so its CoW checkpoint finishes FIRST!)
         int pre_sid = -1;
@@ -2896,7 +2912,7 @@ static void *ink_cbatch_worker(void *arg) {
                                        is_last ? 1u : 0u, is_last && greedy, need_ds, &gns);
             if (rc != 0) {
                 sl->stopped = true;
-                ink_cb_finish_slot(e, sid, sl);
+                ink_cb_finish_slot(e, sid, sl, true);
             } else {
                 memcpy(s->tok_hist + sl->cur_pos, r->prompt_toks + sl->cur_pos, (size_t)chunk * sizeof(uint32_t));
                 sl->cur_pos += chunk;
@@ -2920,7 +2936,7 @@ static void *ink_cbatch_worker(void *arg) {
                     sl->next_tok = nt;
                     if (nt == eos_id || (im_end_id && nt == im_end_id)) {
                         sl->stopped = true;
-                        ink_cb_finish_slot(e, sid, sl);
+                        ink_cb_finish_slot(e, sid, sl, false);
                     } else {
                         sl->t_first_tok_ns = jko_now_ns();
                         int pl = jko_tokenizer_decode(e->tok, nt, piece, sizeof(piece));
@@ -2928,13 +2944,13 @@ static void *ink_cbatch_worker(void *arg) {
                         piece[pl] = '\0';
                         if (ink_check_stop_tail(e, sl->tail_buf, &sl->tail_len, piece, pl)) {
                             sl->stopped = true;
-                            ink_cb_finish_slot(e, sid, sl);
+                            ink_cb_finish_slot(e, sid, sl, false);
                         } else {
                             sl->n_gen++;
                             bool keep_go = (!r->cb || r->cb(piece, nt, r->cb_user));
                             if (!keep_go || sl->n_gen >= r->max_tokens) {
                                 sl->stopped = true;
-                                ink_cb_finish_slot(e, sid, sl);
+                                ink_cb_finish_slot(e, sid, sl, false);
                             } else {
                                 sl->decoding = true;
                             }
@@ -2955,7 +2971,7 @@ static void *ink_cbatch_worker(void *arg) {
                 if (e->sess[i].pos + 10 >= e->max_ctx) {
                     slots[i].context_exhausted = true;
                     slots[i].stopped = true;
-                    ink_cb_finish_slot(e, i, &slots[i]);
+                    ink_cb_finish_slot(e, i, &slots[i], false);
                 } else {
                     dec_sids[n_dec++] = i;
                 }
@@ -2971,7 +2987,7 @@ static void *ink_cbatch_worker(void *arg) {
             int opt_draft = (sl->ema_acc >= 3.6f) ? 7 : ((sl->ema_acc >= 2.6f) ? 5 : ((sl->ema_acc >= 1.9f) ? 4 : 3));
             int n_draft = (rem_gen < opt_draft) ? rem_gen : opt_draft;
             if (n_draft < 1) {
-                ink_cb_finish_slot(e, sid, sl);
+                ink_cb_finish_slot(e, sid, sl, false);
             } else {
                 uint32_t vtoks[8];
                 vtoks[0] = sl->next_tok;
@@ -3012,7 +3028,7 @@ static void *ink_cbatch_worker(void *arg) {
                     }
                 }
                 if (!ok_draft) {
-                    ink_cb_finish_slot(e, sid, sl);
+                    ink_cb_finish_slot(e, sid, sl, true);
                 } else {
                     uint32_t B_ver = (uint32_t)(1 + n_draft);
                     uint32_t base_pos = s->pos;
@@ -3020,7 +3036,7 @@ static void *ink_cbatch_worker(void *arg) {
                     uint64_t gns = 0;
                     e->cb_active = false;
                     if (ink_forward_chunk(e, s, vtoks, base_pos, B_ver, B_ver, true, false, &gns) != 0) {
-                        ink_cb_finish_slot(e, sid, sl);
+                        ink_cb_finish_slot(e, sid, sl, true);
                     } else {
                         sl->gpu_dec_ns += gns + dns;
                         int prev_gen = sl->n_gen;
@@ -3032,7 +3048,7 @@ static void *ink_cbatch_worker(void *arg) {
                                 jko_gpu_flush_sync(e->gpu, NULL);
                                 sl->has_pending_inj = false;
                             }
-                            ink_cb_finish_slot(e, sid, sl);
+                            ink_cb_finish_slot(e, sid, sl, false);
                         }
                     }
                 }
@@ -3047,7 +3063,7 @@ static void *ink_cbatch_worker(void *arg) {
                 if (!ink_ensure_pages(e, s, s->pos + K)) { ok_pages = false; break; }
             }
             if (!ok_pages) {
-                for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]]);
+                for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]], true);
             } else {
                 // 1. Chain pending DSpark inject + ONE batched multi-session DSpark draft pass (4x less DRAM!)
                 ink_session_t *ds_ss[4];
@@ -3067,7 +3083,7 @@ static void *ink_cbatch_worker(void *arg) {
                 ink_dspark_enqueue_draft_batch(e, ds_ss, ds_at, ds_ap, n_dec, n_draft);
                 uint64_t dns = 0;
                 if (jko_gpu_flush_sync(e->gpu, &dns) != 0) {
-                    for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]]);
+                    for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]], true);
                 } else {
                     uint32_t vtoks[24];
                     uint32_t base_pos[4], old_conv[4];
@@ -3097,7 +3113,7 @@ static void *ink_cbatch_worker(void *arg) {
                     e->cb_active = false;
                     e->cb_k      = 0u;
                     if (rc != 0) {
-                        for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]]);
+                        for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]], true);
                     } else {
                         // 2. Verify & commit all n_dec sessions, then batch-inject DSpark taps from d_tap[0..3]!
                         bool any_inj = false;
@@ -3117,7 +3133,7 @@ static void *ink_cbatch_worker(void *arg) {
                         if (any_inj) jko_gpu_flush_sync(e->gpu, NULL);
                         for (uint32_t i = 0; i < n_dec; i++) {
                             uint32_t sid = dec_sids[i];
-                            if (slots[sid].stopped) ink_cb_finish_slot(e, sid, &slots[sid]);
+                            if (slots[sid].stopped) ink_cb_finish_slot(e, sid, &slots[sid], false);
                         }
                     }
                 }
@@ -3141,14 +3157,14 @@ static void *ink_cbatch_worker(void *arg) {
                 s->tok_hist[s->pos]        = sl->next_tok;
             }
             if (!ok_pages) {
-                for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]]);
+                for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]], true);
             } else {
                 uint64_t gns = 0;
                 e->cb_active = true;
                 int rc = ink_forward_chunk(e, NULL, toks, 0u, n_dec, n_dec, greedy, false, &gns);
                 e->cb_active = false;
                 if (rc != 0) {
-                    for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]]);
+                    for (uint32_t i = 0; i < n_dec; i++) ink_cb_finish_slot(e, dec_sids[i], &slots[dec_sids[i]], true);
                 } else {
                     for (uint32_t i = 0; i < n_dec; i++) {
                         uint32_t sid = dec_sids[i];
@@ -3168,7 +3184,7 @@ static void *ink_cbatch_worker(void *arg) {
                         }
                         sl->next_tok = nt;
                         (void)ink_emit_cb_tok(e, sl, nt, eos_id, im_end_id, piece);
-                        if (sl->stopped) ink_cb_finish_slot(e, sid, sl);
+                        if (sl->stopped) ink_cb_finish_slot(e, sid, sl, false);
                     }
                 }
             }
@@ -3192,7 +3208,7 @@ int jko_ink_submit_tokens_ex(
     bool is_stoch = false;
     if (opts && opts->sample_params) {
         is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
-    } else if (!opts) {
+    } else {
         pthread_mutex_lock(&e->mu);
         is_stoch = (e->sp.temperature > 0.0f || e->sp.repeat_penalty > 1.001f);
         pthread_mutex_unlock(&e->mu);

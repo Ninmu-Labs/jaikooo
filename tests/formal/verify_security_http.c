@@ -206,6 +206,8 @@ struct jko_engine {
     _Atomic int         inflight_entered;
     _Atomic int         inflight_exited;
     _Atomic int         force_gen_error;
+    pthread_mutex_t     stats_mu;
+    jko_gen_stats_t     last_stats;
 };
 
 static const char *SCHEMA_A =
@@ -312,8 +314,12 @@ static jko_engine_t *mock_engine_create(jko_tokenizer_t *tok, bool is_inkling) {
     e->max_ctx    = 4096;
     e->rng_state  = 0x1122334455667788ULL;
     pthread_mutex_init(&e->mu, NULL);
+    pthread_mutex_init(&e->stats_mu, NULL);
     jko_cb_gate_init(&e->cb_gate);
     pthread_mutex_init(&e->rec_mu, NULL);
+    snprintf(e->last_stats.model_name, sizeof(e->last_stats.model_name), "%s", is_inkling ? "mock-inkling2" : "mock-qwen4");
+    e->last_stats.max_ctx      = e->max_ctx;
+    e->last_stats.max_sessions = 4;
     assert(pthread_create(&e->cb_thr, NULL, mock_cb_worker, e) == 0);
     e->cb_started = true;
     return e;
@@ -331,6 +337,7 @@ static void mock_engine_destroy(jko_engine_t *e) {
     jko_cb_gate_destroy(&e->cb_gate);
     free(e->last_prompt);
     pthread_mutex_destroy(&e->rec_mu);
+    pthread_mutex_destroy(&e->stats_mu);
     pthread_mutex_destroy(&e->mu);
     free(e);
 }
@@ -359,10 +366,11 @@ int jko_validate_json_schema(const char *schema_json) {
 }
 
 void jko_engine_get_stats(const jko_engine_t *eng, jko_gen_stats_t *out) {
-    memset(out, 0, sizeof(*out));
-    snprintf(out->model_name, sizeof(out->model_name), "%s", (eng && eng->is_inkling) ? "mock-inkling2" : "mock-qwen4");
-    out->max_ctx      = eng ? eng->max_ctx : 4096;
-    out->max_sessions = 4;
+    if (!eng || !out) return;
+    jko_engine_t *me = (jko_engine_t *)eng;
+    pthread_mutex_lock(&me->stats_mu);
+    *out = me->last_stats;
+    pthread_mutex_unlock(&me->stats_mu);
 }
 
 int jko_engine_sessions_json(jko_engine_t *eng, char *out, size_t out_sz) {
@@ -463,6 +471,8 @@ int jko_engine_generate_tokens_ex(
         if (e->sample_cfg.seed != 0) {
             snprintf(msg, sizeof(msg), "SEED_%llu", (unsigned long long)e->rng_state);
         } else {
+            // Mutate rng_state on unseeded stochastic requests to verify unconditional RNG restoration
+            e->rng_state ^= 0xDEADBEEFCAFEBABEULL;
             snprintf(msg, sizeof(msg), "PLAIN_UNCONSTRAINED_OK");
         }
         if (cb) (void)cb(msg, 65, cb_user);
@@ -470,12 +480,16 @@ int jko_engine_generate_tokens_ex(
         atomic_fetch_add(&e->plain_reqs_served, 1);
     }
 
-    if (out_stats) {
-        memset(out_stats, 0, sizeof(*out_stats));
-        out_stats->prompt_tokens    = n_prompt;
-        out_stats->generated_tokens = ngen;
-        snprintf(out_stats->model_name, sizeof(out_stats->model_name), "%s", e->is_inkling ? "mock-inkling2" : "mock-qwen4");
-    }
+    jko_gen_stats_t st = {0};
+    st.prompt_tokens    = n_prompt;
+    st.generated_tokens = ngen;
+    st.max_ctx          = e->max_ctx;
+    st.max_sessions     = 4;
+    snprintf(st.model_name, sizeof(st.model_name), "%s", e->is_inkling ? "mock-inkling2" : "mock-qwen4");
+    pthread_mutex_lock(&e->stats_mu);
+    e->last_stats = st;
+    pthread_mutex_unlock(&e->stats_mu);
+    if (out_stats) *out_stats = st;
 
     jko_req_scope_leave(&req_scope, test_js_reset, &e->js_schema,
                         &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
@@ -862,6 +876,21 @@ static void *race_worker_fn(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    jko_engine_t *eng;
+    bool          called;
+} stats_cb_ctx_t;
+
+static bool stats_reentrant_cb(const char *piece, uint32_t tok_id, void *user) {
+    (void)piece; (void)tok_id;
+    stats_cb_ctx_t *ctx = (stats_cb_ctx_t *)user;
+    jko_gen_stats_t st = {0};
+    jko_engine_get_stats(ctx->eng, &st); // MUST NOT deadlock even though caller holds e->mu!
+    assert(st.max_ctx == ctx->eng->max_ctx);
+    ctx->called = true;
+    return true;
+}
+
 static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
     const int n_threads = 18;
     const int iters     = 10;
@@ -895,10 +924,22 @@ static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
     assert(!eng->js_active && eng->js_pda.schema == NULL);
     pthread_mutex_unlock(&eng->mu);
 
-    // Invalid/uncompilable, missing-schema, and tools-conflicting json_schema MUST return 400 (never silently drop!)
+    // Invalid/uncompilable, invalid-type, missing-schema, and tools-conflicting json_schema MUST return 400!
+    assert(jko_validate_json_schema("{\"type\":\"object\"}") == 0);
+    assert(jko_validate_json_schema("{\"type\":\"bogus\"}") != 0);
+    assert(jko_validate_json_schema("{\"type\":42}") != 0);
+    assert(jko_validate_json_schema("{\"type\":[]}") != 0);
+    assert(jko_validate_json_schema("{\"type\":[\"string\",\"bogus\"]}") != 0);
+
     const char *bad_schemas[] = {
         "{\"messages\":[{\"role\":\"user\",\"content\":\"bad schema\"}],"
         "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bad\",\"schema\":{\"type\":\"object\",\"properties\":{bad}}}}}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"bogus type\"}],"
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"b1\",\"schema\":{\"type\":\"bogus\"}}}}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"num type\"}],"
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"b2\",\"schema\":{\"type\":42}}}}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"empty type\"}],"
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"b3\",\"schema\":{\"type\":[]}}}}",
         "{\"messages\":[{\"role\":\"user\",\"content\":\"missing schema\"}],"
         "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"missing\"}}}",
         "{\"messages\":[{\"role\":\"user\",\"content\":\"non-obj rf\"}],\"response_format\":\"json_schema\"}",
@@ -910,6 +951,39 @@ static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
         http_resp_t rb = http_request(port, "POST", "/v1/chat/completions", NULL, bad_schemas[bi]);
         assert(rb.status == 400);
         free(rb.raw);
+    }
+
+    // Oversized tools definition (>=32 KiB) MUST return 400 instead of silently dropping tools
+    size_t big_sz = 34000;
+    char *big_tools = malloc(big_sz + 512);
+    assert(big_tools != NULL);
+    int bp = snprintf(big_tools, big_sz + 512,
+                      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"d\":\"");
+    memset(big_tools + bp, 'a', 33000);
+    snprintf(big_tools + bp + 33000, 128, "\"}]}");
+    http_resp_t rbt = http_request(port, "POST", "/v1/chat/completions", NULL, big_tools);
+    assert(rbt.status == 400);
+    free(rbt.raw);
+    free(big_tools);
+
+    // Unseeded stochastic request MUST NOT corrupt engine baseline RNG state!
+    http_resp_t runs = http_request(port, "POST", "/v1/chat/completions", NULL,
+                                    "{\"messages\":[{\"role\":\"user\",\"content\":\"unseeded\"}],\"temperature\":0.7}");
+    assert(runs.status == 200);
+    free(runs.raw);
+    pthread_mutex_lock(&eng->mu);
+    assert(eng->rng_state == 0x1122334455667788ULL);
+    pthread_mutex_unlock(&eng->mu);
+
+    // Callback invoking jko_engine_get_stats() while e->mu is held MUST NOT deadlock!
+    {
+        uint32_t pt[2] = { 65, 66 };
+        jko_sample_params_t sp0 = { .temperature = 0.7f };
+        jko_req_opts_t ro = { .sample_params = &sp0 };
+        stats_cb_ctx_t csa = { .eng = eng, .called = false };
+        jko_gen_stats_t gst = {0};
+        int grc = jko_engine_generate_tokens_ex(eng, NULL, pt, 2, 4, &ro, stats_reentrant_cb, &csa, &gst);
+        assert(grc > 0 && csa.called);
     }
 
     // Streaming generation failure MUST emit an SSE error event and NOT emit [DONE] or finish_reason
