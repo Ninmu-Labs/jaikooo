@@ -244,7 +244,46 @@ static const char *json_parse_str(const char *p, sbuf_t *out) {
     return (*p == '"') ? p + 1 : NULL;
 }
 
-// Find a top-level field value inside a JSON object `{...}`
+// Zero-allocation JSON object key comparator (no heap allocs -> cannot fail on OOM)
+static const char *json_parse_key_stack(const char *p, char *buf, size_t cap, size_t *out_len, bool *overflow) {
+    *out_len = 0;
+    *overflow = false;
+    p = skip_ws(p);
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+            if (!*p) return NULL;
+            char e = *p++;
+            if      (e == '"')  ch = '"';
+            else if (e == '\\') ch = '\\';
+            else if (e == '/')  ch = '/';
+            else if (e == 'n')  ch = '\n';
+            else if (e == 'r')  ch = '\r';
+            else if (e == 't')  ch = '\t';
+            else if (e == 'b')  ch = '\b';
+            else if (e == 'f')  ch = '\f';
+            else if (e == 'u') {
+                unsigned v = 0;
+                for (int i = 0; i < 4 && *p; i++) {
+                    char h = *p++;
+                    v <<= 4;
+                    if (h >= '0' && h <= '9') v |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') v |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') v |= (unsigned)(h - 'A' + 10);
+                }
+                if (v < 0x80u) ch = (char)v;
+                else { *overflow = true; continue; }
+            } else ch = e;
+        }
+        if (*out_len < cap) buf[(*out_len)++] = ch;
+        else *overflow = true;
+    }
+    return (*p == '"') ? p + 1 : NULL;
+}
+
+// Find a top-level field value inside a JSON object `{...}` (zero heap allocations)
 static const char *json_obj_get(const char *obj, const char *key) {
     const char *p = skip_ws(obj);
     if (!p || *p != '{') return NULL;
@@ -252,15 +291,15 @@ static const char *json_obj_get(const char *obj, const char *key) {
     size_t klen = strlen(key);
     while (*p && *p != '}') {
         if (*p != '"') break;
-        sbuf_t k = {0};
-        const char *after_k = json_parse_str(p, &k);
-        if (!after_k) { sbuf_free(&k); return NULL; }
+        char kbuf[128];
+        size_t kl = 0;
+        bool kov = false;
+        const char *after_k = json_parse_key_stack(p, kbuf, sizeof(kbuf), &kl, &kov);
+        if (!after_k) return NULL;
         p = skip_ws(after_k);
-        if (*p != ':') { sbuf_free(&k); return NULL; }
+        if (*p != ':') return NULL;
         p = skip_ws(p + 1);
-        bool match = (k.len == klen && k.data && memcmp(k.data, key, klen) == 0);
-        sbuf_free(&k);
-        if (match) return p;
+        if (!kov && kl == klen && memcmp(kbuf, key, klen) == 0) return p;
         p = json_skip_val(p);
         if (!p) return NULL;
         p = skip_ws(p);
@@ -477,6 +516,11 @@ static void append_tools_json(const char *tools_arr, sbuf_t *out) {
                 const char *pv = json_obj_get(fn, "parameters");
                 if (nv) json_parse_str(nv, &name);
                 if (dv) json_parse_str(dv, &desc);
+                if (name.err || desc.err) {
+                    out->err = true;
+                    sbuf_free(&name); sbuf_free(&desc);
+                    return;
+                }
                 sbuf_appends(out, "{\"type\": \"function\", \"function\": {\"name\": \"");
                 if (name.data) sbuf_append_json_esc(out, name.data, name.len);
                 sbuf_appends(out, "\", \"description\": \"");

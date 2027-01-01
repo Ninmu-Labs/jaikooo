@@ -289,6 +289,45 @@ static const char *json_parse_str(const char *p, sbuf_t *out) {
     return (*p == '"') ? p + 1 : NULL;
 }
 
+// Zero-allocation JSON object key comparator (no heap allocs -> cannot fail on OOM)
+static const char *json_parse_key_stack(const char *p, char *buf, size_t cap, size_t *out_len, bool *overflow) {
+    *out_len = 0;
+    *overflow = false;
+    p = skip_ws(p);
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+            if (!*p) return NULL;
+            char e = *p++;
+            if      (e == '"')  ch = '"';
+            else if (e == '\\') ch = '\\';
+            else if (e == '/')  ch = '/';
+            else if (e == 'n')  ch = '\n';
+            else if (e == 'r')  ch = '\r';
+            else if (e == 't')  ch = '\t';
+            else if (e == 'b')  ch = '\b';
+            else if (e == 'f')  ch = '\f';
+            else if (e == 'u') {
+                unsigned v = 0;
+                for (int i = 0; i < 4 && *p; i++) {
+                    char h = *p++;
+                    v <<= 4;
+                    if (h >= '0' && h <= '9') v |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') v |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') v |= (unsigned)(h - 'A' + 10);
+                }
+                if (v < 0x80u) ch = (char)v;
+                else { *overflow = true; continue; }
+            } else ch = e;
+        }
+        if (*out_len < cap) buf[(*out_len)++] = ch;
+        else *overflow = true;
+    }
+    return (*p == '"') ? p + 1 : NULL;
+}
+
 static const char *json_obj_get(const char *obj, const char *key) {
     const char *p = skip_ws(obj);
     if (!p || *p != '{') return NULL;
@@ -296,15 +335,15 @@ static const char *json_obj_get(const char *obj, const char *key) {
     size_t klen = strlen(key);
     while (*p && *p != '}') {
         if (*p != '"') break;
-        sbuf_t k = {0};
-        const char *after_k = json_parse_str(p, &k);
-        if (!after_k) { sbuf_free(&k); return NULL; }
+        char kbuf[128];
+        size_t kl = 0;
+        bool kov = false;
+        const char *after_k = json_parse_key_stack(p, kbuf, sizeof(kbuf), &kl, &kov);
+        if (!after_k) return NULL;
         p = skip_ws(after_k);
-        if (*p != ':') { sbuf_free(&k); return NULL; }
+        if (*p != ':') return NULL;
         p = skip_ws(p + 1);
-        bool match = (k.len == klen && k.data && memcmp(k.data, key, klen) == 0);
-        sbuf_free(&k);
-        if (match) return p;
+        if (!kov && kl == klen && memcmp(kbuf, key, klen) == 0) return p;
         p = json_skip_val(p);
         if (!p) return NULL;
         p = skip_ws(p);
@@ -321,11 +360,12 @@ static void extract_msg_content(const char *val, sbuf_t *out) {
         json_parse_str(val, out);
     } else if (*val == '[') {
         const char *p = skip_ws(val + 1);
-        while (*p && *p != ']') {
+        while (*p && *p != ']' && !out->err) {
             if (*p == '{') {
                 const char *tp = json_obj_get(p, "type");
                 sbuf_t ts = {0};
                 if (tp && *skip_ws(tp) == '"') json_parse_str(tp, &ts);
+                if (ts.err) { out->err = true; sbuf_free(&ts); return; }
                 if (!ts.data || strcmp(ts.data, "text") == 0 || strcmp(ts.data, "input_text") == 0 || strcmp(ts.data, "output_text") == 0) {
                     const char *tx = json_obj_get(p, "text");
                     if (tx && *skip_ws(tx) == '"') json_parse_str(tx, out);
@@ -390,22 +430,27 @@ static void schema_reg_parse_params(schema_reg_t *reg, const char *tool_name, co
     const char *p = skip_ws(props + 1);
     while (*p && *p != '}') {
         if (*p != '"') break;
-        sbuf_t pname = {0};
-        const char *after = json_parse_str(p, &pname);
-        if (!after) { sbuf_free(&pname); break; }
+        char pname[64];
+        size_t pnl = 0;
+        bool pnov = false;
+        const char *after = json_parse_key_stack(p, pname, sizeof(pname) - 1, &pnl, &pnov);
+        if (!after) break;
+        pname[pnl] = '\0';
         p = skip_ws(after);
-        if (*p != ':') { sbuf_free(&pname); break; }
+        if (*p != ':') break;
         p = skip_ws(p + 1);
         if (*p == '{') {
             const char *tv = json_obj_get(p, "type");
             if (tv && *skip_ws(tv) == '"') {
-                sbuf_t ts = {0};
-                if (json_parse_str(tv, &ts) && ts.data && pname.data)
-                    schema_reg_add(reg, tool_name, pname.data, ts.data);
-                sbuf_free(&ts);
+                char ts[32];
+                size_t tsl = 0;
+                bool tsov = false;
+                if (json_parse_key_stack(tv, ts, sizeof(ts) - 1, &tsl, &tsov) && !tsov && !pnov) {
+                    ts[tsl] = '\0';
+                    schema_reg_add(reg, tool_name, pname, ts);
+                }
             }
         }
-        sbuf_free(&pname);
         p = json_skip_val(p);
         if (!p) break;
         p = skip_ws(p);
@@ -547,6 +592,7 @@ static void render_json_args_to_atem(const char *fn_name, const char *args_json,
             if (*p != '"') break;
             sbuf_t k = {0};
             const char *after = json_parse_str(p, &k);
+            if (k.err) { out->err = true; sbuf_free(&k); return; }
             if (!after) { sbuf_free(&k); break; }
             p = skip_ws(after);
             if (*p != ':') { sbuf_free(&k); break; }
@@ -559,7 +605,9 @@ static void render_json_args_to_atem(const char *fn_name, const char *args_json,
             sbuf_appends(out, "\">");
             if (*vstart == '"') {
                 sbuf_t vs = {0};
-                if (json_parse_str(vstart, &vs) && vs.data)
+                const char *vp = json_parse_str(vstart, &vs);
+                if (vs.err) { out->err = true; sbuf_free(&vs); sbuf_free(&k); return; }
+                if (vp && vs.data)
                     sbuf_append_atem_esc(out, vs.data, vs.len);
                 sbuf_free(&vs);
             } else {
@@ -591,6 +639,11 @@ static void render_tool_defs(const char *tools_arr, sbuf_t *out, sbuf_t *first_t
             if (nv && *skip_ws(nv) == '"') json_parse_str(nv, &name);
             const char *dv = json_obj_get(obj, "description");
             if (dv && *skip_ws(dv) == '"') json_parse_str(dv, &desc);
+            if (name.err || desc.err) {
+                out->err = true;
+                sbuf_free(&name); sbuf_free(&desc); sbuf_free(&fns);
+                return;
+            }
             const char *pv = json_obj_get(obj, "parameters");
             if (name.data && name.len > 0) {
                 any = true;
@@ -604,6 +657,7 @@ static void render_tool_defs(const char *tools_arr, sbuf_t *out, sbuf_t *first_t
                 if (desc.data) {
                     sbuf_t ed = {0};
                     sbuf_append_atem_esc(&ed, desc.data, desc.len);
+                    if (ed.err) { out->err = true; sbuf_free(&ed); sbuf_free(&name); sbuf_free(&desc); sbuf_free(&fns); return; }
                     sbuf_append_json_esc(&fns, ed.data ? ed.data : "", ed.len);
                     sbuf_free(&ed);
                 }
@@ -615,6 +669,7 @@ static void render_tool_defs(const char *tools_arr, sbuf_t *out, sbuf_t *first_t
                         size_t plen = (size_t)(pe - ps);
                         sbuf_t ep = {0};
                         sbuf_append_atem_esc(&ep, ps, plen);
+                        if (ep.err) { out->err = true; sbuf_free(&ep); sbuf_free(&name); sbuf_free(&desc); sbuf_free(&fns); return; }
                         if (ep.data && ep.len >= 2 && ep.data[ep.len - 1] == '}' &&
                             !json_obj_get(ps, "additionalProperties")) {
                             sbuf_append(&fns, ep.data, ep.len - 1);
@@ -632,12 +687,18 @@ static void render_tool_defs(const char *tools_arr, sbuf_t *out, sbuf_t *first_t
                 sbuf_appends(&fns, "}");
             }
             sbuf_free(&name); sbuf_free(&desc);
+            if (fns.err || (first_tool_out && first_tool_out->err)) {
+                out->err = true;
+                sbuf_free(&fns);
+                return;
+            }
         }
         p = json_skip_val(p);
         if (!p) break;
         p = skip_ws(p);
         if (*p == ',') p = skip_ws(p + 1);
     }
+    if (fns.err) { out->err = true; sbuf_free(&fns); return; }
     if (!any) { sbuf_free(&fns); return; }
 
     sbuf_appends(out,
@@ -683,6 +744,7 @@ static void lookup_tool_name_by_id(const char *msgs_arr, const char *tcid, sbuf_
                         const char *iv = json_obj_get(q, "id");
                         sbuf_t id = {0};
                         if (iv && *skip_ws(iv) == '"') json_parse_str(iv, &id);
+                        if (id.err) { out->err = true; sbuf_free(&id); return; }
                         if (id.data && strcmp(id.data, tcid) == 0) {
                             const char *fn = json_obj_get(q, "function");
                             if (fn && *skip_ws(fn) == '{') {

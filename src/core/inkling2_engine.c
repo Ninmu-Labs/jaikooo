@@ -258,6 +258,7 @@ typedef struct {
     // Sampling & stats
     jko_sample_params_t sp;
     uint64_t            rng_state;
+    uint64_t            rng_nonce;
     bool                js_active;
     jko_js_schema_t     js_schema;
     jko_js_pda_t        js_pda;
@@ -2307,6 +2308,12 @@ int jko_ink_generate_tokens_ex(
                         &e->rng_state, NULL, NULL, NULL);
 
     uint64_t t_req0 = jko_now_ns();
+    if (e->sp.seed != 0ULL) {
+        e->rng_state = e->sp.seed;
+    } else {
+        uint64_t mix = t_req0 ^ (++e->rng_nonce * 0x9E3779B97F4A7C15ULL);
+        e->rng_state = mix ? mix : 0x243F6A8885A308D3ULL;
+    }
     int ret_val = -1;
 
     ink_session_t *s = ink_acquire_session(e, session_id);

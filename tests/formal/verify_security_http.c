@@ -953,14 +953,25 @@ static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
         free(rb.raw);
     }
 
-    // Oversized tools definition (>=32 KiB) MUST return 400 instead of silently dropping tools
+    // Malformed or oversized tools definitions MUST return 400 (never silently dropped or accepted!)
+    const char *bad_tools[] = {
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":{}}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":42}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[42]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{}]}",
+    };
+    for (size_t bi = 0; bi < sizeof(bad_tools) / sizeof(bad_tools[0]); bi++) {
+        http_resp_t rbt0 = http_request(port, "POST", "/v1/chat/completions", NULL, bad_tools[bi]);
+        assert(rbt0.status == 400);
+        free(rbt0.raw);
+    }
     size_t big_sz = 34000;
     char *big_tools = malloc(big_sz + 512);
     assert(big_tools != NULL);
     int bp = snprintf(big_tools, big_sz + 512,
-                      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"d\":\"");
+                      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"");
     memset(big_tools + bp, 'a', 33000);
-    snprintf(big_tools + bp + 33000, 128, "\"}]}");
+    snprintf(big_tools + bp + 33000, 128, "\"}}]}");
     http_resp_t rbt = http_request(port, "POST", "/v1/chat/completions", NULL, big_tools);
     assert(rbt.status == 400);
     free(rbt.raw);

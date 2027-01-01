@@ -562,6 +562,47 @@ static bool request_tool_choice_none(const char *root_obj) {
     return tc && strncmp(tc, "\"none\"", 6) == 0;
 }
 
+// Validate optional top-level "tools" member strictly:
+// - absent or null -> valid (*out_has_tools = false)
+// - otherwise MUST be a balanced JSON array < 32 KiB of JSON tool objects (rejects {}, 42, [42], etc.)
+static bool validate_tools_member(const char *root_obj, const char **out_ta, size_t *out_len, bool *out_has_tools) {
+    *out_ta        = NULL;
+    *out_len       = 0;
+    *out_has_tools = false;
+    const char *ta = json_member(root_obj, "tools");
+    if (!ta) return true;
+    if (strncmp(ta, "null", 4) == 0 && (!ta[4] || ta[4] == ',' || ta[4] == '}' || ta[4] == ' ' || ta[4] == '\t' || ta[4] == '\r' || ta[4] == '\n')) {
+        return true;
+    }
+    if (*ta != '[') return false;
+    const char *te = find_json_balanced(ta, '[', ']');
+    if (!te || te <= ta + 1 || (size_t)(te - ta) >= 32768u) return false;
+    const char *p = skip_space(ta + 1);
+    int n_items = 0;
+    while (p < te - 1 && *p != ']') {
+        if (*p != '{') return false;
+        const char *oe = find_json_balanced(p, '{', '}');
+        if (!oe || oe >= te) return false;
+        const char *fn = json_member(p, "function");
+        const char *nm = (fn && *fn == '{') ? json_member(fn, "name") : json_member(p, "name");
+        if (!nm || *nm != '"') return false;
+        n_items++;
+        p = skip_space(oe);
+        if (*p == ',') {
+            p = skip_space(p + 1);
+            if (*p == ']') return false;
+        } else if (*p != ']') {
+            return false;
+        }
+    }
+    if (n_items > 0 && !request_tool_choice_none(root_obj)) {
+        *out_ta        = ta;
+        *out_len       = (size_t)(te - ta);
+        *out_has_tools = true;
+    }
+    return true;
+}
+
 // Assemble chat template directly as token IDs: structural delimiters are emitted as real control tokens
 // while ALL untrusted message payloads (user/assistant/tool/system/tools/schema) are tokenized strictly literally.
 static bool build_prompt_tokens_from_messages(
@@ -590,15 +631,16 @@ static bool build_prompt_tokens_from_messages(
             return false;
     }
 
-    // Fix 9: Inject OpenAI "tools":[...] definitions into Qwen4 native <tools> system schema (literally encoded!)
-    const char *ta = json_member(root, "tools");
-    if (ta && *ta == '[' && !request_tool_choice_none(root)) {
-        const char *te = find_json_balanced(ta, '[', ']');
-        if (!te || (size_t)(te - ta) >= 32768u) return false;
+    // Fix 9: Inject validated OpenAI "tools":[...] definitions into Qwen4 native <tools> system schema (literally encoded!)
+    const char *ta = NULL;
+    size_t ta_len = 0;
+    bool has_tools = false;
+    if (!validate_tools_member(root, &ta, &ta_len, &has_tools)) return false;
+    if (has_tools && ta && ta_len > 0) {
         if (!tv_push_lit(tv, tok,
                 "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
                 "Function signatures within <tools></tools> XML tags:\n<tools>\n") ||
-            !tv_push_lit_n(tv, tok, ta, (size_t)(te - ta)) ||
+            !tv_push_lit_n(tv, tok, ta, ta_len) ||
             !tv_push_lit(tv, tok,
                 "\n</tools>\n"
                 "For each function call, return a json object with function name and arguments within "
@@ -1029,8 +1071,14 @@ static void *handle_client(void *arg) {
             if (js && *js == '"') parse_json_str(js, session_id, sizeof(session_id));
         }
 
-        const char *tools_arr = json_member(body, "tools");
-        bool has_tools = (tools_arr != NULL && *tools_arr == '[' && !request_tool_choice_none(body));
+        const char *tools_arr = NULL;
+        size_t tools_len = 0;
+        bool has_tools = false;
+        if (valid_req && !validate_tools_member(body, &tools_arr, &tools_len, &has_tools)) {
+            const char *err = "{\"error\":{\"message\":\"Invalid or oversized tools definition\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
         const char *rf_sa = NULL;
         size_t rf_slen = 0;
         rf_status_t rf_st = valid_req ? parse_response_format(body, &rf_sa, &rf_slen) : RF_NONE;
