@@ -1,5 +1,6 @@
 #include "jaikooo.h"
 #include "json_schema.h"
+#include "jko_req_scope.h"
 
 #include <immintrin.h>
 #include <math.h>
@@ -233,13 +234,11 @@ struct jko_engine {
     uint32_t  cb_S;
     uint32_t  cb_n_out;
     uint32_t  cb_out_idx[Q4_MAX_SESSIONS];
-    pthread_mutex_t cb_mu;
-    pthread_cond_t  cb_cv;
+    jko_cb_gate_t cb_gate;
     struct jko_cb_req *cb_q_head;
     struct jko_cb_req *cb_q_tail;
     pthread_t cb_thr;
     bool      cb_started;
-    bool      cb_stop;
 
     // Stage 11A: 128K-256K Paged KV Pool (page_size=16) + Multi-Session (1..4 isolated sessions!)
     uint32_t      max_ctx;
@@ -1650,6 +1649,14 @@ static void engine_select_session(jko_engine_t *e, const char *session_id) {
 // Exp F2: Lazy Top-64 + Full-Vocab Fallback JSON-Schema PDA Token Selector (<0.15 ms typical on Zen 5!)
 // Shared across Qwen4 & Inkling 2 Mini (single compiled copy -> zero binary bloat!)
 int jko_js_compile_shared(jko_js_schema_t *sc, const char *json) { return jko_js_schema_compile(sc, json); }
+int jko_validate_json_schema(const char *schema_json) {
+    if (!schema_json || !schema_json[0]) return -1;
+    jko_js_schema_t *sc = malloc(sizeof(*sc));
+    if (!sc) return -1;
+    int rc = jko_js_schema_compile(sc, schema_json);
+    free(sc);
+    return rc;
+}
 void jko_js_reset_shared(jko_js_pda_t *pda, const jko_js_schema_t *sc) { jko_js_pda_reset(pda, sc); }
 bool jko_js_feed_shared(jko_js_pda_t *pda, const char *piece, size_t len) { return jko_js_pda_feed(pda, piece, len); }
 bool jko_js_can_accept_shared(const jko_js_pda_t *pda, const char *piece, size_t len) { return jko_js_pda_can_accept(pda, piece, len); }
@@ -1983,7 +1990,7 @@ uint32_t jko_engine_max_ctx(const jko_engine_t *e) {
 void jko_engine_set_sample_params(jko_engine_t *e, const jko_sample_params_t *sp) {
     if (!e) return;
     if (jko_engine_is_inkling2(e)) { jko_ink_set_sample_params(e, sp); return; }
-    pthread_mutex_t *lk = e->cb_started ? &e->cb_mu : &e->mu;
+    pthread_mutex_t *lk = e->cb_started ? &e->cb_gate.mu : &e->mu;
     pthread_mutex_lock(lk);
     if (sp) e->sample_cfg = *sp;
     else    memset(&e->sample_cfg, 0, sizeof(e->sample_cfg));
@@ -2765,12 +2772,12 @@ jko_engine_t *jko_engine_open_ex(
     }
     // Track C1: Start persistent Continuous-Batching scheduler thread when max_sessions > 1!
     if (e->max_sessions > 1 && getenv("JKO_NO_CBATCH") == NULL) {
-        pthread_mutex_init(&e->cb_mu, NULL);
-        pthread_cond_init(&e->cb_cv, NULL);
+        jko_cb_gate_init(&e->cb_gate);
         e->cb_q_head = e->cb_q_tail = NULL;
-        e->cb_stop = false;
         if (pthread_create(&e->cb_thr, NULL, cbatch_worker, e) == 0) {
             e->cb_started = true;
+        } else {
+            jko_cb_gate_destroy(&e->cb_gate);
         }
     }
     return e;
@@ -2780,14 +2787,13 @@ void jko_engine_close(jko_engine_t *e) {
     if (!e) return;
     if (jko_engine_is_inkling2(e)) { jko_ink_close(e); return; }
     if (e->cb_started) {
-        pthread_mutex_lock(&e->cb_mu);
-        e->cb_stop = true;
-        pthread_cond_broadcast(&e->cb_cv);
-        pthread_mutex_unlock(&e->cb_mu);
+        pthread_mutex_lock(&e->cb_gate.mu);
+        e->cb_gate.stop = true;
+        pthread_cond_broadcast(&e->cb_gate.cv);
+        pthread_mutex_unlock(&e->cb_gate.mu);
         pthread_join(e->cb_thr, NULL);
         e->cb_started = false;
-        pthread_cond_destroy(&e->cb_cv);
-        pthread_mutex_destroy(&e->cb_mu);
+        jko_cb_gate_destroy(&e->cb_gate);
     }
     if (e->ple_warm_started) {
         atomic_store(&e->ple_warm_stop, true);
@@ -2909,6 +2915,15 @@ int jko_engine_attach_mmproj(jko_engine_t *e, const char *mmproj_gguf_path) {
 
 const jko_vision_t *jko_engine_get_vision(const jko_engine_t *e) {
     return (e && !jko_engine_is_inkling2(e)) ? e->vision : NULL;
+}
+
+int jko_engine_encode_vision_rgb(jko_engine_t *e, const uint8_t *rgb, uint32_t w, uint32_t h,
+                                 uint32_t *out_n_tokens, float **out_embeds) {
+    if (!e || !rgb || !out_n_tokens || !out_embeds || jko_engine_is_inkling2(e)) return -1;
+    pthread_mutex_lock(&e->mu);
+    int rc = e->vision ? jko_vision_encode_rgb(e->vision, rgb, w, h, out_n_tokens, out_embeds) : -1;
+    pthread_mutex_unlock(&e->mu);
+    return rc;
 }
 
 void jko_engine_set_pending_image(jko_engine_t *e, const float *embeds, uint32_t n_tokens) {
@@ -3319,13 +3334,8 @@ int jko_engine_generate_tokens_ex(
 
     // Compile any per-request JSON schema off-lock on the heap (jko_js_schema_t is ~200 KiB)
     jko_js_schema_t *req_schema = NULL;
-    if (opts && opts->json_schema && opts->json_schema[0]) {
-        req_schema = malloc(sizeof(*req_schema));
-        if (!req_schema) return -1;
-        if (jko_js_schema_compile(req_schema, opts->json_schema) != 0) {
-            free(req_schema);
-            req_schema = NULL;
-        }
+    if (jko_req_scope_compile_schema(opts, jko_js_compile_shared, &req_schema) != 0) {
+        return -1;
     }
 
     int max_p = (e->max_ctx > 16) ? (int)(e->max_ctx - 16) : 1;
@@ -3338,37 +3348,13 @@ int jko_engine_generate_tokens_ex(
     }
     memcpy(prompt_toks, in_prompt_toks, (size_t)n_prompt * sizeof(uint32_t));
 
+    if (e->cb_started) jko_cb_gate_sync_enter(&e->cb_gate);
     pthread_mutex_lock(&e->mu);
 
-    // Save engine-global mutable state and bind per-request options strictly under e->mu
-    const bool                prev_js_active    = e->js_active;
-    const jko_sample_params_t prev_sample_cfg   = e->sample_cfg;
-    const bool                prev_stoch        = e->stochastic_active;
-    float                    *prev_img_embeds   = e->pending_img_embeds;
-    const uint32_t            prev_img_tokens   = e->pending_img_tokens;
-    const uint32_t            prev_img_base_pos = e->pending_img_base_pos;
-    const bool                opts_bound_img    = (opts != NULL && opts->vis_embeds != NULL && opts->vis_n_tokens > 0);
-
-    if (opts) {
-        if (req_schema) {
-            jko_js_pda_reset(&e->js_pda, req_schema);
-            e->js_active = true;
-        } else {
-            e->js_active = false;
-        }
-        if (opts->sample_params) {
-            e->sample_cfg = *opts->sample_params;
-        }
-        if (opts_bound_img) {
-            e->pending_img_embeds   = (float *)(uintptr_t)opts->vis_embeds;
-            e->pending_img_tokens   = opts->vis_n_tokens;
-            e->pending_img_base_pos = 0;
-        } else {
-            e->pending_img_embeds   = NULL;
-            e->pending_img_tokens   = 0;
-            e->pending_img_base_pos = 0;
-        }
-    }
+    jko_req_scope_t req_scope;
+    jko_req_scope_enter(&req_scope, opts, req_schema, jko_js_reset_shared,
+                        &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
+                        &e->rng_state, &e->pending_img_embeds, &e->pending_img_tokens, &e->pending_img_base_pos);
 
     engine_select_session(e, session_id);
     if (e->dflash) jko_dflash2_reset_timing(e->dflash);
@@ -3756,17 +3742,12 @@ int jko_engine_generate_tokens_ex(
     e->last_stats = st;
     if (out_stats) *out_stats = st;
 
-    if (opts) {
-        e->js_active            = prev_js_active;
-        if (prev_js_active) jko_js_pda_reset(&e->js_pda, &e->js_schema);
-        e->sample_cfg           = prev_sample_cfg;
-        e->stochastic_active    = prev_stoch;
-        e->pending_img_embeds   = prev_img_embeds;
-        e->pending_img_tokens   = prev_img_tokens;
-        e->pending_img_base_pos = prev_img_base_pos;
-    }
+    jko_req_scope_leave(&req_scope, jko_js_reset_shared, &e->js_schema,
+                        &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
+                        &e->rng_state, &e->pending_img_embeds, &e->pending_img_tokens, &e->pending_img_base_pos);
 
     pthread_mutex_unlock(&e->mu);
+    if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
     free(req_schema);
     return n_gen;
 }
@@ -4128,33 +4109,37 @@ static void *cbatch_worker(void *arg) {
 
     while (true) {
         // 1. Wait for work & admit queued requests into free session slots
-        pthread_mutex_lock(&e->cb_mu);
+        pthread_mutex_lock(&e->cb_gate.mu);
         uint32_t n_active = 0;
         for (uint32_t k = 0; k < e->max_sessions; k++) if (slots[k].in_use) n_active++;
-        while (n_active == 0 && !e->cb_q_head && !e->cb_stop) {
-            pthread_cond_wait(&e->cb_cv, &e->cb_mu);
+        jko_cb_gate_set_active_locked(&e->cb_gate, n_active);
+        while (n_active == 0 && (!e->cb_q_head || e->cb_gate.sync_waiters > 0) && !e->cb_gate.stop) {
+            pthread_cond_wait(&e->cb_gate.cv, &e->cb_gate.mu);
         }
-        if (e->cb_stop && n_active == 0 && !e->cb_q_head) {
-            pthread_mutex_unlock(&e->cb_mu);
+        if (e->cb_gate.stop && n_active == 0 && !e->cb_q_head) {
+            pthread_mutex_unlock(&e->cb_gate.mu);
             break;
+        }
+        if (n_active == 0 && e->cb_gate.sync_waiters > 0) {
+            pthread_mutex_unlock(&e->cb_gate.mu);
+            continue;
         }
         jko_cb_req_t *admit_list[Q4_MAX_SESSIONS];
         uint32_t n_admit = 0;
-        while (e->cb_q_head && (n_active + n_admit) < e->max_sessions) {
+        while (e->cb_gate.sync_waiters == 0 && e->cb_q_head && (n_active + n_admit) < e->max_sessions) {
             jko_cb_req_t *r = e->cb_q_head;
             e->cb_q_head = r->next;
             if (!e->cb_q_head) e->cb_q_tail = NULL;
             r->next = NULL;
             admit_list[n_admit++] = r;
         }
+        jko_cb_gate_set_active_locked(&e->cb_gate, n_active + n_admit);
         bool queue_empty = (e->cb_q_head == NULL);
-        pthread_mutex_unlock(&e->cb_mu);
+        pthread_mutex_unlock(&e->cb_gate.mu);
 
         pthread_mutex_lock(&e->mu);
-        const bool cb_saved_js    = e->js_active;
-        const bool cb_saved_stoch = e->stochastic_active;
-        e->js_active         = false;
-        e->stochastic_active = false;
+        jko_cb_step_guard_t cb_guard;
+        jko_cb_step_guard_enter(&cb_guard, &e->js_active, &e->stochastic_active);
 
         // Initialize newly admitted slots
         for (uint32_t i = 0; i < n_admit; i++) {
@@ -4495,9 +4480,9 @@ static void *cbatch_worker(void *arg) {
                         break;
                     }
                     if (!do_async_loop) break;
-                    pthread_mutex_lock(&e->cb_mu);
-                    bool q_arrived = (e->cb_q_head != NULL);
-                    pthread_mutex_unlock(&e->cb_mu);
+                    pthread_mutex_lock(&e->cb_gate.mu);
+                    bool q_arrived = (e->cb_q_head != NULL && e->cb_gate.sync_waiters == 0);
+                    pthread_mutex_unlock(&e->cb_gate.mu);
                     if (q_arrived) {
                         if (e->bg_ple_active) { pthread_join(e->bg_ple_thr, NULL); e->bg_ple_active = false; }
                         break;
@@ -4518,9 +4503,9 @@ static void *cbatch_worker(void *arg) {
         }
 
         // Check if new requests arrived during prefill
-        pthread_mutex_lock(&e->cb_mu);
-        queue_empty = (e->cb_q_head == NULL);
-        pthread_mutex_unlock(&e->cb_mu);
+        pthread_mutex_lock(&e->cb_gate.mu);
+        queue_empty = (e->cb_q_head == NULL || e->cb_gate.sync_waiters > 0);
+        pthread_mutex_unlock(&e->cb_gate.mu);
 
         // 3. Track C12: Zero-Overhead S=1 Native DDTree Speculative Fast Path!
         if (n_active == 1 && n_dec == 1 && queue_empty && e->dflash != NULL && slots[sole_slot].df_warm) {
@@ -4601,6 +4586,7 @@ static void *cbatch_worker(void *arg) {
                     }
                     cb_finish_slot(e, sl);
                 }
+                jko_cb_step_guard_leave(&cb_guard, &e->js_active, &e->stochastic_active);
                 pthread_mutex_unlock(&e->mu);
                 continue;
             }
@@ -4808,8 +4794,7 @@ static void *cbatch_worker(void *arg) {
             }
         }
 
-        e->js_active         = cb_saved_js;
-        e->stochastic_active = cb_saved_stoch;
+        jko_cb_step_guard_leave(&cb_guard, &e->js_active, &e->stochastic_active);
         pthread_mutex_unlock(&e->mu);
     }
     return NULL;
@@ -4837,9 +4822,9 @@ int jko_engine_submit_tokens_ex(
         is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
     } else if (!opts) {
         if (e->cb_started) {
-            pthread_mutex_lock(&e->cb_mu);
+            pthread_mutex_lock(&e->cb_gate.mu);
             is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
-            pthread_mutex_unlock(&e->cb_mu);
+            pthread_mutex_unlock(&e->cb_gate.mu);
         } else {
             is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
         }
@@ -4867,12 +4852,12 @@ int jko_engine_submit_tokens_ex(
     pthread_mutex_init(&req.done_mu, NULL);
     pthread_cond_init(&req.done_cv, NULL);
 
-    pthread_mutex_lock(&e->cb_mu);
+    pthread_mutex_lock(&e->cb_gate.mu);
     if (e->cb_q_tail) e->cb_q_tail->next = &req;
     else              e->cb_q_head       = &req;
     e->cb_q_tail = &req;
-    pthread_cond_signal(&e->cb_cv);
-    pthread_mutex_unlock(&e->cb_mu);
+    pthread_cond_signal(&e->cb_gate.cv);
+    pthread_mutex_unlock(&e->cb_gate.mu);
 
     pthread_mutex_lock(&req.done_mu);
     while (!req.done) pthread_cond_wait(&req.done_cv, &req.done_mu);
@@ -4972,8 +4957,13 @@ int jko_qwen4_run(
     printf("  Prompt        : \"%s\"\n", prompt);
     printf("------------------------------------------------------------------------\n");
 
-    jko_gen_stats_t st;
-    jko_engine_generate(eng, prompt, max_tokens, use_chat_template, enable_thinking, cli_print_cb, &sctx, &st);
+    jko_gen_stats_t st = {0};
+    int gen_rc = jko_engine_generate(eng, prompt, max_tokens, use_chat_template, enable_thinking, cli_print_cb, &sctx, &st);
+    if (gen_rc < 0) {
+        fprintf(stderr, "\n[jaikooo] Generation failed (prompt exceeds context or invalid input)\n");
+        jko_engine_close(eng);
+        return 1;
+    }
 
     double watts = jko_sys_read_watts();
     printf("\n------------------------------------------------------------------------\n");

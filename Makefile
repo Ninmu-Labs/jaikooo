@@ -136,7 +136,7 @@ $(HOT_OBJS): $(OBJ)/%.o: src/%.c src/jaikooo.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_HOT) -c $< -o $@
 
-$(filter-out $(OBJ)/core/jko_assets.o,$(CORE_SIZE_OBJS) $(CLI_SIZE_OBJS)): $(OBJ)/%.o: src/%.c src/jaikooo.h src/server/jko_auth.h
+$(filter-out $(OBJ)/core/jko_assets.o,$(CORE_SIZE_OBJS) $(CLI_SIZE_OBJS)): $(OBJ)/%.o: src/%.c src/jaikooo.h src/server/jko_auth.h src/core/jko_req_scope.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_SIZE) -c $< -o $@
 

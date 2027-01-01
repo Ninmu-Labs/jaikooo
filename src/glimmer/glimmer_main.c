@@ -102,28 +102,50 @@ static int cmd_run(int argc, char **argv) {
     if (tp_w == 2 && tp_r == 1) { int rc = glimmer_worker_loop(e); glimmer_close(e); return rc; }
 
     uint32_t *toks = malloc(max_ctx * sizeof(uint32_t));
+    if (!toks) { glimmer_close(e); return 1; }
     int n = 0;
+    bool ok_tok = true;
     if (chat) {
-        if (n < (int)max_ctx) toks[n++] = GLIM_BOS_TOK;
-        if (n < (int)max_ctx) toks[n++] = GLIM_START_TOK;
-        n += glimmer_encode_plain(e, "system", toks + n, (int)max_ctx - n);
-        if (n < (int)max_ctx) toks[n++] = GLIM_MSG_TOK;
-        n += glimmer_encode_plain(e, "You are a helpful coding assistant. Reasoning strength: 8.", toks + n, (int)max_ctx - n);
-        if (n < (int)max_ctx) toks[n++] = GLIM_EOT_TOK;
-        if (n < (int)max_ctx) toks[n++] = GLIM_START_TOK;
-        n += glimmer_encode_plain(e, "user", toks + n, (int)max_ctx - n);
-        if (n < (int)max_ctx) toks[n++] = GLIM_MSG_TOK;
-        n += glimmer_encode_plain(e, prompt, toks + n, (int)max_ctx - n);
-        if (n < (int)max_ctx) toks[n++] = GLIM_EOT_TOK;
-        if (n < (int)max_ctx) toks[n++] = GLIM_START_TOK;
-        n += glimmer_encode_plain(e, "assistant", toks + n, (int)max_ctx - n);
+        const struct { uint32_t ctrl; const char *lit; } segs[] = {
+            { GLIM_BOS_TOK,   NULL },
+            { GLIM_START_TOK, "system" },
+            { GLIM_MSG_TOK,   "You are a helpful coding assistant. Reasoning strength: 8." },
+            { GLIM_EOT_TOK,   NULL },
+            { GLIM_START_TOK, "user" },
+            { GLIM_MSG_TOK,   prompt },
+            { GLIM_EOT_TOK,   NULL },
+            { GLIM_START_TOK, "assistant" },
+        };
+        for (size_t s = 0; s < sizeof(segs) / sizeof(segs[0]) && ok_tok; s++) {
+            if (n >= (int)max_ctx) { ok_tok = false; break; }
+            toks[n++] = segs[s].ctrl;
+            if (segs[s].lit && segs[s].lit[0]) {
+                int rem = (int)max_ctx - n;
+                int k = glimmer_encode_plain(e, segs[s].lit, toks + n, rem);
+                if (k <= 0 || k >= rem) { ok_tok = false; break; }
+                n += k;
+            }
+        }
     } else {
         n = glimmer_encode(e, prompt, true, toks, (int)max_ctx);
+        ok_tok = (n > 0 && n < (int)max_ctx);
+    }
+    if (!ok_tok) {
+        fprintf(stderr, "[jaikooo-glimmer] Prompt exceeds context window (%u tokens)\n", max_ctx);
+        free(toks);
+        glimmer_close(e);
+        return 1;
     }
 
     glimmer_sample_t sp = { .temperature = 0.0f, .seed = 42 };
     glimmer_stats_t st = {0};
-    glimmer_generate(e, toks, (uint32_t)n, max_toks, &sp, stream_cb, NULL, &st);
+    int grc = glimmer_generate(e, toks, (uint32_t)n, max_toks, &sp, stream_cb, NULL, &st);
+    if (grc < 0) {
+        fprintf(stderr, "\n[jaikooo-glimmer] Generation failed\n");
+        free(toks);
+        glimmer_close(e);
+        return 1;
+    }
     printf("\n\n[jaikooo-glimmer] pp=%d (%.1f tok/s, %.1f ms) | tg=%d (%.2f tok/s, AL=%.2f, df=%.1f ms, ver=%.1f ms, tp=%.1f ms) | hash=%016llx | %.2f GiB GTT | %.0f MiB RSS\n",
            st.prompt_tokens, st.prefill_tps, st.prefill_ms,
            st.generated_tokens, st.decode_tps, st.spec_accept_len, st.df_ms, st.verify_ms, st.tp_comm_ms,

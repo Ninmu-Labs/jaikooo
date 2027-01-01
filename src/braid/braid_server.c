@@ -358,34 +358,43 @@ typedef struct {
     uint32_t *toks;
     int       len;
     int       cap;
+    bool      overflow;
 } braid_tokvec_t;
 
-static void btv_push_tpl(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tpl) {
-    if (!tv || !tok || !tpl || !tpl[0] || tv->len >= tv->cap) return;
-    int n = jko_tokenizer_encode(tok, tpl, tv->toks + tv->len, tv->cap - tv->len);
-    if (n > 0) tv->len += n;
+static bool btv_push_tpl(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tpl) {
+    if (!tv || !tok || tv->overflow) return false;
+    if (!tpl || !tpl[0]) return true;
+    int n = jko_tokenizer_encode_strict(tok, tpl, tv->toks + tv->len, tv->cap - tv->len, true);
+    if (n < 0) { tv->overflow = true; return false; }
+    tv->len += n;
+    return true;
 }
 
-static void btv_push_lit(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *txt) {
-    if (!tv || !tok || !txt || !txt[0] || tv->len >= tv->cap) return;
-    int n = jko_tokenizer_encode_literal(tok, txt, tv->toks + tv->len, tv->cap - tv->len);
-    if (n > 0) tv->len += n;
+static bool btv_push_lit(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *txt) {
+    if (!tv || !tok || tv->overflow) return false;
+    if (!txt || !txt[0]) return true;
+    int n = jko_tokenizer_encode_strict(tok, txt, tv->toks + tv->len, tv->cap - tv->len, false);
+    if (n < 0) { tv->overflow = true; return false; }
+    tv->len += n;
+    return true;
 }
 
-static void btv_push_lit_n(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *txt, size_t len) {
-    if (!tv || !tok || !txt || len == 0 || tv->len >= tv->cap) return;
+static bool btv_push_lit_n(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *txt, size_t len) {
+    if (!tv || !tok || tv->overflow) return false;
+    if (!txt || len == 0) return true;
     char *tmp = malloc(len + 1);
-    if (!tmp) return;
+    if (!tmp) { tv->overflow = true; return false; }
     memcpy(tmp, txt, len);
     tmp[len] = '\0';
-    btv_push_lit(tv, tok, tmp);
+    bool ok = btv_push_lit(tv, tok, tmp);
     free(tmp);
+    return ok;
 }
 
-static void append_ds41_tools_block_toks(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tools_arr) {
+static bool append_ds41_tools_block_toks(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tools_arr) {
     const char *te = find_json_balanced(tools_arr, '[', ']');
-    if (!te) return;
-    btv_push_tpl(tv, tok,
+    if (!te) return true;
+    if (!btv_push_tpl(tv, tok,
         "\n\n## Tools\n\n"
         "You have access to a set of tools to help answer the user's question. "
         "You can invoke tools by writing a \"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\" block like the following:\n\n"
@@ -402,7 +411,7 @@ static void append_ds41_tools_block_toks(braid_tokvec_t *tv, const jko_tokenizer
         "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
         "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
         "Otherwise, output directly after </think> with tool calls or final response.\n\n"
-        "### Available Tool Schemas\n\n");
+        "### Available Tool Schemas\n\n")) return false;
 
     const char *p = skip_ws(tools_arr + 1);
     int n_tools = 0;
@@ -414,24 +423,24 @@ static void append_ds41_tools_block_toks(braid_tokvec_t *tv, const jko_tokenizer
             const char *schema_s = (fn && *fn == '{') ? fn : p;
             const char *schema_e = json_value_end(schema_s);
             if (schema_s && schema_e) {
-                if (n_tools > 0) btv_push_lit(tv, tok, "\n");
-                btv_push_lit_n(tv, tok, schema_s, (size_t)(schema_e - schema_s));
+                if (n_tools > 0 && !btv_push_lit(tv, tok, "\n")) return false;
+                if (!btv_push_lit_n(tv, tok, schema_s, (size_t)(schema_e - schema_s))) return false;
                 n_tools++;
             }
         }
         p = skip_ws(end);
         if (*p == ',') p = skip_ws(p + 1);
     }
-    btv_push_lit(tv, tok, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    return btv_push_lit(tv, tok, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
 }
 
 // Serialize OpenAI assistant.tool_calls[] into DeepSeek-V4.1 native <｜DSML｜ calls> tokens
-static void append_ds41_assistant_tool_calls_toks(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tc_arr) {
-    if (!tc_arr || *tc_arr != '[') return;
+static bool append_ds41_assistant_tool_calls_toks(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tc_arr) {
+    if (!tc_arr || *tc_arr != '[') return true;
     const char *p = skip_ws(tc_arr + 1);
-    if (*p == ']') return;
+    if (*p == ']') return true;
 
-    btv_push_tpl(tv, tok, "\n\n<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n");
+    if (!btv_push_tpl(tv, tok, "\n\n<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n")) return false;
     while (*p && *p != ']') {
         const char *end = json_value_end(p);
         if (!end) break;
@@ -441,9 +450,9 @@ static void append_ds41_assistant_tool_calls_toks(braid_tokvec_t *tv, const jko_
         if (name_v && *name_v == '"') {
             char fname[256] = {0};
             parse_json_str_buf(name_v, fname, sizeof(fname));
-            btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"");
-            btv_push_lit(tv, tok, fname);
-            btv_push_lit(tv, tok, "\">\n");
+            if (!btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"") ||
+                !btv_push_lit(tv, tok, fname) ||
+                !btv_push_lit(tv, tok, "\">\n")) return false;
 
             sbuf_t args_obj = {0};
             const char *obj_p = NULL;
@@ -465,35 +474,37 @@ static void append_ds41_assistant_tool_calls_toks(braid_tokvec_t *tv, const jko_
                     const char *vend = json_value_end(kp);
                     if (!vend) { sbuf_free(&kbuf); break; }
 
+                    bool ok = true;
                     if (*kp == '"') {
                         sbuf_t vbuf = {0};
                         parse_json_str_sbuf(kp, &vbuf);
-                        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"");
-                        if (kbuf.data) btv_push_lit(tv, tok, kbuf.data);
-                        btv_push_lit(tv, tok, "\" string=\"true\">");
-                        if (vbuf.data && vbuf.len > 0) btv_push_lit_n(tv, tok, vbuf.data, vbuf.len);
-                        btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
+                        ok = btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"") &&
+                             (!kbuf.data || btv_push_lit(tv, tok, kbuf.data)) &&
+                             btv_push_lit(tv, tok, "\" string=\"true\">") &&
+                             (!(vbuf.data && vbuf.len > 0) || btv_push_lit_n(tv, tok, vbuf.data, vbuf.len)) &&
+                             btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
                         sbuf_free(&vbuf);
                     } else {
-                        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"");
-                        if (kbuf.data) btv_push_lit(tv, tok, kbuf.data);
-                        btv_push_lit(tv, tok, "\" string=\"false\">");
-                        btv_push_lit_n(tv, tok, kp, (size_t)(vend - kp));
-                        btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
+                        ok = btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"") &&
+                             (!kbuf.data || btv_push_lit(tv, tok, kbuf.data)) &&
+                             btv_push_lit(tv, tok, "\" string=\"false\">") &&
+                             btv_push_lit_n(tv, tok, kp, (size_t)(vend - kp)) &&
+                             btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
                     }
                     sbuf_free(&kbuf);
+                    if (!ok) { sbuf_free(&args_obj); return false; }
                     kp = skip_ws(vend);
                     if (*kp == ',') kp = skip_ws(kp + 1);
                     else break;
                 }
             }
             sbuf_free(&args_obj);
-            btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n");
+            if (!btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n")) return false;
         }
         p = skip_ws(end);
         if (*p == ',') p = skip_ws(p + 1);
     }
-    btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>");
+    return btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>");
 }
 
 typedef struct {
@@ -513,6 +524,7 @@ static bool parse_openai_request_tokens(const jko_tokenizer_t *tok, const char *
     const char *body_end = json_value_end(body);
     if (!body_end) return false;
     tv->len = 0;
+    tv->overflow = false;
 
     memset(opts, 0, sizeof(*opts));
     opts->max_tok      = 4096;
@@ -571,7 +583,7 @@ static bool parse_openai_request_tokens(const jko_tokenizer_t *tok, const char *
         }
     }
 
-    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+    if (!btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>")) return false;
 
     const char *arr = json_member(body, "messages");
     if (!arr || *arr != '[') {
@@ -579,12 +591,12 @@ static bool parse_openai_request_tokens(const jko_tokenizer_t *tok, const char *
         if (!pr || *pr != '"') return false;
         sbuf_t ptxt = {0};
         if (!parse_json_str_sbuf(pr, &ptxt)) { sbuf_free(&ptxt); return false; }
-        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
-        if (ptxt.data && ptxt.len > 0) btv_push_lit_n(tv, tok, ptxt.data, ptxt.len);
-        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
-        btv_push_tpl(tv, tok, opts->want_think ? "<think>" : "</think>");
+        bool ok = btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>") &&
+                  (!(ptxt.data && ptxt.len > 0) || btv_push_lit_n(tv, tok, ptxt.data, ptxt.len)) &&
+                  btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") &&
+                  btv_push_tpl(tv, tok, opts->want_think ? "<think>" : "</think>");
         sbuf_free(&ptxt);
-        return tv->len > 0;
+        return ok && !tv->overflow && tv->len > 0;
     }
 
     const char *first_p = skip_ws(arr + 1);
@@ -597,16 +609,16 @@ static bool parse_openai_request_tokens(const jko_tokenizer_t *tok, const char *
 
     bool injected_sys_extras = false;
     if (!first_is_sys && (opts->want_think || opts->has_tools || opts->json_mode)) {
-        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
-        if (opts->want_think) {
-            btv_push_lit(tv, tok, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
-        }
-        if (opts->has_tools) append_ds41_tools_block_toks(tv, tok, tools_arr);
+        if (!btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>")) return false;
+        if (opts->want_think &&
+            !btv_push_lit(tv, tok, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"))
+            return false;
+        if (opts->has_tools && !append_ds41_tools_block_toks(tv, tok, tools_arr)) return false;
         if (rf_schema) {
-            btv_push_lit(tv, tok, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-            btv_push_lit_n(tv, tok, rf_schema, rf_schema_len);
+            if (!btv_push_lit(tv, tok, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n") ||
+                !btv_push_lit_n(tv, tok, rf_schema, rf_schema_len)) return false;
         } else if (opts->json_mode) {
-            btv_push_lit(tv, tok, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
+            if (!btv_push_lit(tv, tok, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).")) return false;
         }
         injected_sys_extras = true;
     }
@@ -627,65 +639,67 @@ static bool parse_openai_request_tokens(const jko_tokenizer_t *tok, const char *
             const char *calls = (strcmp(role, "assistant") == 0) ? json_member(p, "tool_calls") : NULL;
             const char *rc_v  = (strcmp(role, "assistant") == 0) ? json_member(p, "reasoning_content") : NULL;
 
+            bool ok = true;
             if (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0) {
                 in_user_block = false;
-                btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
-                if (msg_idx == 0 && opts->want_think && !injected_sys_extras) {
-                    btv_push_lit(tv, tok, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+                ok = btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
+                if (ok && msg_idx == 0 && opts->want_think && !injected_sys_extras) {
+                    ok = btv_push_lit(tv, tok, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
                 }
-                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
-                if (!injected_sys_extras) {
-                    if (opts->has_tools) append_ds41_tools_block_toks(tv, tok, tools_arr);
-                    if (rf_schema) {
-                        btv_push_lit(tv, tok, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-                        btv_push_lit_n(tv, tok, rf_schema, rf_schema_len);
-                    } else if (opts->json_mode) {
-                        btv_push_lit(tv, tok, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
+                if (ok && content.data && content.len > 0) ok = btv_push_lit_n(tv, tok, content.data, content.len);
+                if (ok && !injected_sys_extras) {
+                    if (opts->has_tools) ok = append_ds41_tools_block_toks(tv, tok, tools_arr);
+                    if (ok && rf_schema) {
+                        ok = btv_push_lit(tv, tok, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n") &&
+                             btv_push_lit_n(tv, tok, rf_schema, rf_schema_len);
+                    } else if (ok && opts->json_mode) {
+                        ok = btv_push_lit(tv, tok, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
                     }
                     injected_sys_extras = true;
                 }
                 has_any = true;
             } else if (strcmp(role, "user") == 0) {
                 if (!in_user_block) {
-                    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+                    ok = btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
                     in_user_block = true;
                 } else {
-                    btv_push_lit(tv, tok, "\n\n");
+                    ok = btv_push_lit(tv, tok, "\n\n");
                 }
-                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
+                if (ok && content.data && content.len > 0) ok = btv_push_lit_n(tv, tok, content.data, content.len);
                 has_any = true;
             } else if (strcmp(role, "tool") == 0) {
                 if (!in_user_block) {
-                    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+                    ok = btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
                     in_user_block = true;
                 } else {
-                    btv_push_lit(tv, tok, "\n\n");
+                    ok = btv_push_lit(tv, tok, "\n\n");
                 }
-                btv_push_lit(tv, tok, "<tool_result>");
-                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
-                btv_push_lit(tv, tok, "</tool_result>");
+                ok = ok && btv_push_lit(tv, tok, "<tool_result>") &&
+                     (!(content.data && content.len > 0) || btv_push_lit_n(tv, tok, content.data, content.len)) &&
+                     btv_push_lit(tv, tok, "</tool_result>");
                 has_any = true;
             } else if (strcmp(role, "assistant") == 0) {
                 in_user_block = false;
-                btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
-                if (opts->want_think) {
-                    btv_push_tpl(tv, tok, "<think>");
-                    if (rc_v && *rc_v == '"') {
+                ok = btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+                if (ok && opts->want_think) {
+                    ok = btv_push_tpl(tv, tok, "<think>");
+                    if (ok && rc_v && *rc_v == '"') {
                         sbuf_t rcb = {0};
                         parse_json_str_sbuf(rc_v, &rcb);
-                        if (rcb.data && rcb.len > 0) btv_push_lit_n(tv, tok, rcb.data, rcb.len);
+                        if (rcb.data && rcb.len > 0) ok = btv_push_lit_n(tv, tok, rcb.data, rcb.len);
                         sbuf_free(&rcb);
                     }
-                    btv_push_tpl(tv, tok, "</think>");
-                } else {
-                    btv_push_tpl(tv, tok, "</think>");
+                    ok = ok && btv_push_tpl(tv, tok, "</think>");
+                } else if (ok) {
+                    ok = btv_push_tpl(tv, tok, "</think>");
                 }
-                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
-                if (calls && *calls == '[') append_ds41_assistant_tool_calls_toks(tv, tok, calls);
-                btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+                if (ok && content.data && content.len > 0) ok = btv_push_lit_n(tv, tok, content.data, content.len);
+                if (ok && calls && *calls == '[') ok = append_ds41_assistant_tool_calls_toks(tv, tok, calls);
+                ok = ok && btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
                 has_any = true;
             }
             sbuf_free(&content);
+            if (!ok || tv->overflow) return false;
             msg_idx++;
         }
         p = skip_ws(obj_end);
@@ -693,9 +707,9 @@ static bool parse_openai_request_tokens(const jko_tokenizer_t *tok, const char *
     }
 
     if (!has_any) return false;
-    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
-    btv_push_tpl(tv, tok, opts->want_think ? "<think>" : "</think>");
-    return tv->len > 0;
+    return btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") &&
+           btv_push_tpl(tv, tok, opts->want_think ? "<think>" : "</think>") &&
+           !tv->overflow && tv->len > 0;
 }
 
 // ============================================================================

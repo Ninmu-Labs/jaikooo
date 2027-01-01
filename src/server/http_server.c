@@ -41,9 +41,18 @@ typedef struct {
     const char      *telemetry_log_path;
     jko_auth_t       auth;
     pthread_mutex_t  log_mu;
+    pthread_mutex_t  active_mu;
+    pthread_cond_t   active_cv;
+    uint32_t         active_clients;
     _Atomic uint64_t requests_total;
-    _Atomic uint32_t active_clients;
 } srv_ctx_t;
+
+static void srv_client_done(srv_ctx_t *ctx) {
+    pthread_mutex_lock(&ctx->active_mu);
+    if (ctx->active_clients > 0) ctx->active_clients--;
+    if (ctx->active_clients == 0) pthread_cond_broadcast(&ctx->active_cv);
+    pthread_mutex_unlock(&ctx->active_mu);
+}
 
 // Read active Omarchy desktop palette (~/.local/state/omarchy/current/theme/colors.toml) into JSON.
 // Optional at compile time via -DJKO_OMARCHY=0 (0 bytes overhead on non-Omarchy Linux builds).
@@ -468,19 +477,19 @@ static bool tv_push_ctrl(http_tokvec_t *tv, const jko_tokenizer_t *tok, const ch
         tv->toks[tv->len++] = id;
         return true;
     }
-    if (tv->len >= tv->cap) return false;
-    int n = jko_tokenizer_encode_literal(tok, ctrl_str, tv->toks + tv->len, tv->cap - tv->len);
+    int n = jko_tokenizer_encode_strict(tok, ctrl_str, tv->toks + tv->len, tv->cap - tv->len, false);
+    if (n < 0) return false;
     tv->len += n;
-    return tv->len <= tv->cap;
+    return true;
 }
 
 __attribute__((noinline))
 static bool tv_push_lit(http_tokvec_t *tv, const jko_tokenizer_t *tok, const char *text) {
     if (!text || !text[0]) return true;
-    if (tv->len >= tv->cap) return false;
-    int n = jko_tokenizer_encode_literal(tok, text, tv->toks + tv->len, tv->cap - tv->len);
+    int n = jko_tokenizer_encode_strict(tok, text, tv->toks + tv->len, tv->cap - tv->len, false);
+    if (n < 0) return false;
     tv->len += n;
-    return tv->len <= tv->cap;
+    return true;
 }
 
 static bool tv_push_lit_n(http_tokvec_t *tv, const jko_tokenizer_t *tok, const char *text, size_t len) {
@@ -834,15 +843,24 @@ static void *handle_client(void *arg) {
     // Read HTTP headers + body (up to 1 MiB for 128K prompts & vision data-URIs!)
     size_t cap = 1048576, len = 0;
     char *req = malloc(cap);
-    if (!req) {
-        close(fd);
-        atomic_fetch_sub(&ctx->active_clients, 1);
-        return NULL;
-    }
+    if (!req) goto done;
 
     char *hdr_end = NULL;
     size_t content_len = 0;
+    int idle_ticks = 0;
     while (len + 1 < cap) {
+        if (atomic_load(&g_stop_server)) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            if (++idle_ticks >= 300) break; // 30s idle read timeout
+            continue;
+        }
+        idle_ticks = 0;
         ssize_t r = recv(fd, req + len, cap - 1 - len, 0);
         if (r <= 0) break;
         len += (size_t)r;
@@ -863,12 +881,7 @@ static void *handle_client(void *arg) {
         }
     }
 
-    if (len == 0) {
-        free(req);
-        close(fd);
-        atomic_fetch_sub(&ctx->active_clients, 1);
-        return NULL;
-    }
+    if (len == 0) goto done;
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
@@ -876,10 +889,7 @@ static void *handle_client(void *arg) {
     if (ctx->auth.enabled && !jko_auth_is_exempt_route(method, path)) {
         if (!jko_auth_check_request(&ctx->auth, req, len)) {
             jko_auth_send_401(fd);
-            free(req);
-            close(fd);
-            atomic_fetch_sub(&ctx->active_clients, 1);
-            return NULL;
+            goto done;
         }
     }
 
@@ -998,6 +1008,13 @@ static void *handle_client(void *arg) {
             schema_str = malloc(rf_slen + 1);
             if (schema_str) { memcpy(schema_str, rf_sa, rf_slen); schema_str[rf_slen] = '\0'; }
         }
+        // Fail fast with 400 Bad Request if client explicitly requested an invalid/unsupported json_schema
+        if (schema_str && jko_validate_json_schema(schema_str) != 0) {
+            free(schema_str);
+            const char *err = "{\"error\":{\"message\":\"Invalid or unsupported json_schema\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
         bool json_mode = (!schema_str && rf_jobj && !has_tools);
 
         const jko_tokenizer_t *tok = jko_engine_get_tokenizer(ctx->eng);
@@ -1012,10 +1029,7 @@ static void *handle_client(void *arg) {
             free(schema_str);
             const char *err = "{\"error\":\"Invalid or empty messages array\"}";
             send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
-            free(req);
-            close(fd);
-            atomic_fetch_sub(&ctx->active_clients, 1);
-            return NULL;
+            goto done;
         }
 
         jko_gen_stats_t st_init;
@@ -1078,7 +1092,7 @@ static void *handle_client(void *arg) {
                         uint32_t iw = 0, ih = 0;
                         uint8_t *rgb = NULL;
                         if (dlen > 0 && jko_vision_decode_image(img_bytes, (size_t)dlen, &iw, &ih, &rgb) == 0) {
-                            (void)jko_vision_encode_rgb(vis, rgb, iw, ih, &vis_n_toks, &vis_embeds);
+                            (void)jko_engine_encode_vision_rgb(ctx->eng, rgb, iw, ih, &vis_n_toks, &vis_embeds);
                             free(rgb);
                         }
                     }
@@ -1096,13 +1110,19 @@ static void *handle_client(void *arg) {
             .vis_n_tokens  = vis_n_toks,
         };
         jko_gen_stats_t st = {0};
-        jko_engine_submit_tokens_ex(
+        int gen_rc = jko_engine_submit_tokens_ex(
             ctx->eng, session_id[0] ? session_id : NULL,
             tv.toks, tv.len, max_toks, &req_opts,
             http_token_cb, &cb, &st);
         free(schema_str);
         free(vis_embeds);
         free(tv.toks);
+        if (gen_rc < 0 && !stream) {
+            free(cb.accum);
+            const char *err = "{\"error\":{\"message\":\"Generation failed\",\"type\":\"server_error\"}}";
+            send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+            goto done;
+        }
         append_telemetry_jsonl(ctx, &st, stream);
         double watts = st.watts;
         unsigned cached = st.prefix_cached_toks;
@@ -1215,9 +1235,10 @@ static void *handle_client(void *arg) {
         send_http_response(fd, "404 Not Found", "application/json", nf, strlen(nf));
     }
 
+done:
     free(req);
     close(fd);
-    atomic_fetch_sub(&ctx->active_clients, 1);
+    srv_client_done(ctx);
     return NULL;
 }
 
@@ -1239,12 +1260,16 @@ int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const 
         return 1;
     }
     pthread_mutex_init(&ctx.log_mu, NULL);
+    pthread_mutex_init(&ctx.active_mu, NULL);
+    pthread_cond_init(&ctx.active_cv, NULL);
     jko_sys_probe(&ctx.sys);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         perror("socket");
         jko_auth_clear(&ctx.auth);
+        pthread_cond_destroy(&ctx.active_cv);
+        pthread_mutex_destroy(&ctx.active_mu);
         pthread_mutex_destroy(&ctx.log_mu);
         return 1;
     }
@@ -1261,6 +1286,8 @@ int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const 
         perror("bind");
         close(sfd);
         jko_auth_clear(&ctx.auth);
+        pthread_cond_destroy(&ctx.active_cv);
+        pthread_mutex_destroy(&ctx.active_mu);
         pthread_mutex_destroy(&ctx.log_mu);
         return 1;
     }
@@ -1268,6 +1295,8 @@ int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const 
         perror("listen");
         close(sfd);
         jko_auth_clear(&ctx.auth);
+        pthread_cond_destroy(&ctx.active_cv);
+        pthread_mutex_destroy(&ctx.active_mu);
         pthread_mutex_destroy(&ctx.log_mu);
         return 1;
     }
@@ -1306,12 +1335,14 @@ int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const 
         if (!ca) { close(cfd); continue; }
         ca->ctx = &ctx;
         ca->fd  = cfd;
-        atomic_fetch_add(&ctx.active_clients, 1);
+        pthread_mutex_lock(&ctx.active_mu);
+        ctx.active_clients++;
+        pthread_mutex_unlock(&ctx.active_mu);
         pthread_t th;
         if (pthread_create(&th, NULL, handle_client, ca) == 0) {
             pthread_detach(th);
         } else {
-            atomic_fetch_sub(&ctx.active_clients, 1);
+            srv_client_done(&ctx);
             free(ca);
             close(cfd);
         }
@@ -1320,11 +1351,15 @@ int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const 
     printf("\n[jaikooo] Shutting down HTTP daemon cleanly...\n");
     atomic_store(&g_bound_port, 0);
     close(sfd);
-    for (int wait_i = 0; wait_i < 200 && atomic_load(&ctx.active_clients) > 0; wait_i++) {
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L };
-        nanosleep(&ts, NULL);
+    // Drain ALL detached handlers before releasing stack-owned ctx, auth, or returning to caller
+    pthread_mutex_lock(&ctx.active_mu);
+    while (ctx.active_clients > 0) {
+        pthread_cond_wait(&ctx.active_cv, &ctx.active_mu);
     }
+    pthread_mutex_unlock(&ctx.active_mu);
     jko_auth_clear(&ctx.auth);
+    pthread_cond_destroy(&ctx.active_cv);
+    pthread_mutex_destroy(&ctx.active_mu);
     pthread_mutex_destroy(&ctx.log_mu);
     return 0;
 }

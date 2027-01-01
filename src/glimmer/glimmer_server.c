@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -416,7 +417,17 @@ typedef struct {
     uint64_t          tot_prompt_toks;
     uint64_t          tot_cached_toks;
     jko_auth_t        auth;
+    pthread_mutex_t   active_mu;
+    pthread_cond_t    active_cv;
+    uint32_t          active_conns;
 } glim_srv_t;
+
+static void glim_conn_done(glim_srv_t *srv) {
+    pthread_mutex_lock(&srv->active_mu);
+    if (srv->active_conns > 0) srv->active_conns--;
+    if (srv->active_conns == 0) pthread_cond_broadcast(&srv->active_cv);
+    pthread_mutex_unlock(&srv->active_mu);
+}
 
 static void cache_clear(glim_srv_t *srv) {
     for (int i = 0; i < GLIM_TC_CACHE_CAP; i++) {
@@ -1327,7 +1338,14 @@ static char *read_http_request(int fd, size_t *out_len) {
     size_t hdr_end = 0, content_len = 0;
     bool have_hdr = false;
 
+    int idle_ticks = 0;
     while (len < (32ULL << 20)) {
+        if (g_glim_stop) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) { if (++idle_ticks >= 300) break; continue; }
+        idle_ticks = 0;
         if (len + 4096 >= cap) {
             cap *= 2;
             char *nb = realloc(buf, cap);
@@ -1369,7 +1387,7 @@ static void *handle_conn(void *arg) {
 
     size_t req_len = 0;
     char *buf = read_http_request(fd, &req_len);
-    if (!buf) { close(fd); return NULL; }
+    if (!buf) { close(fd); glim_conn_done(srv); return NULL; }
 
     char method[16] = {0}, path[256] = {0};
     sscanf(buf, "%15s %255s", method, path);
@@ -1379,6 +1397,7 @@ static void *handle_conn(void *arg) {
             jko_auth_send_401(fd);
             free(buf);
             close(fd);
+            glim_conn_done(srv);
             return NULL;
         }
     }
@@ -1516,6 +1535,7 @@ static void *handle_conn(void *arg) {
             free(toks.toks);
             free(buf);
             close(fd);
+            glim_conn_done(srv);
             return NULL;
         }
 
@@ -1676,6 +1696,7 @@ static void *handle_conn(void *arg) {
 
     free(buf);
     close(fd);
+    glim_conn_done(srv);
     return NULL;
 }
 
@@ -1683,6 +1704,7 @@ int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
                           const char *model_name, const char *telemetry_jsonl,
                           const char *auth_token_file) {
     g_glim_stop = 0;
+    g_glim_cancel = 0;
     glim_srv_t srv = {
         .e = e,
         .model_name = (model_name && *model_name) ? model_name : "Muse-Glimmer-1.5-30B",
@@ -1712,6 +1734,8 @@ int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
     g_glim_srv_fd = srv_fd;
 
     pthread_mutex_init(&srv.eng_mu, NULL);
+    pthread_mutex_init(&srv.active_mu, NULL);
+    pthread_cond_init(&srv.active_cv, NULL);
     fprintf(stderr, "[jaikooo-glimmer] Serving OpenAI ATEM API on http://%s:%d (model=%s, ctx=%u, sessions=%u, dflash=%s, prefix-cache=ON, auth=%s)\n",
             host, port, srv.model_name, glimmer_max_ctx(e), glimmer_max_sessions(e),
             glimmer_has_dflash(e) ? "ON" : "OFF", srv.auth.enabled ? "bearer" : "off");
@@ -1726,22 +1750,35 @@ int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
         if (!job) { close(fd); continue; }
         job->srv = &srv;
         job->fd  = fd;
+        pthread_mutex_lock(&srv.active_mu);
+        srv.active_conns++;
+        pthread_mutex_unlock(&srv.active_mu);
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&th, &attr, handle_conn, job) != 0) {
+            glim_conn_done(&srv);
             free(job);
             close(fd);
         }
         pthread_attr_destroy(&attr);
     }
 
+    g_glim_cancel = 1;
     g_glim_srv_fd = -1;
     close(srv_fd);
+    // Drain ALL detached handlers before freeing srv resources or returning to glimmer_close()
+    pthread_mutex_lock(&srv.active_mu);
+    while (srv.active_conns > 0) {
+        pthread_cond_wait(&srv.active_cv, &srv.active_mu);
+    }
+    pthread_mutex_unlock(&srv.active_mu);
     pthread_mutex_lock(&srv.eng_mu);
     cache_clear(&srv);
     pthread_mutex_unlock(&srv.eng_mu);
+    pthread_cond_destroy(&srv.active_cv);
+    pthread_mutex_destroy(&srv.active_mu);
     pthread_mutex_destroy(&srv.eng_mu);
     jko_auth_clear(&srv.auth);
     return 0;

@@ -27,17 +27,23 @@ static inline void jko_auth_clear(jko_auth_t *auth) {
     explicit_bzero(auth, sizeof(*auth));
 }
 
-// Load a bearer token from a secret file (requires regular file with no group/other permissions: 0600 or 0400).
-// When path is NULL or empty, disables auth cleanly and returns 0.
-// On any error (missing file, bad mode, empty/malformed/oversized token), logs to stderr and returns -1.
+// Load a bearer token from a secret file (requires regular file with mode 0600 or 0400).
+// When path is NULL (flag omitted), disables auth cleanly and returns 0.
+// When path is "" (explicit empty path) or invalid (missing, non-regular, bad mode, empty/malformed/oversized),
+// logs to stderr and returns -1.
 static inline int jko_auth_load_file(jko_auth_t *auth, const char *path) {
     if (!auth) return -1;
     jko_auth_clear(auth);
-    if (!path || !path[0]) return 0;
+    if (!path) return 0;
+    if (!path[0]) {
+        fprintf(stderr, "[jaikooo/auth] --auth-token-file path must not be empty\n");
+        return -1;
+    }
 
     const char *reason = NULL;
     char raw[JKO_AUTH_MAX_FILE + 1];
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK prevents blocking indefinitely if path points to a FIFO before fstat rejects it
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         fprintf(stderr, "[jaikooo/auth] %s: %s\n", path, strerror(errno));
         return -1;
@@ -49,11 +55,12 @@ static inline int jko_auth_load_file(jko_auth_t *auth, const char *path) {
         close(fd);
         return -1;
     }
+    unsigned mode = (unsigned)(st.st_mode & 07777);
     if (!S_ISREG(st.st_mode)) {
         reason = "must be a regular file";
-    } else if ((st.st_mode & 0077) != 0) {
+    } else if (mode != 0600u && mode != 0400u) {
         fprintf(stderr, "[jaikooo/auth] Refusing insecure '%s' (mode %04o; require 0600 or 0400)\n",
-                path, (unsigned)(st.st_mode & 07777));
+                path, mode);
         close(fd);
         return -1;
     } else if (st.st_size < 0 || (uint64_t)st.st_size > JKO_AUTH_MAX_FILE) {

@@ -4,6 +4,7 @@
 #include "jaikooo.h"
 #define JKO_JS_DECL_ONLY
 #include "json_schema.h"
+#include "jko_req_scope.h"
 
 #include <immintrin.h>
 #include <math.h>
@@ -267,12 +268,10 @@ typedef struct {
 
     // Continuous batching worker state
     bool             cb_started;
-    bool             cb_stop;
     bool             cb_active;
     uint32_t         cb_k;       // 0/1 = 1 tok/sess, 2..4 = batched DSpark K toks/sess
     pthread_t        cb_thr;
-    pthread_mutex_t  cb_mu;
-    pthread_cond_t   cb_cv;
+    jko_cb_gate_t    cb_gate;
     ink_cb_req_t    *cb_head;
     ink_cb_req_t    *cb_tail;
     ink_cb_tok_t    *d_cb_meta; // [INK_MAX_SESS] UMA (384 bytes)
@@ -2028,8 +2027,7 @@ jko_engine_t *jko_ink_open_ex(
         }
     }
 
-    pthread_mutex_init(&e->cb_mu, NULL);
-    pthread_cond_init(&e->cb_cv, NULL);
+    jko_cb_gate_init(&e->cb_gate);
     e->d_cb_meta = ink_uma(e, 32 * sizeof(ink_cb_tok_t));
     if (e->max_sessions > 1 && e->d_cb_meta) {
         if (pthread_create(&e->cb_thr, NULL, ink_cbatch_worker, e) == 0) {
@@ -2061,15 +2059,14 @@ void jko_ink_close(jko_engine_t *eng) {
     if (!eng) return;
     jko_ink_t *e = (jko_ink_t *)eng;
     if (e->cb_started) {
-        pthread_mutex_lock(&e->cb_mu);
-        e->cb_stop = true;
-        pthread_cond_broadcast(&e->cb_cv);
-        pthread_mutex_unlock(&e->cb_mu);
+        pthread_mutex_lock(&e->cb_gate.mu);
+        e->cb_gate.stop = true;
+        pthread_cond_broadcast(&e->cb_gate.cv);
+        pthread_mutex_unlock(&e->cb_gate.mu);
         pthread_join(e->cb_thr, NULL);
         e->cb_started = false;
     }
-    pthread_mutex_destroy(&e->cb_mu);
-    pthread_cond_destroy(&e->cb_cv);
+    jko_cb_gate_destroy(&e->cb_gate);
     if (e->gpu) {
         for (size_t i = 0; i < e->n_vram_allocs; i++) jko_gpu_free(e->gpu, e->vram_allocs[i]);
         for (size_t i = 0; i < e->n_uma_allocs;  i++) jko_gpu_free(e->gpu, e->uma_allocs[i]);
@@ -2272,13 +2269,8 @@ int jko_ink_generate_tokens_ex(
 
     // Compile per-request JSON schema off-lock on the heap
     jko_js_schema_t *req_schema = NULL;
-    if (opts && opts->json_schema && opts->json_schema[0]) {
-        req_schema = malloc(sizeof(*req_schema));
-        if (!req_schema) return -1;
-        if (jko_js_compile_shared(req_schema, opts->json_schema) != 0) {
-            free(req_schema);
-            req_schema = NULL;
-        }
+    if (jko_req_scope_compile_schema(opts, jko_js_compile_shared, &req_schema) != 0) {
+        return -1;
     }
 
     int max_p = (e->max_ctx > 1) ? (int)(e->max_ctx - 1) : 1;
@@ -2288,21 +2280,12 @@ int jko_ink_generate_tokens_ex(
     if (!ptoks) { free(req_schema); return -1; }
     memcpy(ptoks, in_ptoks, (size_t)n_ptoks * sizeof(uint32_t));
 
+    if (e->cb_started) jko_cb_gate_sync_enter(&e->cb_gate);
     pthread_mutex_lock(&e->mu);
-    const bool                prev_js_active = e->js_active;
-    const jko_sample_params_t prev_sp        = e->sp;
-
-    if (opts) {
-        if (req_schema) {
-            jko_js_reset_shared(&e->js_pda, req_schema);
-            e->js_active = true;
-        } else {
-            e->js_active = false;
-        }
-        if (opts->sample_params) {
-            e->sp = *opts->sample_params;
-        }
-    }
+    jko_req_scope_t req_scope;
+    jko_req_scope_enter(&req_scope, opts, req_schema, jko_js_reset_shared,
+                        &e->js_active, &e->js_pda, &e->sp, NULL,
+                        &e->rng_state, NULL, NULL, NULL);
 
     uint64_t t_req0 = jko_now_ns();
     int ret_val = -1;
@@ -2551,12 +2534,11 @@ int jko_ink_generate_tokens_ex(
     ret_val = generated;
 
 unlock_cleanup:
-    if (opts) {
-        e->js_active = prev_js_active;
-        if (prev_js_active) jko_js_reset_shared(&e->js_pda, &e->js_schema);
-        e->sp        = prev_sp;
-    }
+    jko_req_scope_leave(&req_scope, jko_js_reset_shared, &e->js_schema,
+                        &e->js_active, &e->js_pda, &e->sp, NULL,
+                        &e->rng_state, NULL, NULL, NULL);
     pthread_mutex_unlock(&e->mu);
+    if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
     free(ptoks);
     free(req_schema);
     return ret_val;
@@ -2786,60 +2768,66 @@ static void *ink_cbatch_worker(void *arg) {
 
     for (;;) {
         // 1. Wait for work or admit queued requests
-        pthread_mutex_lock(&e->cb_mu);
+        pthread_mutex_lock(&e->cb_gate.mu);
         for (;;) {
             uint32_t n_act = 0;
             for (uint32_t i = 0; i < e->max_sessions; i++) if (slots[i].in_use) n_act++;
-            if (e->cb_stop && n_act == 0 && !e->cb_head) {
-                pthread_mutex_unlock(&e->cb_mu);
+            jko_cb_gate_set_active_locked(&e->cb_gate, n_act);
+            if (e->cb_gate.stop && n_act == 0 && !e->cb_head) {
+                pthread_mutex_unlock(&e->cb_gate.mu);
                 return NULL;
             }
-            if (n_act > 0 || e->cb_head) break;
-            pthread_cond_wait(&e->cb_cv, &e->cb_mu);
+            if (n_act > 0 || (e->cb_head && e->cb_gate.sync_waiters == 0)) break;
+            pthread_cond_wait(&e->cb_gate.cv, &e->cb_gate.mu);
         }
 
         // Admit as many queued requests as we have free slots (skipping same session_id already active!)
-        ink_cb_req_t **pp = &e->cb_head;
-        while (*pp) {
-            ink_cb_req_t *r = *pp;
-            bool sid_busy = false;
-            if (r->session_id[0]) {
-                for (uint32_t i = 0; i < e->max_sessions; i++) {
-                    if (slots[i].in_use && strcmp(e->sess[i].id, r->session_id) == 0) { sid_busy = true; break; }
+        if (e->cb_gate.sync_waiters == 0) {
+            ink_cb_req_t **pp = &e->cb_head;
+            while (*pp) {
+                ink_cb_req_t *r = *pp;
+                bool sid_busy = false;
+                if (r->session_id[0]) {
+                    for (uint32_t i = 0; i < e->max_sessions; i++) {
+                        if (slots[i].in_use && strcmp(e->sess[i].id, r->session_id) == 0) { sid_busy = true; break; }
+                    }
                 }
-            }
-            if (sid_busy) { pp = &r->next; continue; }
-            uint32_t sid = ink_cb_pick_slot(e, slots, r->session_id);
-            if (sid == UINT32_MAX) break;
-            *pp = r->next;
-            if (!*pp) {
-                // Recompute cb_tail
-                ink_cb_req_t *t = e->cb_head;
-                while (t && t->next) t = t->next;
-                e->cb_tail = t;
-            }
-            r->next = NULL;
+                if (sid_busy) { pp = &r->next; continue; }
+                uint32_t sid = ink_cb_pick_slot(e, slots, r->session_id);
+                if (sid == UINT32_MAX) break;
+                *pp = r->next;
+                if (!*pp) {
+                    // Recompute cb_tail
+                    ink_cb_req_t *t = e->cb_head;
+                    while (t && t->next) t = t->next;
+                    e->cb_tail = t;
+                }
+                r->next = NULL;
 
-            ink_session_t *s = &e->sess[sid];
-            if (r->session_id[0]) {
-                if (!s->in_use || strcmp(s->id, r->session_id) != 0) {
+                ink_session_t *s = &e->sess[sid];
+                if (r->session_id[0]) {
+                    if (!s->in_use || strcmp(s->id, r->session_id) != 0) {
+                        s->in_use = true;
+                        snprintf(s->id, sizeof(s->id), "%s", r->session_id);
+                    }
+                } else {
                     s->in_use = true;
-                    snprintf(s->id, sizeof(s->id), "%s", r->session_id);
+                    snprintf(s->id, sizeof(s->id), "auto_%u", sid);
                 }
-            } else {
-                s->in_use = true;
-                snprintf(s->id, sizeof(s->id), "auto_%u", sid);
+                memset(&slots[sid], 0, sizeof(slots[sid]));
+                slots[sid].in_use  = true;
+                slots[sid].req     = r;
+                slots[sid].ema_acc = 4.5f;
             }
-            memset(&slots[sid], 0, sizeof(slots[sid]));
-            slots[sid].in_use  = true;
-            slots[sid].req     = r;
-            slots[sid].ema_acc = 4.5f;
         }
-        pthread_mutex_unlock(&e->cb_mu);
+        uint32_t n_act_after = 0;
+        for (uint32_t i = 0; i < e->max_sessions; i++) if (slots[i].in_use) n_act_after++;
+        jko_cb_gate_set_active_locked(&e->cb_gate, n_act_after);
+        pthread_mutex_unlock(&e->cb_gate.mu);
 
         pthread_mutex_lock(&e->mu);
-        const bool cb_saved_js = e->js_active;
-        e->js_active = false;
+        jko_cb_step_guard_t cb_guard;
+        jko_cb_step_guard_enter(&cb_guard, &e->js_active, NULL);
         bool greedy = (e->sp.temperature <= 0.0f && e->sp.repeat_penalty <= 1.0f);
 
         // 2. Priority Prefill: pick ONE prefilling slot (preferring one already started so its CoW checkpoint finishes FIRST!)
@@ -2944,7 +2932,7 @@ static void *ink_cbatch_worker(void *arg) {
                     }
                 }
             }
-            e->js_active = cb_saved_js;
+            jko_cb_step_guard_leave(&cb_guard, &e->js_active, NULL);
             pthread_mutex_unlock(&e->mu);
             continue;
         }
@@ -3175,7 +3163,7 @@ static void *ink_cbatch_worker(void *arg) {
                 }
             }
         }
-        e->js_active = cb_saved_js;
+        jko_cb_step_guard_leave(&cb_guard, &e->js_active, NULL);
         pthread_mutex_unlock(&e->mu);
     }
     return NULL;
@@ -3220,12 +3208,12 @@ int jko_ink_submit_tokens_ex(
     pthread_mutex_init(&req.done_mu, NULL);
     pthread_cond_init(&req.done_cv, NULL);
 
-    pthread_mutex_lock(&e->cb_mu);
+    pthread_mutex_lock(&e->cb_gate.mu);
     if (e->cb_tail) e->cb_tail->next = &req;
     else            e->cb_head = &req;
     e->cb_tail = &req;
-    pthread_cond_signal(&e->cb_cv);
-    pthread_mutex_unlock(&e->cb_mu);
+    pthread_cond_signal(&e->cb_gate.cv);
+    pthread_mutex_unlock(&e->cb_gate.mu);
 
     pthread_mutex_lock(&req.done_mu);
     while (!req.done) pthread_cond_wait(&req.done_cv, &req.done_mu);

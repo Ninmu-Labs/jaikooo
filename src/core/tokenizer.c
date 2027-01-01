@@ -147,6 +147,11 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
             t->tokens  = malloc(cnt * sizeof(str_view_t));
             uint32_t ht_sz = next_pow2((uint32_t)(cnt * 2));
             t->tok_ht      = malloc(ht_sz * sizeof(hash_slot_t));
+            if (!t->tokens || !t->tok_ht) {
+                free(tok_types);
+                jko_tokenizer_free(t);
+                return NULL;
+            }
             t->tok_ht_mask = ht_sz - 1;
             for (uint32_t s = 0; s < ht_sz; s++) t->tok_ht[s].id = UINT32_MAX;
 
@@ -167,6 +172,11 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
             memcpy(&cnt, base + pos, 8); pos += 8;
             uint32_t ht_sz = next_pow2((uint32_t)(cnt * 2));
             t->merge_ht      = malloc(ht_sz * sizeof(hash_slot_t));
+            if (!t->merge_ht) {
+                free(tok_types);
+                jko_tokenizer_free(t);
+                return NULL;
+            }
             t->merge_ht_mask = ht_sz - 1;
             for (uint32_t s = 0; s < ht_sz; s++) t->merge_ht[s].id = UINT32_MAX;
 
@@ -186,13 +196,15 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
             if ((et == 4 || et == 5) && cnt > 0 && cnt <= (1ULL << 22) && pos + cnt * 4ULL <= size) {
                 free(tok_types);
                 tok_types = calloc((size_t)cnt, 1);
+                if (!tok_types) {
+                    jko_tokenizer_free(t);
+                    return NULL;
+                }
                 tok_types_cnt = cnt;
-                if (tok_types) {
-                    for (uint64_t j = 0; j < cnt; j++) {
-                        int32_t tt = 0;
-                        memcpy(&tt, base + pos + (size_t)j * 4, 4);
-                        if (tt == 3) tok_types[j] = 1; // GGUF CONTROL token
-                    }
+                for (uint64_t j = 0; j < cnt; j++) {
+                    int32_t tt = 0;
+                    memcpy(&tt, base + pos + (size_t)j * 4, 4);
+                    if (tt == 3) tok_types[j] = 1; // GGUF CONTROL token
                 }
                 pos += (size_t)cnt * 4;
             } else {
@@ -239,33 +251,36 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
 
     if (t->n_vocab > 0) {
         t->is_control = calloc(t->n_vocab, 1);
-        if (t->is_control) {
-            if (tok_types) {
-                uint64_t ncopy = (tok_types_cnt < t->n_vocab) ? tok_types_cnt : t->n_vocab;
-                memcpy(t->is_control, tok_types, (size_t)ncopy);
+        if (!t->is_control) {
+            free(tok_types);
+            jko_tokenizer_free(t);
+            return NULL;
+        }
+        if (tok_types) {
+            uint64_t ncopy = (tok_types_cnt < t->n_vocab) ? tok_types_cnt : t->n_vocab;
+            memcpy(t->is_control, tok_types, (size_t)ncopy);
+        }
+        const uint32_t known_ctrl[5] = {
+            t->eos_id, t->im_start_id, t->im_end_id, t->think_start_id, t->think_end_id
+        };
+        for (int k = 0; k < 5; k++) {
+            if (known_ctrl[k] < t->n_vocab) t->is_control[known_ctrl[k]] = 1;
+        }
+        for (uint32_t j = 0; j < t->n_vocab; j++) {
+            const char *s = t->tokens[j].ptr;
+            uint32_t sl = t->tokens[j].len;
+            if (sl >= 4 && s[0] == '<' && s[sl - 1] == '>' &&
+                ((s[1] == '|' && s[sl - 2] == '|') ||
+                 (sl >= 8 && (unsigned char)s[1] == 0xEF && (unsigned char)s[2] == 0xBD && (unsigned char)s[3] == 0x9C))) {
+                t->is_control[j] = 1;
             }
-            const uint32_t known_ctrl[5] = {
-                t->eos_id, t->im_start_id, t->im_end_id, t->think_start_id, t->think_end_id
-            };
-            for (int k = 0; k < 5; k++) {
-                if (known_ctrl[k] < t->n_vocab) t->is_control[known_ctrl[k]] = 1;
-            }
-            for (uint32_t j = 0; j < t->n_vocab; j++) {
-                const char *s = t->tokens[j].ptr;
-                uint32_t sl = t->tokens[j].len;
-                if (sl >= 4 && s[0] == '<' && s[sl - 1] == '>' &&
-                    ((s[1] == '|' && s[sl - 2] == '|') ||
-                     (sl >= 8 && (unsigned char)s[1] == 0xEF && (unsigned char)s[2] == 0xBD && (unsigned char)s[3] == 0x9C))) {
-                    t->is_control[j] = 1;
-                }
 #ifdef JKO_BRAID_TOK
-                if ((sl == 10 && memcmp(s, "\xEF\xBD\x9C" "DSML\xEF\xBD\x9C", 10) == 0) ||
-                    (sl == 6 && memcmp(s, "<dsml:", 6) == 0) ||
-                    (sl == 7 && memcmp(s, "</dsml:", 7) == 0)) {
-                    t->is_control[j] = 1;
-                }
-#endif
+            if ((sl == 10 && memcmp(s, "\xEF\xBD\x9C" "DSML\xEF\xBD\x9C", 10) == 0) ||
+                (sl == 6 && memcmp(s, "<dsml:", 6) == 0) ||
+                (sl == 7 && memcmp(s, "</dsml:", 7) == 0)) {
+                t->is_control[j] = 1;
             }
+#endif
         }
     }
     free(tok_types);
@@ -296,14 +311,16 @@ uint32_t jko_tok_im_end(const jko_tokenizer_t *t)   { return t->im_end_id; }
 uint32_t jko_tok_think_end(const jko_tokenizer_t *t){ return t->think_end_id; }
 uint32_t jko_tok_think_start(const jko_tokenizer_t *t){ return t->think_start_id; }
 
-// Encode a plain text chunk (without special tokens) via GPT-2/Qwen4 byte-level BPE
+// Encode a plain text chunk (without special tokens) via GPT-2/Qwen4 byte-level BPE.
+// Returns emitted token count (>=0), or -1 on allocation failure. Sets *out_truncated if max_out reached early.
 static int bpe_encode_chunk(const jko_tokenizer_t *t, const char *text, size_t len,
-                            uint32_t *out, int max_out, bool forbid_control) {
-    if (len == 0 || max_out <= 0) return 0;
+                            uint32_t *out, int max_out, bool forbid_control, bool *out_truncated) {
+    if (len == 0) return 0;
+    if (max_out <= 0) { if (out_truncated) *out_truncated = true; return 0; }
     // Map raw bytes -> GPT-2 unicode glyph symbols
     typedef struct { char *s; size_t len; } sym_t;
     sym_t *syms = malloc(len * sizeof(sym_t));
-    if (!syms) return 0;
+    if (!syms) return -1;
     size_t n = 0;
     for (size_t i = 0; i < len; i++) {
         uint8_t b = (uint8_t)text[i];
@@ -312,7 +329,7 @@ static int bpe_encode_chunk(const jko_tokenizer_t *t, const char *text, size_t l
         if (!syms[n].s) {
             for (size_t k = 0; k < n; k++) free(syms[k].s);
             free(syms);
-            return 0;
+            return -1;
         }
         memcpy(syms[n].s, t->byte_to_utf8[b], ul);
         syms[n].s[ul] = '\0';
@@ -321,6 +338,7 @@ static int bpe_encode_chunk(const jko_tokenizer_t *t, const char *text, size_t l
     }
 
     // Standard greedy BPE merge loop (lowest merge rank first)
+    bool oom = false;
     while (n >= 2) {
         uint32_t best_rank = UINT32_MAX;
         size_t best_i = 0;
@@ -331,23 +349,22 @@ static int bpe_encode_chunk(const jko_tokenizer_t *t, const char *text, size_t l
                     size_t ml = syms[i].len + syms[i + 1].len;
                     char stack_m[128];
                     char *mb = (ml < sizeof(stack_m)) ? stack_m : malloc(ml + 1);
-                    if (mb) {
-                        memcpy(mb, syms[i].s, syms[i].len);
-                        memcpy(mb + syms[i].len, syms[i + 1].s, syms[i + 1].len);
-                        uint32_t mid = tok_lookup(t, mb, ml);
-                        if (mb != stack_m) free(mb);
-                        if (mid < t->n_vocab && t->is_control[mid]) continue;
-                    }
+                    if (!mb) { oom = true; break; }
+                    memcpy(mb, syms[i].s, syms[i].len);
+                    memcpy(mb + syms[i].len, syms[i + 1].s, syms[i + 1].len);
+                    uint32_t mid = tok_lookup(t, mb, ml);
+                    if (mb != stack_m) free(mb);
+                    if (mid < t->n_vocab && t->is_control[mid]) continue;
                 }
                 best_rank = r;
                 best_i    = i;
             }
         }
-        if (best_rank == UINT32_MAX) break;
+        if (oom || best_rank == UINT32_MAX) break;
 
         size_t nl = syms[best_i].len + syms[best_i + 1].len;
         char *merged = malloc(nl + 1);
-        if (!merged) break;
+        if (!merged) { oom = true; break; }
         memcpy(merged, syms[best_i].s, syms[best_i].len);
         memcpy(merged + syms[best_i].len, syms[best_i + 1].s, syms[best_i + 1].len);
         merged[nl] = '\0';
@@ -361,16 +378,17 @@ static int bpe_encode_chunk(const jko_tokenizer_t *t, const char *text, size_t l
 
     int count = 0;
     for (size_t i = 0; i < n; i++) {
-        if (count < max_out) {
+        if (!oom) {
             uint32_t id = tok_lookup(t, syms[i].s, syms[i].len);
             if (id != UINT32_MAX && (!forbid_control || !jko_tokenizer_is_control(t, id))) {
-                out[count++] = id;
+                if (count < max_out) out[count++] = id;
+                else if (out_truncated) *out_truncated = true;
             }
         }
         free(syms[i].s);
     }
     free(syms);
-    return count;
+    return oom ? -1 : count;
 }
 
 static inline bool is_ascii_upper(unsigned char c) { return c >= 'A' && c <= 'Z'; }
@@ -487,12 +505,16 @@ static size_t tekken_match_word(const char *s, size_t i, size_t len) {
 #endif
 
 __attribute__((noinline))
-int jko_tokenizer_encode_ex(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out, bool parse_special) {
-    if (!t || !text || !out || max_out <= 0) return 0;
+static int tokenizer_encode_impl(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out,
+                                 bool parse_special, bool fail_on_trunc) {
+    if (!t || !text || !out || max_out < 0) return -1;
     // Qwen2/Qwen4 GPT-2 byte-level BPE pre-tokenizer, plus o200k / inkling2 / tekken-num3 pre-tokenizer!
     size_t len = strlen(text);
+    if (len == 0) return 0;
+    if (max_out == 0) return fail_on_trunc ? -1 : 0;
     int total = 0;
     size_t i = 0;
+    bool truncated = false;
     while (i < len && total < max_out) {
 #ifdef JKO_NANO_TOK
         // Tekken-num3 pre-tokenizer (Mistral 5 Nano): plain text only (control tokens emitted by template!)
@@ -528,7 +550,9 @@ int jko_tokenizer_encode_ex(const jko_tokenizer_t *t, const char *text, uint32_t
             i++;
         }
         if (i == start) i++;
-        total += bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total, !parse_special);
+        int cn = bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total, !parse_special, &truncated);
+        if (cn < 0) return -1;
+        total += cn;
 #else
         uint32_t sp_id = 0;
         size_t   sp_len = 0;
@@ -572,7 +596,9 @@ int jko_tokenizer_encode_ex(const jko_tokenizer_t *t, const char *text, uint32_t
                 i++;
             }
             if (i == start) i++;
-            total += bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total, !parse_special);
+            int cn = bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total, !parse_special, &truncated);
+            if (cn < 0) return -1;
+            total += cn;
             continue;
         }
 
@@ -626,18 +652,29 @@ int jko_tokenizer_encode_ex(const jko_tokenizer_t *t, const char *text, uint32_t
         }
 
         if (i == start) i++;
-        total += bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total, !parse_special);
+        int cn = bpe_encode_chunk(t, text + start, i - start, out + total, max_out - total, !parse_special, &truncated);
+        if (cn < 0) return -1;
+        total += cn;
 #endif
     }
+    if (fail_on_trunc && (truncated || i < len)) return -1;
     return total;
 }
 
+int jko_tokenizer_encode_ex(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out, bool parse_special) {
+    return tokenizer_encode_impl(t, text, out, max_out, parse_special, false);
+}
+
+int jko_tokenizer_encode_strict(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out, bool parse_special) {
+    return tokenizer_encode_impl(t, text, out, max_out, parse_special, true);
+}
+
 int jko_tokenizer_encode_literal(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out) {
-    return jko_tokenizer_encode_ex(t, text, out, max_out, false);
+    return tokenizer_encode_impl(t, text, out, max_out, false, false);
 }
 
 int jko_tokenizer_encode(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out) {
-    return jko_tokenizer_encode_ex(t, text, out, max_out, true);
+    return tokenizer_encode_impl(t, text, out, max_out, true, false);
 }
 
 static bool chat_push_ctrl(const jko_tokenizer_t *t, const char *ctrl, uint32_t *out, int *pos, int max_out) {
@@ -647,17 +684,18 @@ static bool chat_push_ctrl(const jko_tokenizer_t *t, const char *ctrl, uint32_t 
         out[(*pos)++] = id;
         return true;
     }
-    int n = jko_tokenizer_encode_literal(t, ctrl, out + *pos, max_out - *pos);
+    int n = jko_tokenizer_encode_strict(t, ctrl, out + *pos, max_out - *pos, false);
+    if (n < 0) return false;
     *pos += n;
-    return *pos <= max_out;
+    return true;
 }
 
 static bool chat_push_lit(const jko_tokenizer_t *t, const char *text, uint32_t *out, int *pos, int max_out) {
     if (!text || !text[0]) return true;
-    if (*pos >= max_out) return false;
-    int n = jko_tokenizer_encode_literal(t, text, out + *pos, max_out - *pos);
+    int n = jko_tokenizer_encode_strict(t, text, out + *pos, max_out - *pos, false);
+    if (n < 0) return false;
     *pos += n;
-    return *pos <= max_out;
+    return true;
 }
 
 __attribute__((noinline))

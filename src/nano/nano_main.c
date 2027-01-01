@@ -132,22 +132,47 @@ static int cmd_run(int argc, char **argv) {
     if (tp_w == 2 && tp_r == 1) { int rc = nano_worker_loop(e); nano_close(e); return rc; }
 
     uint32_t *toks = malloc(max_ctx * sizeof(uint32_t));
+    if (!toks) { nano_close(e); return 1; }
     int n = 0;
+    bool ok_tok = true;
     if (chat) {
-        if (n < (int)max_ctx) toks[n++] = 1;  // <s>
-        if (n < (int)max_ctx) toks[n++] = 36; // [MODEL_SETTINGS]
-        n += nano_encode_plain(e, "{\"reasoning_effort\": \"low\"}", toks + n, (int)max_ctx - n);
-        if (n < (int)max_ctx) toks[n++] = 37; // [/MODEL_SETTINGS]
-        if (n < (int)max_ctx) toks[n++] = 3;  // [INST]
-        n += nano_encode_plain(e, prompt, toks + n, (int)max_ctx - n);
-        if (n < (int)max_ctx) toks[n++] = 4;  // [/INST]
+        const struct { uint32_t ctrl; const char *lit; } segs[] = {
+            { 1,  NULL },
+            { 36, "{\"reasoning_effort\": \"low\"}" },
+            { 37, NULL },
+            { 3,  prompt },
+            { 4,  NULL },
+        };
+        for (size_t s = 0; s < sizeof(segs) / sizeof(segs[0]) && ok_tok; s++) {
+            if (n >= (int)max_ctx) { ok_tok = false; break; }
+            toks[n++] = segs[s].ctrl;
+            if (segs[s].lit && segs[s].lit[0]) {
+                int rem = (int)max_ctx - n;
+                int k = nano_encode_plain(e, segs[s].lit, toks + n, rem);
+                if (k <= 0 || k >= rem) { ok_tok = false; break; }
+                n += k;
+            }
+        }
     } else {
         n = nano_encode(e, prompt, true, toks, (int)max_ctx);
+        ok_tok = (n > 0 && n < (int)max_ctx);
+    }
+    if (!ok_tok) {
+        fprintf(stderr, "[jaikooo-nano] Prompt exceeds context window (%u tokens)\n", max_ctx);
+        free(toks);
+        nano_close(e);
+        return 1;
     }
 
     nano_sample_t sp = { .temperature = temp, .top_p = 0.95f, .top_k = 40, .repeat_penalty = 1.0f, .seed = 42 };
     nano_stats_t st = {0};
-    nano_generate(e, toks, (uint32_t)n, max_toks, &sp, stream_stdout_cb, NULL, &st);
+    int grc = nano_generate(e, toks, (uint32_t)n, max_toks, &sp, stream_stdout_cb, NULL, &st);
+    if (grc < 0) {
+        fprintf(stderr, "\n[jaikooo-nano] Generation failed\n");
+        free(toks);
+        nano_close(e);
+        return 1;
+    }
     printf("\n\n[jaikooo-nano] pp=%d tok (%.1f tok/s, %.1f ms) | tg=%d tok (%.2f tok/s, AL=%.2f) | %.1f W (%.2f tok/J) | %.2f GiB GTT\n",
            st.prompt_tokens, st.prefill_tps, st.prefill_ms,
            st.generated_tokens, st.decode_tps, st.spec_accept_len,

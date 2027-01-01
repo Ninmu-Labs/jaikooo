@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -278,7 +279,17 @@ typedef struct {
     uint64_t        tot_prompt_toks;
     uint64_t        tot_cached_toks;
     jko_auth_t      auth;
+    pthread_mutex_t active_mu;
+    pthread_cond_t  active_cv;
+    uint32_t        active_conns;
 } nano_srv_t;
+
+static void nano_conn_done(nano_srv_t *srv) {
+    pthread_mutex_lock(&srv->active_mu);
+    if (srv->active_conns > 0) srv->active_conns--;
+    if (srv->active_conns == 0) pthread_cond_broadcast(&srv->active_cv);
+    pthread_mutex_unlock(&srv->active_mu);
+}
 
 static void tc_cache_clear(nano_srv_t *srv) {
     for (int i = 0; i < NANO_TC_CACHE_CAP; i++) {
@@ -896,7 +907,14 @@ static char *read_http_request(int fd, size_t *out_len) {
     size_t hdr_end = 0, content_len = 0;
     bool have_hdr = false;
 
+    int idle_ticks = 0;
     while (len < (32ULL << 20)) {
+        if (g_nano_stop) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) { if (++idle_ticks >= 300) break; continue; }
+        idle_ticks = 0;
         if (len + 4096 >= cap) {
             cap *= 2;
             char *nb = realloc(buf, cap);
@@ -939,7 +957,7 @@ static void *handle_conn(void *arg) {
 
     size_t req_len = 0;
     char *buf = read_http_request(fd, &req_len);
-    if (!buf) { close(fd); return NULL; }
+    if (!buf) { close(fd); nano_conn_done(srv); return NULL; }
 
     char method[16] = {0}, path[256] = {0};
     sscanf(buf, "%15s %255s", method, path);
@@ -949,6 +967,7 @@ static void *handle_conn(void *arg) {
             jko_auth_send_401(fd);
             free(buf);
             close(fd);
+            nano_conn_done(srv);
             return NULL;
         }
     }
@@ -1229,12 +1248,14 @@ static void *handle_conn(void *arg) {
 
     free(buf);
     close(fd);
+    nano_conn_done(srv);
     return NULL;
 }
 
 int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
                          const char *telemetry_jsonl, const char *auth_token_file) {
     g_nano_stop = 0;
+    g_nano_cancel = 0;
     nano_srv_t srv = { .e = e, .req_seq = 0, .telem_path = telemetry_jsonl };
     if (jko_auth_load_file(&srv.auth, auth_token_file) != 0) return 1;
 
@@ -1259,6 +1280,8 @@ int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
     g_nano_srv_fd = srv_fd;
 
     pthread_mutex_init(&srv.eng_mu, NULL);
+    pthread_mutex_init(&srv.active_mu, NULL);
+    pthread_cond_init(&srv.active_cv, NULL);
     fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d (model=%s, ctx=%u, prefix-cache=ON, auth=%s)\n",
             bind_addr, port, nano_model_name(e), nano_max_ctx(e), srv.auth.enabled ? "bearer" : "off");
 
@@ -1272,22 +1295,35 @@ int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
         if (!job) { close(fd); continue; }
         job->srv = &srv;
         job->fd  = fd;
+        pthread_mutex_lock(&srv.active_mu);
+        srv.active_conns++;
+        pthread_mutex_unlock(&srv.active_mu);
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&th, &attr, handle_conn, job) != 0) {
+            nano_conn_done(&srv);
             free(job);
             close(fd);
         }
         pthread_attr_destroy(&attr);
     }
 
+    g_nano_cancel = 1;
     g_nano_srv_fd = -1;
     close(srv_fd);
+    // Drain ALL detached handlers before freeing srv resources or returning to nano_close()
+    pthread_mutex_lock(&srv.active_mu);
+    while (srv.active_conns > 0) {
+        pthread_cond_wait(&srv.active_cv, &srv.active_mu);
+    }
+    pthread_mutex_unlock(&srv.active_mu);
     pthread_mutex_lock(&srv.eng_mu);
     tc_cache_clear(&srv);
     pthread_mutex_unlock(&srv.eng_mu);
+    pthread_cond_destroy(&srv.active_cv);
+    pthread_mutex_destroy(&srv.active_mu);
     pthread_mutex_destroy(&srv.eng_mu);
     jko_auth_clear(&srv.auth);
     return 0;

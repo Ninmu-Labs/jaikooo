@@ -201,9 +201,9 @@ def check_abi_and_size_budget() -> None:
 
     bin_kb = bin_path.stat().st_size / 1024.0
     lib_kb = lib_path.stat().st_size / 1024.0
-    # Dual-architecture budget (Qwen4-35B-A3B + Inkling 2 Mini + DFlash2 + DSpark + Vision + 132 gfx1151 kernels + HTTP auth/security)
-    assert bin_kb <= 372.0, f"Binary size budget exceeded: {bin_kb:.1f} KB > 372 KB"
-    assert lib_kb <= 295.0, f"Shared library size budget exceeded: {lib_kb:.1f} KB > 295 KB"
+    # Dual-architecture budget (Qwen4-35B-A3B + Inkling 2 Mini + DFlash2 + DSpark + Vision + 132 gfx1151 kernels + security/concurrency hardening)
+    assert bin_kb <= 376.0, f"Binary size budget exceeded: {bin_kb:.1f} KB > 376 KB"
+    assert lib_kb <= 304.0, f"Shared library size budget exceeded: {lib_kb:.1f} KB > 304 KB"
 
     nm = subprocess.check_output(["nm", "-D", "--defined-only", str(lib_path)], text=True)
     syms = [line.split()[-1] for line in nm.strip().splitlines() if line.strip()]

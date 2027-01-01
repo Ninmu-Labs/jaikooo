@@ -183,6 +183,7 @@ typedef struct jko_tokenizer jko_tokenizer_t;
 jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g);
 void             jko_tokenizer_free(jko_tokenizer_t *t);
 int              jko_tokenizer_encode_ex(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out, bool parse_special);
+int              jko_tokenizer_encode_strict(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out, bool parse_special);
 int              jko_tokenizer_encode_literal(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out);
 int              jko_tokenizer_encode(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out);
 int              jko_tokenizer_decode(const jko_tokenizer_t *t, uint32_t id, char *buf, size_t buf_sz);
@@ -305,6 +306,7 @@ typedef struct {
 
 void     jko_engine_set_sample_params(jko_engine_t *eng, const jko_sample_params_t *sp);
 int      jko_engine_set_json_schema(jko_engine_t *eng, const char *schema_json);
+int      jko_validate_json_schema(const char *schema_json);
 const jko_tokenizer_t *jko_engine_get_tokenizer(const jko_engine_t *eng);
 uint32_t jko_engine_max_ctx(const jko_engine_t *eng);
 uint32_t jko_sample_logits(float *logits, uint32_t vocab, const uint32_t *recent, uint32_t n_recent,
@@ -493,6 +495,8 @@ int           jko_vision_encode_rgb(
 
 int           jko_engine_attach_mmproj(jko_engine_t *eng, const char *mmproj_gguf_path);
 const jko_vision_t *jko_engine_get_vision(const jko_engine_t *eng);
+int           jko_engine_encode_vision_rgb(jko_engine_t *eng, const uint8_t *rgb, uint32_t w, uint32_t h,
+                                           uint32_t *out_n_tokens, float **out_embeds);
 void          jko_engine_set_pending_image(jko_engine_t *eng, const float *embeds, uint32_t n_tokens);
 
 // ---------- Server & Linux UI ----------
