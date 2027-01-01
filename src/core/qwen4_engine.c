@@ -1968,6 +1968,18 @@ bool jko_engine_is_inkling2(const jko_engine_t *eng) {
     return eng != NULL && eng->arch_kind == JKO_ARCH_INKLING2;
 }
 
+const jko_tokenizer_t *jko_engine_get_tokenizer(const jko_engine_t *e) {
+    if (!e) return NULL;
+    if (jko_engine_is_inkling2(e)) return jko_ink_get_tokenizer(e);
+    return e->tok;
+}
+
+uint32_t jko_engine_max_ctx(const jko_engine_t *e) {
+    if (!e) return 0;
+    if (jko_engine_is_inkling2(e)) return jko_ink_max_ctx(e);
+    return e->max_ctx;
+}
+
 void jko_engine_set_sample_params(jko_engine_t *e, const jko_sample_params_t *sp) {
     if (!e) return;
     if (jko_engine_is_inkling2(e)) { jko_ink_set_sample_params(e, sp); return; }
@@ -3288,59 +3300,85 @@ int jko_engine_generate(
     return jko_engine_generate_session(e, NULL, prompt, max_tokens, use_chat_template, enable_thinking, cb, cb_user, out_stats);
 }
 
-int jko_engine_generate_session(
-    jko_engine_t    *e,
-    const char      *session_id,
-    const char      *prompt,
-    int              max_tokens,
-    bool             use_chat_template,
-    bool             enable_thinking,
-    jko_token_cb_t   cb,
-    void            *cb_user,
-    jko_gen_stats_t *out_stats) {
+__attribute__((noinline))
+int jko_engine_generate_tokens_ex(
+    jko_engine_t         *e,
+    const char           *session_id,
+    const uint32_t       *in_prompt_toks,
+    int                   n_prompt,
+    int                   max_tokens,
+    const jko_req_opts_t *opts,
+    jko_token_cb_t        cb,
+    void                 *cb_user,
+    jko_gen_stats_t      *out_stats) {
 
-    if (!e || !prompt || max_tokens <= 0) return -1;
+    if (!e || !in_prompt_toks || n_prompt <= 0 || max_tokens <= 0) return -1;
     if (jko_engine_is_inkling2(e)) {
-        return jko_ink_generate_session(e, session_id, prompt, max_tokens, use_chat_template, enable_thinking, cb, cb_user, out_stats);
+        return jko_ink_generate_tokens_ex(e, session_id, in_prompt_toks, n_prompt, max_tokens, opts, cb, cb_user, out_stats);
     }
-    pthread_mutex_lock(&e->mu);
-    engine_select_session(e, session_id);
-    if (e->dflash) jko_dflash2_reset_timing(e->dflash);
 
-    size_t p_len = strlen(prompt);
-    size_t fmt_sz = p_len + 256;
-    char *formatted = malloc(fmt_sz);
+    // Compile any per-request JSON schema off-lock on the heap (jko_js_schema_t is ~200 KiB)
+    jko_js_schema_t *req_schema = NULL;
+    if (opts && opts->json_schema && opts->json_schema[0]) {
+        req_schema = malloc(sizeof(*req_schema));
+        if (!req_schema) return -1;
+        if (jko_js_schema_compile(req_schema, opts->json_schema) != 0) {
+            free(req_schema);
+            req_schema = NULL;
+        }
+    }
+
+    int max_p = (e->max_ctx > 16) ? (int)(e->max_ctx - 16) : 1;
+    if (n_prompt > max_p) n_prompt = max_p;
+
     uint32_t *prompt_toks = malloc((size_t)e->max_ctx * sizeof(uint32_t));
-    if (!formatted || !prompt_toks) {
-        free(formatted); free(prompt_toks);
-        pthread_mutex_unlock(&e->mu);
+    if (!prompt_toks) {
+        free(req_schema);
         return -1;
     }
+    memcpy(prompt_toks, in_prompt_toks, (size_t)n_prompt * sizeof(uint32_t));
 
-    if (use_chat_template) {
-        if (enable_thinking) {
-            snprintf(formatted, fmt_sz,
-                     "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
-                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>", prompt);
+    pthread_mutex_lock(&e->mu);
+
+    // Save engine-global mutable state and bind per-request options strictly under e->mu
+    const bool                prev_js_active    = e->js_active;
+    const jko_sample_params_t prev_sample_cfg   = e->sample_cfg;
+    const bool                prev_stoch        = e->stochastic_active;
+    float                    *prev_img_embeds   = e->pending_img_embeds;
+    const uint32_t            prev_img_tokens   = e->pending_img_tokens;
+    const uint32_t            prev_img_base_pos = e->pending_img_base_pos;
+    const bool                opts_bound_img    = (opts != NULL && opts->vis_embeds != NULL && opts->vis_n_tokens > 0);
+
+    if (opts) {
+        if (req_schema) {
+            jko_js_pda_reset(&e->js_pda, req_schema);
+            e->js_active = true;
         } else {
-            snprintf(formatted, fmt_sz,
-                     "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
-                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think></think>", prompt);
+            e->js_active = false;
         }
-    } else {
-        snprintf(formatted, fmt_sz, "%s", prompt);
+        if (opts->sample_params) {
+            e->sample_cfg = *opts->sample_params;
+        }
+        if (opts_bound_img) {
+            e->pending_img_embeds   = (float *)(uintptr_t)opts->vis_embeds;
+            e->pending_img_tokens   = opts->vis_n_tokens;
+            e->pending_img_base_pos = 0;
+        } else {
+            e->pending_img_embeds   = NULL;
+            e->pending_img_tokens   = 0;
+            e->pending_img_base_pos = 0;
+        }
     }
 
-    int n_prompt = jko_tokenizer_encode(e->tok, formatted, prompt_toks, (int)e->max_ctx - 16);
-    free(formatted);
-    if (n_prompt <= 0) { free(prompt_toks); pthread_mutex_unlock(&e->mu); return -1; }
+    engine_select_session(e, session_id);
+    if (e->dflash) jko_dflash2_reset_timing(e->dflash);
 
     uint64_t t_pre0 = jko_now_ns();
     uint32_t next_tok = 0;
     e->stochastic_active = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
     e->rng_state = e->sample_cfg.seed ? e->sample_cfg.seed : (t_pre0 ^ 0x9E3779B97F4A7C15ULL);
     const bool use_spec = (e->dflash != NULL) && (!e->js_active || !e->stochastic_active) && (!e->stochastic_active || getenv("JKO_NO_STOCH_SPEC") == NULL);
-    if (e->js_active) jko_js_pda_reset(&e->js_pda, &e->js_schema);
+    if (e->js_active && !req_schema) jko_js_pda_reset(&e->js_pda, &e->js_schema);
 
     // Stage 4: Zero-Copy Multi-Turn GDN+QSA+PLE+DFlash2 Prefix State Cache Lookup!
     uint32_t cached_prefix = 0;
@@ -3447,7 +3485,11 @@ int jko_engine_generate_session(
         idx += (int)chunk;
     }
     free(prompt_toks);
-    if (e->pending_img_embeds) {
+    if (opts) {
+        e->pending_img_embeds   = NULL;
+        e->pending_img_tokens   = 0;
+        e->pending_img_base_pos = 0;
+    } else if (e->pending_img_embeds) {
         free(e->pending_img_embeds);
         e->pending_img_embeds = NULL;
         e->pending_img_tokens = 0;
@@ -3714,8 +3756,56 @@ int jko_engine_generate_session(
     e->last_stats = st;
     if (out_stats) *out_stats = st;
 
+    if (opts) {
+        e->js_active            = prev_js_active;
+        if (prev_js_active) jko_js_pda_reset(&e->js_pda, &e->js_schema);
+        e->sample_cfg           = prev_sample_cfg;
+        e->stochastic_active    = prev_stoch;
+        e->pending_img_embeds   = prev_img_embeds;
+        e->pending_img_tokens   = prev_img_tokens;
+        e->pending_img_base_pos = prev_img_base_pos;
+    }
+
     pthread_mutex_unlock(&e->mu);
+    free(req_schema);
     return n_gen;
+}
+
+__attribute__((noinline))
+static int q4_encode_prompt_alloc(const jko_engine_t *e, const char *prompt, bool use_chat_template,
+                                  bool enable_thinking, uint32_t **out_toks) {
+    int max_p = (e->max_ctx > 16) ? (int)(e->max_ctx - 16) : 1;
+    uint32_t *pt = malloc((size_t)e->max_ctx * sizeof(uint32_t));
+    if (!pt) return -1;
+    int n = use_chat_template
+        ? jko_tokenizer_encode_chat_prompt(e->tok, false, enable_thinking, prompt, pt, max_p)
+        : jko_tokenizer_encode(e->tok, prompt, pt, max_p);
+    if (n <= 0) { free(pt); return -1; }
+    *out_toks = pt;
+    return n;
+}
+
+int jko_engine_generate_session(
+    jko_engine_t    *e,
+    const char      *session_id,
+    const char      *prompt,
+    int              max_tokens,
+    bool             use_chat_template,
+    bool             enable_thinking,
+    jko_token_cb_t   cb,
+    void            *cb_user,
+    jko_gen_stats_t *out_stats) {
+
+    if (!e || !prompt || max_tokens <= 0) return -1;
+    if (jko_engine_is_inkling2(e)) {
+        return jko_ink_generate_session(e, session_id, prompt, max_tokens, use_chat_template, enable_thinking, cb, cb_user, out_stats);
+    }
+    uint32_t *prompt_toks = NULL;
+    int n_prompt = q4_encode_prompt_alloc(e, prompt, use_chat_template, enable_thinking, &prompt_toks);
+    if (n_prompt <= 0) return -1;
+    int rc = jko_engine_generate_tokens_ex(e, session_id, prompt_toks, n_prompt, max_tokens, NULL, cb, cb_user, out_stats);
+    free(prompt_toks);
+    return rc;
 }
 
 // ============================================================================
@@ -4061,6 +4151,10 @@ static void *cbatch_worker(void *arg) {
         pthread_mutex_unlock(&e->cb_mu);
 
         pthread_mutex_lock(&e->mu);
+        const bool cb_saved_js    = e->js_active;
+        const bool cb_saved_stoch = e->stochastic_active;
+        e->js_active         = false;
+        e->stochastic_active = false;
 
         // Initialize newly admitted slots
         for (uint32_t i = 0; i < n_admit; i++) {
@@ -4714,57 +4808,52 @@ static void *cbatch_worker(void *arg) {
             }
         }
 
+        e->js_active         = cb_saved_js;
+        e->stochastic_active = cb_saved_stoch;
         pthread_mutex_unlock(&e->mu);
     }
     return NULL;
 }
 
-int jko_engine_submit_request(
-    jko_engine_t    *e,
-    const char      *session_id,
-    const char      *prompt,
-    int              max_tokens,
-    bool             use_chat_template,
-    bool             enable_thinking,
-    jko_token_cb_t   cb,
-    void            *cb_user,
-    jko_gen_stats_t *out_stats) {
+int jko_engine_submit_tokens_ex(
+    jko_engine_t         *e,
+    const char           *session_id,
+    const uint32_t       *in_prompt_toks,
+    int                   n_prompt,
+    int                   max_tokens,
+    const jko_req_opts_t *opts,
+    jko_token_cb_t        cb,
+    void                 *cb_user,
+    jko_gen_stats_t      *out_stats) {
 
-    if (!e || !prompt || max_tokens <= 0) return -1;
+    if (!e || !in_prompt_toks || n_prompt <= 0 || max_tokens <= 0) return -1;
     if (jko_engine_is_inkling2(e)) {
-        return jko_ink_submit_request(e, session_id, prompt, max_tokens, use_chat_template, enable_thinking, cb, cb_user, out_stats);
+        return jko_ink_submit_tokens_ex(e, session_id, in_prompt_toks, n_prompt, max_tokens, opts, cb, cb_user, out_stats);
     }
+    const bool has_schema = (opts && opts->json_schema && opts->json_schema[0]);
+    const bool has_vis    = (opts && opts->vis_embeds && opts->vis_n_tokens > 0);
     bool is_stoch = false;
-    if (e->cb_started) {
-        pthread_mutex_lock(&e->cb_mu);
-        is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
-        pthread_mutex_unlock(&e->cb_mu);
-    } else {
-        is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
+    if (opts && opts->sample_params) {
+        is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
+    } else if (!opts) {
+        if (e->cb_started) {
+            pthread_mutex_lock(&e->cb_mu);
+            is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
+            pthread_mutex_unlock(&e->cb_mu);
+        } else {
+            is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
+        }
     }
-    if (!e->cb_started || e->max_sessions <= 1 || is_stoch) {
-        return jko_engine_generate_session(e, session_id, prompt, max_tokens, use_chat_template, enable_thinking, cb, cb_user, out_stats);
-    }
-
-    size_t p_len = strlen(prompt);
-    size_t fmt_sz = p_len + 256;
-    char *formatted = malloc(fmt_sz);
-    uint32_t *prompt_toks = malloc((size_t)e->max_ctx * sizeof(uint32_t));
-    if (!formatted || !prompt_toks) { free(formatted); free(prompt_toks); return -1; }
-
-    if (use_chat_template) {
-        snprintf(formatted, fmt_sz,
-                 "<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n"
-                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s",
-                 enable_thinking ? "high" : "off", prompt,
-                 enable_thinking ? "<think>" : "<think></think>");
-    } else {
-        snprintf(formatted, fmt_sz, "%s", prompt);
+    if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch) {
+        return jko_engine_generate_tokens_ex(e, session_id, in_prompt_toks, n_prompt, max_tokens, opts, cb, cb_user, out_stats);
     }
 
-    int n_prompt = jko_tokenizer_encode(e->tok, formatted, prompt_toks, (int)e->max_ctx - 16);
-    free(formatted);
-    if (n_prompt <= 0) { free(prompt_toks); return -1; }
+    int max_p = (e->max_ctx > 16) ? (int)(e->max_ctx - 16) : 1;
+    if (n_prompt > max_p) n_prompt = max_p;
+
+    uint32_t *prompt_toks = malloc((size_t)n_prompt * sizeof(uint32_t));
+    if (!prompt_toks) return -1;
+    memcpy(prompt_toks, in_prompt_toks, (size_t)n_prompt * sizeof(uint32_t));
 
     jko_cb_req_t req;
     memset(&req, 0, sizeof(req));
@@ -4793,6 +4882,29 @@ int jko_engine_submit_request(
     pthread_mutex_destroy(&req.done_mu);
     free(prompt_toks);
     return req.out_ngen;
+}
+
+int jko_engine_submit_request(
+    jko_engine_t    *e,
+    const char      *session_id,
+    const char      *prompt,
+    int              max_tokens,
+    bool             use_chat_template,
+    bool             enable_thinking,
+    jko_token_cb_t   cb,
+    void            *cb_user,
+    jko_gen_stats_t *out_stats) {
+
+    if (!e || !prompt || max_tokens <= 0) return -1;
+    if (jko_engine_is_inkling2(e)) {
+        return jko_ink_submit_request(e, session_id, prompt, max_tokens, use_chat_template, enable_thinking, cb, cb_user, out_stats);
+    }
+    uint32_t *prompt_toks = NULL;
+    int n_prompt = q4_encode_prompt_alloc(e, prompt, use_chat_template, enable_thinking, &prompt_toks);
+    if (n_prompt <= 0) return -1;
+    int rc = jko_engine_submit_tokens_ex(e, session_id, prompt_toks, n_prompt, max_tokens, NULL, cb, cb_user, out_stats);
+    free(prompt_toks);
+    return rc;
 }
 
 typedef struct {

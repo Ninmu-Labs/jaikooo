@@ -2,6 +2,7 @@
 // Ninmu Labs (London, UK) — MIT License
 
 #include "../jaikooo.h"
+#include "../server/jko_auth.h"
 #include "ds41_engine.h"
 
 #include <arpa/inet.h>
@@ -349,14 +350,42 @@ static bool read_message_content_sbuf(const char *p, sbuf_t *out) {
 }
 
 // ============================================================================
-// DeepSeek-V4.1 Native Prompt & DSML Tool-Calling Formatter
-// Matches GGUF tokenizer.chat_template verbatim (including token 128825 ｜DSML｜)
+// DeepSeek-V4.1 Native Prompt & DSML Tool-Calling Formatter (Token-Level Safe)
+// Matches GGUF tokenizer.chat_template verbatim while encoding all untrusted text literally!
 // ============================================================================
 
-static void append_ds41_tools_block(sbuf_t *out, const char *tools_arr) {
+typedef struct {
+    uint32_t *toks;
+    int       len;
+    int       cap;
+} braid_tokvec_t;
+
+static void btv_push_tpl(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tpl) {
+    if (!tv || !tok || !tpl || !tpl[0] || tv->len >= tv->cap) return;
+    int n = jko_tokenizer_encode(tok, tpl, tv->toks + tv->len, tv->cap - tv->len);
+    if (n > 0) tv->len += n;
+}
+
+static void btv_push_lit(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *txt) {
+    if (!tv || !tok || !txt || !txt[0] || tv->len >= tv->cap) return;
+    int n = jko_tokenizer_encode_literal(tok, txt, tv->toks + tv->len, tv->cap - tv->len);
+    if (n > 0) tv->len += n;
+}
+
+static void btv_push_lit_n(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *txt, size_t len) {
+    if (!tv || !tok || !txt || len == 0 || tv->len >= tv->cap) return;
+    char *tmp = malloc(len + 1);
+    if (!tmp) return;
+    memcpy(tmp, txt, len);
+    tmp[len] = '\0';
+    btv_push_lit(tv, tok, tmp);
+    free(tmp);
+}
+
+static void append_ds41_tools_block_toks(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tools_arr) {
     const char *te = find_json_balanced(tools_arr, '[', ']');
     if (!te) return;
-    sbuf_appends(out,
+    btv_push_tpl(tv, tok,
         "\n\n## Tools\n\n"
         "You have access to a set of tools to help answer the user's question. "
         "You can invoke tools by writing a \"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\" block like the following:\n\n"
@@ -385,24 +414,24 @@ static void append_ds41_tools_block(sbuf_t *out, const char *tools_arr) {
             const char *schema_s = (fn && *fn == '{') ? fn : p;
             const char *schema_e = json_value_end(schema_s);
             if (schema_s && schema_e) {
-                if (n_tools > 0) sbuf_append(out, "\n", 1);
-                sbuf_append(out, schema_s, (size_t)(schema_e - schema_s));
+                if (n_tools > 0) btv_push_lit(tv, tok, "\n");
+                btv_push_lit_n(tv, tok, schema_s, (size_t)(schema_e - schema_s));
                 n_tools++;
             }
         }
         p = skip_ws(end);
         if (*p == ',') p = skip_ws(p + 1);
     }
-    sbuf_appends(out, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    btv_push_lit(tv, tok, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
 }
 
-// Serialize OpenAI assistant.tool_calls[] into DeepSeek-V4.1 native <｜DSML｜ calls> format
-static void append_ds41_assistant_tool_calls(sbuf_t *out, const char *tc_arr) {
+// Serialize OpenAI assistant.tool_calls[] into DeepSeek-V4.1 native <｜DSML｜ calls> tokens
+static void append_ds41_assistant_tool_calls_toks(braid_tokvec_t *tv, const jko_tokenizer_t *tok, const char *tc_arr) {
     if (!tc_arr || *tc_arr != '[') return;
     const char *p = skip_ws(tc_arr + 1);
     if (*p == ']') return;
 
-    sbuf_appends(out, "\n\n<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n");
+    btv_push_tpl(tv, tok, "\n\n<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n");
     while (*p && *p != ']') {
         const char *end = json_value_end(p);
         if (!end) break;
@@ -412,9 +441,10 @@ static void append_ds41_assistant_tool_calls(sbuf_t *out, const char *tc_arr) {
         if (name_v && *name_v == '"') {
             char fname[256] = {0};
             parse_json_str_buf(name_v, fname, sizeof(fname));
-            sbuf_appendf(out, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"%s\">\n", fname);
+            btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"");
+            btv_push_lit(tv, tok, fname);
+            btv_push_lit(tv, tok, "\">\n");
 
-            // Decode arguments JSON object (may be JSON-encoded string or inline object)
             sbuf_t args_obj = {0};
             const char *obj_p = NULL;
             if (args_v && *args_v == '"') {
@@ -438,16 +468,18 @@ static void append_ds41_assistant_tool_calls(sbuf_t *out, const char *tc_arr) {
                     if (*kp == '"') {
                         sbuf_t vbuf = {0};
                         parse_json_str_sbuf(kp, &vbuf);
-                        sbuf_appendf(out, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"%s\" string=\"true\">",
-                                     kbuf.data ? kbuf.data : "");
-                        if (vbuf.data && vbuf.len > 0) sbuf_append(out, vbuf.data, vbuf.len);
-                        sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
+                        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"");
+                        if (kbuf.data) btv_push_lit(tv, tok, kbuf.data);
+                        btv_push_lit(tv, tok, "\" string=\"true\">");
+                        if (vbuf.data && vbuf.len > 0) btv_push_lit_n(tv, tok, vbuf.data, vbuf.len);
+                        btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
                         sbuf_free(&vbuf);
                     } else {
-                        sbuf_appendf(out, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"%s\" string=\"false\">",
-                                     kbuf.data ? kbuf.data : "");
-                        sbuf_append(out, kp, (size_t)(vend - kp));
-                        sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
+                        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"");
+                        if (kbuf.data) btv_push_lit(tv, tok, kbuf.data);
+                        btv_push_lit(tv, tok, "\" string=\"false\">");
+                        btv_push_lit_n(tv, tok, kp, (size_t)(vend - kp));
+                        btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n");
                     }
                     sbuf_free(&kbuf);
                     kp = skip_ws(vend);
@@ -456,12 +488,12 @@ static void append_ds41_assistant_tool_calls(sbuf_t *out, const char *tc_arr) {
                 }
             }
             sbuf_free(&args_obj);
-            sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n");
+            btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n");
         }
         p = skip_ws(end);
         if (*p == ',') p = skip_ws(p + 1);
     }
-    sbuf_appends(out, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>");
+    btv_push_tpl(tv, tok, "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>");
 }
 
 typedef struct {
@@ -474,11 +506,13 @@ typedef struct {
     ds41_sampler_cfg_t samp;
 } braid_req_opts_t;
 
-static bool parse_openai_request(const char *raw_body, sbuf_t *prompt_out, braid_req_opts_t *opts) {
+static bool parse_openai_request_tokens(const jko_tokenizer_t *tok, const char *raw_body,
+                                        braid_tokvec_t *tv, braid_req_opts_t *opts) {
     const char *body = skip_ws(raw_body);
-    if (*body != '{') return false;
+    if (!tok || !tv || !tv->toks || tv->cap < 32 || *body != '{') return false;
     const char *body_end = json_value_end(body);
     if (!body_end) return false;
+    tv->len = 0;
 
     memset(opts, 0, sizeof(*opts));
     opts->max_tok      = 4096;
@@ -537,24 +571,22 @@ static bool parse_openai_request(const char *raw_body, sbuf_t *prompt_out, braid
         }
     }
 
-    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
 
     const char *arr = json_member(body, "messages");
     if (!arr || *arr != '[') {
-        // Fallback: /v1/completions "prompt" field
         const char *pr = json_member(body, "prompt");
         if (!pr || *pr != '"') return false;
         sbuf_t ptxt = {0};
         if (!parse_json_str_sbuf(pr, &ptxt)) { sbuf_free(&ptxt); return false; }
-        sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
-        if (ptxt.data) sbuf_append(prompt_out, ptxt.data, ptxt.len);
-        sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
-        sbuf_appends(prompt_out, opts->want_think ? "<think>" : "</think>");
+        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+        if (ptxt.data && ptxt.len > 0) btv_push_lit_n(tv, tok, ptxt.data, ptxt.len);
+        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+        btv_push_tpl(tv, tok, opts->want_think ? "<think>" : "</think>");
         sbuf_free(&ptxt);
-        return true;
+        return tv->len > 0;
     }
 
-    // Check if the first message is system/developer so tools & response_format attach cleanly to it
     const char *first_p = skip_ws(arr + 1);
     bool first_is_sys = false;
     if (*first_p == '{') {
@@ -565,16 +597,16 @@ static bool parse_openai_request(const char *raw_body, sbuf_t *prompt_out, braid
 
     bool injected_sys_extras = false;
     if (!first_is_sys && (opts->want_think || opts->has_tools || opts->json_mode)) {
-        sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
+        btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
         if (opts->want_think) {
-            sbuf_appends(prompt_out, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+            btv_push_lit(tv, tok, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
         }
-        if (opts->has_tools) append_ds41_tools_block(prompt_out, tools_arr);
+        if (opts->has_tools) append_ds41_tools_block_toks(tv, tok, tools_arr);
         if (rf_schema) {
-            sbuf_appends(prompt_out, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-            sbuf_append(prompt_out, rf_schema, rf_schema_len);
+            btv_push_lit(tv, tok, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+            btv_push_lit_n(tv, tok, rf_schema, rf_schema_len);
         } else if (opts->json_mode) {
-            sbuf_appends(prompt_out, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
+            btv_push_lit(tv, tok, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
         }
         injected_sys_extras = true;
     }
@@ -597,60 +629,60 @@ static bool parse_openai_request(const char *raw_body, sbuf_t *prompt_out, braid
 
             if (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0) {
                 in_user_block = false;
-                sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
+                btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "System\xEF\xBD\x9C>");
                 if (msg_idx == 0 && opts->want_think && !injected_sys_extras) {
-                    sbuf_appends(prompt_out, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+                    btv_push_lit(tv, tok, "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
                 }
-                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
+                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
                 if (!injected_sys_extras) {
-                    if (opts->has_tools) append_ds41_tools_block(prompt_out, tools_arr);
+                    if (opts->has_tools) append_ds41_tools_block_toks(tv, tok, tools_arr);
                     if (rf_schema) {
-                        sbuf_appends(prompt_out, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-                        sbuf_append(prompt_out, rf_schema, rf_schema_len);
+                        btv_push_lit(tv, tok, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                        btv_push_lit_n(tv, tok, rf_schema, rf_schema_len);
                     } else if (opts->json_mode) {
-                        sbuf_appends(prompt_out, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
+                        btv_push_lit(tv, tok, "\n\nRespond with ONLY a single valid JSON object (no markdown fences, no extra text).");
                     }
                     injected_sys_extras = true;
                 }
                 has_any = true;
             } else if (strcmp(role, "user") == 0) {
                 if (!in_user_block) {
-                    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+                    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
                     in_user_block = true;
                 } else {
-                    sbuf_appends(prompt_out, "\n\n");
+                    btv_push_lit(tv, tok, "\n\n");
                 }
-                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
+                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
                 has_any = true;
             } else if (strcmp(role, "tool") == 0) {
                 if (!in_user_block) {
-                    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+                    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
                     in_user_block = true;
                 } else {
-                    sbuf_appends(prompt_out, "\n\n");
+                    btv_push_lit(tv, tok, "\n\n");
                 }
-                sbuf_appends(prompt_out, "<tool_result>");
-                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
-                sbuf_appends(prompt_out, "</tool_result>");
+                btv_push_lit(tv, tok, "<tool_result>");
+                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
+                btv_push_lit(tv, tok, "</tool_result>");
                 has_any = true;
             } else if (strcmp(role, "assistant") == 0) {
                 in_user_block = false;
-                sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+                btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
                 if (opts->want_think) {
-                    sbuf_appends(prompt_out, "<think>");
+                    btv_push_tpl(tv, tok, "<think>");
                     if (rc_v && *rc_v == '"') {
                         sbuf_t rcb = {0};
                         parse_json_str_sbuf(rc_v, &rcb);
-                        if (rcb.data && rcb.len > 0) sbuf_append(prompt_out, rcb.data, rcb.len);
+                        if (rcb.data && rcb.len > 0) btv_push_lit_n(tv, tok, rcb.data, rcb.len);
                         sbuf_free(&rcb);
                     }
-                    sbuf_appends(prompt_out, "</think>");
+                    btv_push_tpl(tv, tok, "</think>");
                 } else {
-                    sbuf_appends(prompt_out, "</think>");
+                    btv_push_tpl(tv, tok, "</think>");
                 }
-                if (content.data && content.len > 0) sbuf_append(prompt_out, content.data, content.len);
-                if (calls && *calls == '[') append_ds41_assistant_tool_calls(prompt_out, calls);
-                sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+                if (content.data && content.len > 0) btv_push_lit_n(tv, tok, content.data, content.len);
+                if (calls && *calls == '[') append_ds41_assistant_tool_calls_toks(tv, tok, calls);
+                btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
                 has_any = true;
             }
             sbuf_free(&content);
@@ -661,9 +693,9 @@ static bool parse_openai_request(const char *raw_body, sbuf_t *prompt_out, braid
     }
 
     if (!has_any) return false;
-    sbuf_appends(prompt_out, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
-    sbuf_appends(prompt_out, opts->want_think ? "<think>" : "</think>");
-    return true;
+    btv_push_tpl(tv, tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+    btv_push_tpl(tv, tok, opts->want_think ? "<think>" : "</think>");
+    return tv->len > 0;
 }
 
 // ============================================================================
@@ -1337,17 +1369,21 @@ static void finish_serve_slot(serve_slot_t *sl, ds41_engine_t *eng, const char *
     sl->active = false;
 }
 
-int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions,
-                    const char *telemetry_log_path) {
+int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions,
+                       const char *telemetry_log_path, const char *auth_token_file) {
     if (max_sessions < 1U) max_sessions = 1U;
     if (max_sessions > DS41_MAX_SLOTS) max_sessions = DS41_MAX_SLOTS;
 
+    jko_auth_t auth;
+    if (jko_auth_load_file(&auth, auth_token_file) != 0) return 1;
+
+    g_braid_stop = 0;
     signal(SIGINT,  braid_sig_handler);
     signal(SIGTERM, braid_sig_handler);
     signal(SIGPIPE, SIG_IGN);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) { perror("socket"); return 1; }
+    if (sfd < 0) { perror("socket"); jko_auth_clear(&auth); return 1; }
     int one = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
@@ -1358,15 +1394,17 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         fprintf(stderr, "[jaikooo-braid/serve] bind(%s:%d) failed: %s\n", bind_host, port, strerror(errno));
         close(sfd);
+        jko_auth_clear(&auth);
         return 1;
     }
-    if (listen(sfd, 32) != 0) { perror("listen"); close(sfd); return 1; }
+    if (listen(sfd, 32) != 0) { perror("listen"); close(sfd); jko_auth_clear(&auth); return 1; }
 
     const char *mname = ds41_model_name(eng);
     printf("========================================================================\n");
     printf("  jaikooo-braid HTTP/SSE Server — http://%s:%d (Ninmu Labs)\n", bind_host, port);
-    printf("  Model    : %s (DSpark=%s | Ctx=%u | Slots=1..%u | Tools=DSML)\n",
-           mname, ds41_has_draft(eng) ? "active" : "off", ds41_max_ctx(eng), max_sessions);
+    printf("  Model    : %s (DSpark=%s | Ctx=%u | Slots=1..%u | Tools=DSML | Auth=%s)\n",
+           mname, ds41_has_draft(eng) ? "active" : "off", ds41_max_ctx(eng), max_sessions,
+           auth.enabled ? "bearer" : "off");
     printf("  Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/sessions/reset\n");
     if (telemetry_log_path && telemetry_log_path[0]) {
         printf("  Telemetry: %s\n", telemetry_log_path);
@@ -1376,7 +1414,7 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
 
     size_t rbuf_cap = 4 * 1024 * 1024;
     char *rbuf = malloc(rbuf_cap);
-    if (!rbuf) { close(sfd); return 1; }
+    if (!rbuf) { close(sfd); jko_auth_clear(&auth); return 1; }
     serve_slot_t slots[DS41_MAX_SLOTS];
     memset(slots, 0, sizeof(slots));
     for (uint32_t i = 0; i < DS41_MAX_SLOTS; i++) slots[i].cfd = -1;
@@ -1431,6 +1469,14 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
 
             char method[16] = {0}, path[256] = {0};
             sscanf(rbuf, "%15s %255s", method, path);
+
+            if (auth.enabled && !jko_auth_is_exempt_route(method, path)) {
+                if (!jko_auth_check_request(&auth, rbuf, total)) {
+                    jko_auth_send_401(cfd);
+                    close(cfd);
+                    continue;
+                }
+            }
 
             if (strcmp(method, "OPTIONS") == 0) {
                 send_http_response(cfd, 204, "No Content", "text/plain", "", 0);
@@ -1492,24 +1538,26 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
                     continue;
                 }
                 const char *body = hdr_end ? hdr_end + 4 : "";
-                sbuf_t prompt_sb = {0};
+                uint32_t mctx = ds41_max_ctx(eng);
+                int tok_cap = (mctx > 16U) ? (int)(mctx - 16U) : 4096;
+                braid_tokvec_t ptv = { .toks = malloc((size_t)tok_cap * sizeof(uint32_t)), .len = 0, .cap = tok_cap };
                 braid_req_opts_t opts;
-                if (!parse_openai_request(body, &prompt_sb, &opts) || !prompt_sb.data) {
-                    sbuf_free(&prompt_sb);
+                if (!ptv.toks || !parse_openai_request_tokens(ds41_tokenizer(eng), body, &ptv, &opts)) {
+                    free(ptv.toks);
                     send_http_json(cfd, 400, "Bad Request", "{\"error\":\"missing messages or prompt\"}");
                     close(cfd);
                     continue;
                 }
                 if (ds41_switch_slot(eng, (uint32_t)free_slot) != 0) {
-                    sbuf_free(&prompt_sb);
+                    free(ptv.toks);
                     send_http_json(cfd, 503, "Service Unavailable",
                                    "{\"error\":\"insufficient GPU/UMA memory to allocate concurrent KV slot\"}");
                     close(cfd);
                     continue;
                 }
-                ds41_session_t *sess = ds41_session_create(eng, (uint32_t)free_slot, prompt_sb.data,
-                                                           opts.max_tok, true, &opts.samp);
-                sbuf_free(&prompt_sb);
+                ds41_session_t *sess = ds41_session_create_tokens(eng, (uint32_t)free_slot, ptv.toks, ptv.len,
+                                                                  opts.max_tok, &opts.samp);
+                free(ptv.toks);
                 if (!sess) {
                     send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"session allocation failed\"}");
                     close(cfd);
@@ -1579,5 +1627,11 @@ int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_
     }
     free(rbuf);
     close(sfd);
+    jko_auth_clear(&auth);
     return 0;
+}
+
+int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions,
+                    const char *telemetry_log_path) {
+    return braid_cmd_serve_ex(eng, bind_host, port, max_sessions, telemetry_log_path, NULL);
 }

@@ -3,6 +3,7 @@
 
 #include "glimmer_engine.h"
 #include "../jaikooo.h"
+#include "../server/jko_auth.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +16,7 @@ static void print_usage(const char *argv0) {
         "  %s verify -m <model.gguf> [-p <prompt>] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
         "  %s run    -m <model.gguf> [--draft <dflash.gguf>] [-p <prompt>] [-n <toks>] [--df-block <2..16>] [--hot-vocab <n>] [--no-plu] [--no-df] [--chat] [--tp 2 ...]\n"
         "  %s suite  -m <model.gguf> [--draft <dflash.gguf>] [--df-block <2..16>] [--hot-vocab <n>] [--long] [--tp 2 ...]\n"
-        "  %s serve  -m <model.gguf> [--draft <dflash.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--sessions <1..4>] [--telemetry-jsonl <path>] [--tp 2 ...]\n"
+        "  %s serve  -m <model.gguf> [--draft <dflash.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--sessions <1..4>] [--telemetry-jsonl <path>] [--auth-token-file <path>] [--tp 2 ...]\n"
         "  %s worker -m <model.gguf> [--ctx <n>] [--sessions <1..4>] --tp 2 --rank 1 --peer <rank0-ip:port> [--tp-wire fp32|bf16|q8]\n",
         argv0, argv0, argv0, argv0, argv0);
 }
@@ -100,20 +101,25 @@ static int cmd_run(int argc, char **argv) {
     if (!e) return 1;
     if (tp_w == 2 && tp_r == 1) { int rc = glimmer_worker_loop(e); glimmer_close(e); return rc; }
 
-    char *fmt_buf = NULL;
-    const char *in_text = prompt;
-    if (chat) {
-        size_t fl = strlen(prompt) + 512;
-        fmt_buf = malloc(fl);
-        snprintf(fmt_buf, fl,
-                 "<|start|>system<|message|>You are a helpful coding assistant. Reasoning strength: 8.<|eot|>"
-                 "<|start|>user<|message|>%s<|eot|><|start|>assistant", prompt);
-        in_text = fmt_buf;
-    }
-
     uint32_t *toks = malloc(max_ctx * sizeof(uint32_t));
-    int n = glimmer_encode(e, in_text, true, toks, (int)max_ctx);
-    free(fmt_buf);
+    int n = 0;
+    if (chat) {
+        if (n < (int)max_ctx) toks[n++] = GLIM_BOS_TOK;
+        if (n < (int)max_ctx) toks[n++] = GLIM_START_TOK;
+        n += glimmer_encode_plain(e, "system", toks + n, (int)max_ctx - n);
+        if (n < (int)max_ctx) toks[n++] = GLIM_MSG_TOK;
+        n += glimmer_encode_plain(e, "You are a helpful coding assistant. Reasoning strength: 8.", toks + n, (int)max_ctx - n);
+        if (n < (int)max_ctx) toks[n++] = GLIM_EOT_TOK;
+        if (n < (int)max_ctx) toks[n++] = GLIM_START_TOK;
+        n += glimmer_encode_plain(e, "user", toks + n, (int)max_ctx - n);
+        if (n < (int)max_ctx) toks[n++] = GLIM_MSG_TOK;
+        n += glimmer_encode_plain(e, prompt, toks + n, (int)max_ctx - n);
+        if (n < (int)max_ctx) toks[n++] = GLIM_EOT_TOK;
+        if (n < (int)max_ctx) toks[n++] = GLIM_START_TOK;
+        n += glimmer_encode_plain(e, "assistant", toks + n, (int)max_ctx - n);
+    } else {
+        n = glimmer_encode(e, prompt, true, toks, (int)max_ctx);
+    }
 
     glimmer_sample_t sp = { .temperature = 0.0f, .seed = 42 };
     glimmer_stats_t st = {0};
@@ -259,7 +265,7 @@ static int cmd_worker(int argc, char **argv) {
 }
 
 static int cmd_serve(int argc, char **argv) {
-    const char *model = NULL, *draft = NULL, *host = "127.0.0.1", *tp_peer = NULL, *telem = NULL;
+    const char *model = NULL, *draft = NULL, *host = "127.0.0.1", *tp_peer = NULL, *telem = NULL, *auth_file = NULL;
     const char *mname = "Muse-Glimmer-1.5-30B";
     int port = 11438, df_block = 16, hot_vocab = GLIM_VOCAB, plu_max = 63;
     bool use_tree = true;
@@ -277,9 +283,18 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--plu-max") == 0 && i + 1 < argc) plu_max = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-tree") == 0) use_tree = false;
         else if ((strcmp(argv[i], "--telemetry-jsonl") == 0 || strcmp(argv[i], "--telemetry-log") == 0) && i + 1 < argc) telem = argv[++i];
+        else if (strcmp(argv[i], "--auth-token-file") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "--auth-token-file requires a path argument\n"); return 1; }
+            auth_file = argv[++i];
+        }
         else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "serve requires -m <model.gguf>\n"); return 1; }
+    if (auth_file) {
+        jko_auth_t precheck;
+        if (jko_auth_load_file(&precheck, auth_file) != 0) return 1;
+        jko_auth_clear(&precheck);
+    }
     glimmer_config_t cfg = {
         .max_ctx = max_ctx, .max_batch = 512, .max_sessions = max_sessions,
         .enable_dflash = (draft != NULL), .enable_plu = true, .enable_tree = use_tree,
@@ -288,7 +303,7 @@ static int cmd_serve(int argc, char **argv) {
     };
     glimmer_engine_t *e = glimmer_open(model, draft, &cfg);
     if (!e) return 1;
-    int rc = glimmer_run_server(e, host, port, mname, telem);
+    int rc = glimmer_run_server_ex(e, host, port, mname, telem, auth_file);
     glimmer_close(e);
     return rc;
 }

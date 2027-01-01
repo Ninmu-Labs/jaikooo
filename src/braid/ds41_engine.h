@@ -94,12 +94,17 @@ uint32_t     ds41_max_ctx(const ds41_engine_t *e);
 size_t       ds41_relieve_memory(ds41_engine_t *e);
 void         ds41_reset_all_slots(ds41_engine_t *e);
 
+struct jko_tokenizer;
+const struct jko_tokenizer *ds41_tokenizer(const ds41_engine_t *e);
+
 // Wave 12D: Multi-session C=1..4 zero-copy KV slot switching + quantum-steppable concurrent generation
 #define DS41_MAX_SLOTS 4U
 typedef struct ds41_session ds41_session_t;
 int             ds41_switch_slot(ds41_engine_t *e, uint32_t slot_id);
 ds41_session_t *ds41_session_create(ds41_engine_t *e, uint32_t slot_id, const char *prompt,
                                     uint32_t max_tokens, bool raw_prompt, const ds41_sampler_cfg_t *samp);
+ds41_session_t *ds41_session_create_tokens(ds41_engine_t *e, uint32_t slot_id, const uint32_t *prompt_ids,
+                                           int n_prompt, uint32_t max_tokens, const ds41_sampler_cfg_t *samp);
 int             ds41_session_step(ds41_engine_t *e, ds41_session_t *s, uint32_t quantum_toks,
                                   ds41_stream_cb_t cb, void *cb_ctx);
 bool            ds41_session_done(const ds41_session_t *s);

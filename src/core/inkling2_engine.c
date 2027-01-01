@@ -2173,6 +2173,16 @@ static uint32_t ink_pda_select_slot(jko_ink_t *e, uint32_t slot, uint32_t raw_pr
     return jko_js_select_tok_shared(e->tok, &e->js_pda, e->h_logits, e->v_unpad);
 }
 
+const jko_tokenizer_t *jko_ink_get_tokenizer(const jko_engine_t *eng) {
+    const jko_ink_t *e = (const jko_ink_t *)eng;
+    return e ? e->tok : NULL;
+}
+
+uint32_t jko_ink_max_ctx(const jko_engine_t *eng) {
+    const jko_ink_t *e = (const jko_ink_t *)eng;
+    return e ? e->max_ctx : 0;
+}
+
 int jko_ink_set_json_schema(jko_engine_t *eng, const char *schema_json) {
     jko_ink_t *e = (jko_ink_t *)eng;
     if (!e) return -1;
@@ -2251,39 +2261,53 @@ static __attribute__((noinline)) void ink_fill_stats(
 
 static bool ink_check_stop_tail(jko_ink_t *e, char *tail_buf, size_t *tail_len, const char *piece, int plen);
 
-int jko_ink_generate_session(
-    jko_engine_t *eng, const char *session_id, const char *prompt,
-    int max_tokens, bool use_chat_template, bool enable_thinking,
+__attribute__((noinline))
+int jko_ink_generate_tokens_ex(
+    jko_engine_t *eng, const char *session_id, const uint32_t *in_ptoks, int n_ptoks,
+    int max_tokens, const jko_req_opts_t *opts,
     jko_token_cb_t cb, void *cb_user, jko_gen_stats_t *out_stats) {
 
     jko_ink_t *e = (jko_ink_t *)eng;
-    pthread_mutex_lock(&e->mu);
-    uint64_t t_req0 = jko_now_ns();
+    if (!e || !in_ptoks || n_ptoks <= 0 || max_tokens <= 0) return -1;
 
-    ink_session_t *s = ink_acquire_session(e, session_id);
-
-    // Format prompt with Inkling 2 Mini native template when requested
-    size_t plen = strlen(prompt);
-    char *fmt_buf = NULL;
-    const char *text = prompt;
-    if (use_chat_template) {
-        size_t cap = plen + 512;
-        fmt_buf = malloc(cap);
-        if (!fmt_buf) { pthread_mutex_unlock(&e->mu); return -1; }
-        snprintf(fmt_buf, cap,
-                 "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>"
-                 "<|message_user|><|content_text|>%s<|end_message|>"
-                 "<|message_model|>%s",
-                 enable_thinking ? "1" : "0", prompt,
-                 enable_thinking ? "<|content_thinking|>" : "<|content_text|>");
-        text = fmt_buf;
+    // Compile per-request JSON schema off-lock on the heap
+    jko_js_schema_t *req_schema = NULL;
+    if (opts && opts->json_schema && opts->json_schema[0]) {
+        req_schema = malloc(sizeof(*req_schema));
+        if (!req_schema) return -1;
+        if (jko_js_compile_shared(req_schema, opts->json_schema) != 0) {
+            free(req_schema);
+            req_schema = NULL;
+        }
     }
 
-    uint32_t *ptoks = malloc((size_t)e->max_ctx * sizeof(uint32_t));
-    if (!ptoks) { free(fmt_buf); pthread_mutex_unlock(&e->mu); return -1; }
-    int n_ptoks = jko_tokenizer_encode(e->tok, text, ptoks, (int)(e->max_ctx - 1));
-    free(fmt_buf);
-    if (n_ptoks <= 0) { free(ptoks); pthread_mutex_unlock(&e->mu); return -1; }
+    int max_p = (e->max_ctx > 1) ? (int)(e->max_ctx - 1) : 1;
+    if (n_ptoks > max_p) n_ptoks = max_p;
+
+    uint32_t *ptoks = malloc((size_t)n_ptoks * sizeof(uint32_t));
+    if (!ptoks) { free(req_schema); return -1; }
+    memcpy(ptoks, in_ptoks, (size_t)n_ptoks * sizeof(uint32_t));
+
+    pthread_mutex_lock(&e->mu);
+    const bool                prev_js_active = e->js_active;
+    const jko_sample_params_t prev_sp        = e->sp;
+
+    if (opts) {
+        if (req_schema) {
+            jko_js_reset_shared(&e->js_pda, req_schema);
+            e->js_active = true;
+        } else {
+            e->js_active = false;
+        }
+        if (opts->sample_params) {
+            e->sp = *opts->sample_params;
+        }
+    }
+
+    uint64_t t_req0 = jko_now_ns();
+    int ret_val = -1;
+
+    ink_session_t *s = ink_acquire_session(e, session_id);
 
     // Exact multi-turn prefix reuse + Shared-Prefix CoW Checkpoint recovery!
     uint32_t common = 0;
@@ -2339,7 +2363,7 @@ int jko_ink_generate_session(
             (ckpt_target > 0 && chunk_end + 1025u >= ckpt_target && cur_pos < ckpt_target));
         uint64_t gns = 0;
         if (ink_forward_chunk(e, s, ptoks + cur_pos, cur_pos, chunk, is_last ? 1u : 0u, is_last && greedy, need_ds, &gns) != 0) {
-            free(ptoks); pthread_mutex_unlock(&e->mu); return -1;
+            goto unlock_cleanup;
         }
         memcpy(s->tok_hist + cur_pos, ptoks + cur_pos, (size_t)chunk * sizeof(uint32_t));
         cur_pos += chunk;
@@ -2351,12 +2375,13 @@ int jko_ink_generate_session(
         }
     }
     free(ptoks);
+    ptoks = NULL;
 
     uint64_t t_pre1 = jko_now_ns();
     double prefill_ms = (double)(t_pre1 - t_pre0) / 1e6;
 
     // Sample first generated token (with optional strict JSON Schema PDA!)
-    if (e->js_active) jko_js_reset_shared(&e->js_pda, &e->js_schema);
+    if (e->js_active && !req_schema) jko_js_reset_shared(&e->js_pda, &e->js_schema);
     uint32_t next_tok = 0;
     if (greedy) {
         next_tok = e->d_argmax_id[0];
@@ -2523,9 +2548,47 @@ int jko_ink_generate_session(
                    gpu_ns_dec, spec_steps, spec_acc, ds_draft_ns, (e->ds_active && greedy));
     st.context_exhausted = s->pos >= e->max_ctx - ((e->ds_active && greedy) ? 10u : 1u);
     if (out_stats) *out_stats = st;
+    ret_val = generated;
 
+unlock_cleanup:
+    if (opts) {
+        e->js_active = prev_js_active;
+        if (prev_js_active) jko_js_reset_shared(&e->js_pda, &e->js_schema);
+        e->sp        = prev_sp;
+    }
     pthread_mutex_unlock(&e->mu);
-    return generated;
+    free(ptoks);
+    free(req_schema);
+    return ret_val;
+}
+
+__attribute__((noinline))
+static int ink_encode_prompt_alloc(const jko_ink_t *e, const char *prompt, bool use_chat_template,
+                                   bool enable_thinking, uint32_t **out_toks) {
+    int max_p = (e->max_ctx > 1) ? (int)(e->max_ctx - 1) : 1;
+    uint32_t *pt = malloc((size_t)e->max_ctx * sizeof(uint32_t));
+    if (!pt) return -1;
+    int n = use_chat_template
+        ? jko_tokenizer_encode_chat_prompt(e->tok, true, enable_thinking, prompt, pt, max_p)
+        : jko_tokenizer_encode(e->tok, prompt, pt, max_p);
+    if (n <= 0) { free(pt); return -1; }
+    *out_toks = pt;
+    return n;
+}
+
+int jko_ink_generate_session(
+    jko_engine_t *eng, const char *session_id, const char *prompt,
+    int max_tokens, bool use_chat_template, bool enable_thinking,
+    jko_token_cb_t cb, void *cb_user, jko_gen_stats_t *out_stats) {
+
+    jko_ink_t *e = (jko_ink_t *)eng;
+    if (!e || !prompt || max_tokens <= 0) return -1;
+    uint32_t *ptoks = NULL;
+    int n_ptoks = ink_encode_prompt_alloc(e, prompt, use_chat_template, enable_thinking, &ptoks);
+    if (n_ptoks <= 0) return -1;
+    int rc = jko_ink_generate_tokens_ex(eng, session_id, ptoks, n_ptoks, max_tokens, NULL, cb, cb_user, out_stats);
+    free(ptoks);
+    return rc;
 }
 
 static bool ink_check_stop_tail(jko_ink_t *e, char *tail_buf, size_t *tail_len, const char *piece, int plen) {
@@ -2775,6 +2838,8 @@ static void *ink_cbatch_worker(void *arg) {
         pthread_mutex_unlock(&e->cb_mu);
 
         pthread_mutex_lock(&e->mu);
+        const bool cb_saved_js = e->js_active;
+        e->js_active = false;
         bool greedy = (e->sp.temperature <= 0.0f && e->sp.repeat_penalty <= 1.0f);
 
         // 2. Priority Prefill: pick ONE prefilling slot (preferring one already started so its CoW checkpoint finishes FIRST!)
@@ -2879,6 +2944,7 @@ static void *ink_cbatch_worker(void *arg) {
                     }
                 }
             }
+            e->js_active = cb_saved_js;
             pthread_mutex_unlock(&e->mu);
             continue;
         }
@@ -3109,43 +3175,37 @@ static void *ink_cbatch_worker(void *arg) {
                 }
             }
         }
+        e->js_active = cb_saved_js;
         pthread_mutex_unlock(&e->mu);
     }
     return NULL;
 }
 
-int jko_ink_submit_request(
-    jko_engine_t *eng, const char *session_id, const char *prompt,
-    int max_tokens, bool use_chat_template, bool enable_thinking,
+int jko_ink_submit_tokens_ex(
+    jko_engine_t *eng, const char *session_id, const uint32_t *in_ptoks, int n_ptoks,
+    int max_tokens, const jko_req_opts_t *opts,
     jko_token_cb_t cb, void *cb_user, jko_gen_stats_t *out_stats) {
 
     jko_ink_t *e = (jko_ink_t *)eng;
-    if (!e || !prompt || max_tokens <= 0) return -1;
-    if (!e->cb_started || e->max_sessions <= 1) {
-        return jko_ink_generate_session(eng, session_id, prompt, max_tokens, use_chat_template, enable_thinking, cb, cb_user, out_stats);
+    if (!e || !in_ptoks || n_ptoks <= 0 || max_tokens <= 0) return -1;
+
+    const bool has_schema = (opts && opts->json_schema && opts->json_schema[0]);
+    const bool has_vis    = (opts && opts->vis_embeds && opts->vis_n_tokens > 0);
+    bool is_stoch = false;
+    if (opts && opts->sample_params) {
+        is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
+    }
+    if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch) {
+        return jko_ink_generate_tokens_ex(eng, session_id, in_ptoks, n_ptoks, max_tokens, opts, cb, cb_user, out_stats);
     }
 
+    int max_p = (e->max_ctx > 1) ? (int)(e->max_ctx - 1) : 1;
+    if (n_ptoks > max_p) n_ptoks = max_p;
+
     uint64_t t_sub0 = jko_now_ns();
-    size_t plen = strlen(prompt);
-    char *fmt_buf = NULL;
-    const char *text = prompt;
-    if (use_chat_template) {
-        size_t cap = plen + 512;
-        fmt_buf = malloc(cap);
-        if (!fmt_buf) return -1;
-        snprintf(fmt_buf, cap,
-                 "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>"
-                 "<|message_user|><|content_text|>%s<|end_message|>"
-                 "<|message_model|>%s",
-                 enable_thinking ? "1" : "0", prompt,
-                 enable_thinking ? "<|content_thinking|>" : "<|content_text|>");
-        text = fmt_buf;
-    }
-    uint32_t *ptoks = malloc((size_t)e->max_ctx * sizeof(uint32_t));
-    if (!ptoks) { free(fmt_buf); return -1; }
-    int n_ptoks = jko_tokenizer_encode(e->tok, text, ptoks, (int)(e->max_ctx - 1));
-    free(fmt_buf);
-    if (n_ptoks <= 0) { free(ptoks); return -1; }
+    uint32_t *ptoks = malloc((size_t)n_ptoks * sizeof(uint32_t));
+    if (!ptoks) return -1;
+    memcpy(ptoks, in_ptoks, (size_t)n_ptoks * sizeof(uint32_t));
 
     ink_cb_req_t req;
     memset(&req, 0, sizeof(req));
@@ -3173,4 +3233,19 @@ int jko_ink_submit_request(
     pthread_mutex_destroy(&req.done_mu);
     pthread_cond_destroy(&req.done_cv);
     return req.result;
+}
+
+int jko_ink_submit_request(
+    jko_engine_t *eng, const char *session_id, const char *prompt,
+    int max_tokens, bool use_chat_template, bool enable_thinking,
+    jko_token_cb_t cb, void *cb_user, jko_gen_stats_t *out_stats) {
+
+    jko_ink_t *e = (jko_ink_t *)eng;
+    if (!e || !prompt || max_tokens <= 0) return -1;
+    uint32_t *ptoks = NULL;
+    int n_ptoks = ink_encode_prompt_alloc(e, prompt, use_chat_template, enable_thinking, &ptoks);
+    if (n_ptoks <= 0) return -1;
+    int rc = jko_ink_submit_tokens_ex(eng, session_id, ptoks, n_ptoks, max_tokens, NULL, cb, cb_user, out_stats);
+    free(ptoks);
+    return rc;
 }

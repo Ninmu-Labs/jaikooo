@@ -6,6 +6,7 @@
 
 #include "glimmer_engine.h"
 #include "../jaikooo.h"
+#include "../server/jko_auth.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -162,7 +163,7 @@ static void tv_push(tokvec_t *tv, uint32_t id) {
 static void tv_push_plain(tokvec_t *tv, const glimmer_engine_t *e, const char *txt) {
     if (!txt || !*txt || tv->len >= tv->cap) return;
     int rem = (int)(tv->cap - tv->len);
-    int n = glimmer_encode(e, txt, false, tv->toks + tv->len, rem);
+    int n = glimmer_encode_plain(e, txt, tv->toks + tv->len, rem);
     if (n > 0) tv->len += (uint32_t)n;
 }
 
@@ -414,6 +415,7 @@ typedef struct {
     glimmer_stats_t   last_st;
     uint64_t          tot_prompt_toks;
     uint64_t          tot_cached_toks;
+    jko_auth_t        auth;
 } glim_srv_t;
 
 static void cache_clear(glim_srv_t *srv) {
@@ -1372,6 +1374,15 @@ static void *handle_conn(void *arg) {
     char method[16] = {0}, path[256] = {0};
     sscanf(buf, "%15s %255s", method, path);
 
+    if (srv->auth.enabled && !jko_auth_is_exempt_route(method, path)) {
+        if (!jko_auth_check_request(&srv->auth, buf, req_len)) {
+            jko_auth_send_401(fd);
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+    }
+
     if (strcmp(method, "OPTIONS") == 0) {
         const char *r = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send_all(fd, r, strlen(r));
@@ -1668,8 +1679,18 @@ static void *handle_conn(void *arg) {
     return NULL;
 }
 
-int glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
-                       const char *model_name, const char *telemetry_jsonl) {
+int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
+                          const char *model_name, const char *telemetry_jsonl,
+                          const char *auth_token_file) {
+    g_glim_stop = 0;
+    glim_srv_t srv = {
+        .e = e,
+        .model_name = (model_name && *model_name) ? model_name : "Muse-Glimmer-1.5-30B",
+        .req_seq = 0,
+        .telem_path = telemetry_jsonl
+    };
+    if (jko_auth_load_file(&srv.auth, auth_token_file) != 0) return 1;
+
     struct sigaction sa = {0};
     sa.sa_handler = glim_on_sig;
     sigemptyset(&sa.sa_mask);
@@ -1679,24 +1700,21 @@ int glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
     signal(SIGPIPE, SIG_IGN);
 
     int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv_fd < 0) { perror("socket"); return 1; }
+    if (srv_fd < 0) { perror("socket"); jko_auth_clear(&srv.auth); return 1; }
     int one = 1;
     setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
     inet_pton(AF_INET, host, &addr.sin_addr);
-    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); close(srv_fd); return 1; }
+    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind"); close(srv_fd); jko_auth_clear(&srv.auth); return 1;
+    }
     listen(srv_fd, 64);
     g_glim_srv_fd = srv_fd;
 
-    glim_srv_t srv = {
-        .e = e,
-        .model_name = (model_name && *model_name) ? model_name : "Muse-Glimmer-1.5-30B",
-        .req_seq = 0,
-        .telem_path = telemetry_jsonl
-    };
     pthread_mutex_init(&srv.eng_mu, NULL);
-    fprintf(stderr, "[jaikooo-glimmer] Serving OpenAI ATEM API on http://%s:%d (model=%s, ctx=%u, sessions=%u, dflash=%s, prefix-cache=ON)\n",
-            host, port, srv.model_name, glimmer_max_ctx(e), glimmer_max_sessions(e), glimmer_has_dflash(e) ? "ON" : "OFF");
+    fprintf(stderr, "[jaikooo-glimmer] Serving OpenAI ATEM API on http://%s:%d (model=%s, ctx=%u, sessions=%u, dflash=%s, prefix-cache=ON, auth=%s)\n",
+            host, port, srv.model_name, glimmer_max_ctx(e), glimmer_max_sessions(e),
+            glimmer_has_dflash(e) ? "ON" : "OFF", srv.auth.enabled ? "bearer" : "off");
 
     while (!g_glim_stop) {
         int fd = accept(srv_fd, NULL, NULL);
@@ -1725,5 +1743,11 @@ int glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
     cache_clear(&srv);
     pthread_mutex_unlock(&srv.eng_mu);
     pthread_mutex_destroy(&srv.eng_mu);
+    jko_auth_clear(&srv.auth);
     return 0;
+}
+
+int glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
+                       const char *model_name, const char *telemetry_jsonl) {
+    return glimmer_run_server_ex(e, host, port, model_name, telemetry_jsonl, NULL);
 }

@@ -12,7 +12,7 @@ Checks:
   3. AMDGCN ISA static audit: proves ZERO GPU scratch spills (private_segment_fixed_size == 0)
      across EVERY compiled kernel in build/*.s.
   4. Public C ABI contract check on build/libjaikooo.so (only jko_* exported, ABI v1, live ctypes call).
-  5. Binary size budget guard (jaikooo <= 360 KB, libjaikooo.so <= 295 KB for dual Qwen4 + Inkling 2 Mini engines).
+  5. Binary size budget guard (jaikooo <= 372 KB, libjaikooo.so <= 295 KB for dual Qwen4 + Inkling 2 Mini engines + HTTP auth/security).
 """
 from __future__ import annotations
 
@@ -201,8 +201,8 @@ def check_abi_and_size_budget() -> None:
 
     bin_kb = bin_path.stat().st_size / 1024.0
     lib_kb = lib_path.stat().st_size / 1024.0
-    # Dual-architecture budget (Qwen4-35B-A3B + Inkling 2 Mini + DFlash2 + DSpark + Vision + 132 gfx1151 kernels)
-    assert bin_kb <= 360.0, f"Binary size budget exceeded: {bin_kb:.1f} KB > 360 KB"
+    # Dual-architecture budget (Qwen4-35B-A3B + Inkling 2 Mini + DFlash2 + DSpark + Vision + 132 gfx1151 kernels + HTTP auth/security)
+    assert bin_kb <= 372.0, f"Binary size budget exceeded: {bin_kb:.1f} KB > 372 KB"
     assert lib_kb <= 295.0, f"Shared library size budget exceeded: {lib_kb:.1f} KB > 295 KB"
 
     nm = subprocess.check_output(["nm", "-D", "--defined-only", str(lib_path)], text=True)

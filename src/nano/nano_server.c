@@ -5,6 +5,7 @@
 
 #include "nano_engine.h"
 #include "../jaikooo.h"
+#include "../server/jko_auth.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -276,6 +277,7 @@ typedef struct {
     nano_stats_t    last_st;
     uint64_t        tot_prompt_toks;
     uint64_t        tot_cached_toks;
+    jko_auth_t      auth;
 } nano_srv_t;
 
 static void tc_cache_clear(nano_srv_t *srv) {
@@ -942,6 +944,15 @@ static void *handle_conn(void *arg) {
     char method[16] = {0}, path[256] = {0};
     sscanf(buf, "%15s %255s", method, path);
 
+    if (srv->auth.enabled && !jko_auth_is_exempt_route(method, path)) {
+        if (!jko_auth_check_request(&srv->auth, buf, req_len)) {
+            jko_auth_send_401(fd);
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+    }
+
     if (strcmp(method, "OPTIONS") == 0) {
         const char *r = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send_all(fd, r, strlen(r));
@@ -1221,7 +1232,12 @@ static void *handle_conn(void *arg) {
     return NULL;
 }
 
-int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl) {
+int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
+                         const char *telemetry_jsonl, const char *auth_token_file) {
+    g_nano_stop = 0;
+    nano_srv_t srv = { .e = e, .req_seq = 0, .telem_path = telemetry_jsonl };
+    if (jko_auth_load_file(&srv.auth, auth_token_file) != 0) return 1;
+
     struct sigaction sa = {0};
     sa.sa_handler = nano_on_sig;
     sigemptyset(&sa.sa_mask);
@@ -1231,19 +1247,20 @@ int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const 
     signal(SIGPIPE, SIG_IGN);
 
     int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv_fd < 0) { perror("socket"); return 1; }
+    if (srv_fd < 0) { perror("socket"); jko_auth_clear(&srv.auth); return 1; }
     int one = 1;
     setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
     inet_pton(AF_INET, bind_addr, &addr.sin_addr);
-    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); close(srv_fd); return 1; }
+    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind"); close(srv_fd); jko_auth_clear(&srv.auth); return 1;
+    }
     listen(srv_fd, 64);
     g_nano_srv_fd = srv_fd;
 
-    nano_srv_t srv = { .e = e, .req_seq = 0, .telem_path = telemetry_jsonl };
     pthread_mutex_init(&srv.eng_mu, NULL);
-    fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d (model=%s, ctx=%u, prefix-cache=ON)\n",
-            bind_addr, port, nano_model_name(e), nano_max_ctx(e));
+    fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d (model=%s, ctx=%u, prefix-cache=ON, auth=%s)\n",
+            bind_addr, port, nano_model_name(e), nano_max_ctx(e), srv.auth.enabled ? "bearer" : "off");
 
     while (!g_nano_stop) {
         int fd = accept(srv_fd, NULL, NULL);
@@ -1272,9 +1289,14 @@ int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const 
     tc_cache_clear(&srv);
     pthread_mutex_unlock(&srv.eng_mu);
     pthread_mutex_destroy(&srv.eng_mu);
+    jko_auth_clear(&srv.auth);
     return 0;
 }
 
+int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl) {
+    return nano_serve_http_auth(e, bind_addr, port, telemetry_jsonl, NULL);
+}
+
 int nano_serve_http(nano_engine_t *e, const char *bind_addr, int port) {
-    return nano_serve_http_ex(e, bind_addr, port, NULL);
+    return nano_serve_http_auth(e, bind_addr, port, NULL, NULL);
 }

@@ -43,6 +43,17 @@ jobs:
             tests/formal/verify_cbatch_bfs.c -o /tmp/verify_cbatch_bfs
           /tmp/verify_cbatch_bfs
 
+      - name: Run HTTP Security & Concurrency Regression Suite (ASan + UBSan + TSan)
+        run: |
+          gcc-14 -std=c23 -D_GNU_SOURCE -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Isrc \
+            tests/formal/verify_security_http.c src/server/http_server.c src/core/tokenizer.c src/core/gguf.c \
+            -o /tmp/verify_security_http_asan -pthread
+          /tmp/verify_security_http_asan
+          gcc-14 -std=c23 -D_GNU_SOURCE -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Isrc \
+            tests/formal/verify_security_http.c src/server/http_server.c src/core/tokenizer.c src/core/gguf.c \
+            -o /tmp/verify_security_http_tsan -pthread
+          /tmp/verify_security_http_tsan
+
       - name: Repository Hygiene Audit (No Local Home Paths or Private Keys)
         run: |
           python3 -c '

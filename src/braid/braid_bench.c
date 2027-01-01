@@ -2,6 +2,7 @@
 // Ninmu Labs (London, UK) — MIT License
 
 #include "../jaikooo.h"
+#include "../server/jko_auth.h"
 #include "ds41_engine.h"
 #include "braid_format.h"
 #include "braid_pool.h"
@@ -561,6 +562,8 @@ static int cmd_info(const char *path) {
 extern int braid_cmd_chat(ds41_engine_t *eng, uint32_t max_tok);
 extern int braid_cmd_serve(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions,
                            const char *telemetry_log_path);
+extern int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint32_t max_sessions,
+                              const char *telemetry_log_path, const char *auth_token_file);
 
 static void parse_ds41_flags(int argc, char **argv, int start, ds41_config_t *cfg,
                              const char **prompt, uint32_t *max_tok, bool *raw_prompt,
@@ -703,21 +706,36 @@ static int cmd_chat(int argc, char **argv) {
 
 static int cmd_serve(int argc, char **argv) {
     if (argc < 3 || strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0) {
-        fprintf(stderr, "Usage: jaikooo-braid serve <model_dir_or_shard0> [--bind 127.0.0.1] [--port 11434] [--sessions 1..4] [--vram-gib N] [--uma-gib auto|max|N] [--draft dspark.gguf] [--ctx N] [--telemetry-log path] [--tp 2 --rank 0|1 --listen|--peer host:port]\n");
+        fprintf(stderr, "Usage: jaikooo-braid serve <model_dir_or_shard0> [--bind 127.0.0.1] [--port 11434] [--sessions 1..4] [--vram-gib N] [--uma-gib auto|max|N] [--draft dspark.gguf] [--ctx N] [--telemetry-log path] [--auth-token-file path] [--tp 2 --rank 0|1 --listen|--peer host:port]\n");
         return (argc >= 3) ? 0 : 1;
     }
     setvbuf(stdout, NULL, _IOLBF, 0); // keep load and memory messages visible in the journal
     const char *bind_host = "127.0.0.1";
     const char *telemetry_log = NULL;
+    const char *auth_token_file = NULL;
     int port = 11434;
     uint32_t max_sessions = DS41_MAX_SLOTS;
     ds41_config_t cfg = default_ds41_cfg();
     parse_ds41_flags(argc, argv, 3, &cfg, NULL, NULL, NULL, &bind_host, &port, &max_sessions, &telemetry_log);
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--auth-token-file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[jaikooo-braid] --auth-token-file requires a path argument\n");
+                return 1;
+            }
+            auth_token_file = argv[++i];
+        }
+    }
+    if (auth_token_file) {
+        jko_auth_t precheck;
+        if (jko_auth_load_file(&precheck, auth_token_file) != 0) return 1;
+        jko_auth_clear(&precheck);
+    }
     ds41_engine_t *eng = ds41_load(argv[2], &cfg);
     if (!eng) return 1;
     int rc = (cfg.tp_size == 2U && cfg.tp_rank == 1U)
            ? ds41_tp_worker_loop(eng)
-           : braid_cmd_serve(eng, bind_host, port, max_sessions, telemetry_log);
+           : braid_cmd_serve_ex(eng, bind_host, port, max_sessions, telemetry_log, auth_token_file);
     ds41_free(eng);
     return rc;
 }
