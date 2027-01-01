@@ -1990,11 +1990,10 @@ uint32_t jko_engine_max_ctx(const jko_engine_t *e) {
 void jko_engine_set_sample_params(jko_engine_t *e, const jko_sample_params_t *sp) {
     if (!e) return;
     if (jko_engine_is_inkling2(e)) { jko_ink_set_sample_params(e, sp); return; }
-    pthread_mutex_t *lk = e->cb_started ? &e->cb_gate.mu : &e->mu;
-    pthread_mutex_lock(lk);
+    pthread_mutex_lock(&e->mu);
     if (sp) e->sample_cfg = *sp;
     else    memset(&e->sample_cfg, 0, sizeof(e->sample_cfg));
-    pthread_mutex_unlock(lk);
+    pthread_mutex_unlock(&e->mu);
 }
 
 int jko_engine_set_json_schema(jko_engine_t *e, const char *schema_json) {
@@ -2118,6 +2117,7 @@ void jko_engine_reset(jko_engine_t *e) {
 void jko_engine_reset_session(jko_engine_t *e, const char *session_id) {
     if (!e) return;
     if (jko_engine_is_inkling2(e)) { jko_ink_reset_session(e, session_id); return; }
+    if (e->cb_started) jko_cb_gate_sync_enter(&e->cb_gate);
     pthread_mutex_lock(&e->mu);
     if (!session_id || !session_id[0] || strcmp(session_id, "*") == 0) {
         for (uint32_t k = 0; k < e->max_sessions; k++) {
@@ -2148,6 +2148,7 @@ void jko_engine_reset_session(jko_engine_t *e, const char *session_id) {
     }
     e->last_stats.kv_pages_used = e->kv_pool.num_pages - e->kv_pool.free_top;
     pthread_mutex_unlock(&e->mu);
+    if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
 }
 
 int jko_engine_sessions_json(jko_engine_t *e, char *out, size_t out_sz) {
@@ -2844,8 +2845,11 @@ void jko_engine_close(jko_engine_t *e) {
 void jko_engine_get_stats(const jko_engine_t *e, jko_gen_stats_t *out) {
     if (!e || !out) return;
     if (jko_engine_is_inkling2(e)) { jko_ink_get_stats(e, out); return; }
-    *out = e->last_stats;
-    out->kv_pages_used = e->kv_pool.num_pages - e->kv_pool.free_top;
+    jko_engine_t *me = (jko_engine_t *)e;
+    pthread_mutex_lock(&me->mu);
+    *out = me->last_stats;
+    out->kv_pages_used = me->kv_pool.num_pages - me->kv_pool.free_top;
+    pthread_mutex_unlock(&me->mu);
 }
 
 static uint32_t engine_verify_schema_slot(jko_engine_t *e, uint32_t slot, uint32_t raw_pred) {
@@ -3334,8 +3338,9 @@ int jko_engine_generate_tokens_ex(
 
     // Compile any per-request JSON schema off-lock on the heap (jko_js_schema_t is ~200 KiB)
     jko_js_schema_t *req_schema = NULL;
-    if (jko_req_scope_compile_schema(opts, jko_js_compile_shared, &req_schema) != 0) {
-        return -1;
+    int sc_rc = jko_req_scope_compile_schema(opts, jko_js_compile_shared, &req_schema);
+    if (sc_rc != 0) {
+        return sc_rc;
     }
 
     int max_p = (e->max_ctx > 16) ? (int)(e->max_ctx - 16) : 1;
@@ -3355,6 +3360,17 @@ int jko_engine_generate_tokens_ex(
     jko_req_scope_enter(&req_scope, opts, req_schema, jko_js_reset_shared,
                         &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
                         &e->rng_state, &e->pending_img_embeds, &e->pending_img_tokens, &e->pending_img_base_pos);
+
+    if (e->pending_img_tokens > 0 && n_prompt + (int)e->pending_img_tokens + 16 >= (int)e->max_ctx) {
+        jko_req_scope_leave(&req_scope, jko_js_reset_shared, &e->js_schema,
+                            &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
+                            &e->rng_state, &e->pending_img_embeds, &e->pending_img_tokens, &e->pending_img_base_pos);
+        pthread_mutex_unlock(&e->mu);
+        if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
+        free(prompt_toks);
+        free(req_schema);
+        return -1;
+    }
 
     engine_select_session(e, session_id);
     if (e->dflash) jko_dflash2_reset_timing(e->dflash);
@@ -3377,7 +3393,7 @@ int jko_engine_generate_tokens_ex(
         jko_engine_reset(e);
     }
 
-    if (e->pending_img_tokens > 0 && n_prompt + (int)e->pending_img_tokens + 16 < (int)e->max_ctx) {
+    if (e->pending_img_tokens > 0) {
         // Inject soft vision token placeholders right after the first user header (at pos 10 or 0)
         int ins = (n_prompt > 8) ? 8 : 0;
         memmove(prompt_toks + ins + e->pending_img_tokens, prompt_toks + ins,
@@ -4821,13 +4837,9 @@ int jko_engine_submit_tokens_ex(
     if (opts && opts->sample_params) {
         is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
     } else if (!opts) {
-        if (e->cb_started) {
-            pthread_mutex_lock(&e->cb_gate.mu);
-            is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
-            pthread_mutex_unlock(&e->cb_gate.mu);
-        } else {
-            is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
-        }
+        pthread_mutex_lock(&e->mu);
+        is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
+        pthread_mutex_unlock(&e->mu);
     }
     if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch) {
         return jko_engine_generate_tokens_ex(e, session_id, in_prompt_toks, n_prompt, max_tokens, opts, cb, cb_user, out_stats);

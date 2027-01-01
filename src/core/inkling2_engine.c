@@ -1607,20 +1607,18 @@ jko_engine_t *jko_ink_open_ex(
     if (!e) return NULL;
     e->arch_kind = JKO_ARCH_INKLING2;
     pthread_mutex_init(&e->mu, NULL);
+    jko_cb_gate_init(&e->cb_gate);
     e->sp = (jko_sample_params_t){ .temperature = 0.0f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 40, .repeat_penalty = 1.0f };
     e->rng_state = jko_now_ns() ^ 0x9E3779B97F4A7C15ULL;
 
     if (jko_gguf_open(model_path, &e->gguf) != 0) {
         fprintf(stderr, "[inkling2] failed to open GGUF: %s\n", model_path);
-        free(e);
-        return NULL;
+        goto fail;
     }
     e->tok = jko_tokenizer_load_gguf(&e->gguf);
     if (!e->tok) {
         fprintf(stderr, "[inkling2] failed to load tokenizer\n");
-        if (e->gguf.mmap_base) jko_gguf_close(&e->gguf);
-        free(e);
-        return NULL;
+        goto fail;
     }
 
     e->n_phys     = e->gguf.block_count ? e->gguf.block_count : 24u;
@@ -2027,7 +2025,6 @@ jko_engine_t *jko_ink_open_ex(
         }
     }
 
-    jko_cb_gate_init(&e->cb_gate);
     e->d_cb_meta = ink_uma(e, 32 * sizeof(ink_cb_tok_t));
     if (e->max_sessions > 1 && e->d_cb_meta) {
         if (pthread_create(&e->cb_thr, NULL, ink_cbatch_worker, e) == 0) {
@@ -2086,14 +2083,17 @@ void jko_ink_close(jko_engine_t *eng) {
 
 void jko_ink_reset(jko_engine_t *eng) {
     jko_ink_t *e = (jko_ink_t *)eng;
+    if (e->cb_started) jko_cb_gate_sync_enter(&e->cb_gate);
     pthread_mutex_lock(&e->mu);
     for (uint32_t i = 0; i < e->max_sessions; i++) ink_reset_session_locked(e, &e->sess[i]);
     ink_reset_session_locked(e, &e->ckpt);
     pthread_mutex_unlock(&e->mu);
+    if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
 }
 
 void jko_ink_reset_session(jko_engine_t *eng, const char *session_id) {
     jko_ink_t *e = (jko_ink_t *)eng;
+    if (e->cb_started) jko_cb_gate_sync_enter(&e->cb_gate);
     pthread_mutex_lock(&e->mu);
     if (!session_id || !session_id[0] || strcmp(session_id, "*") == 0) {
         for (uint32_t i = 0; i < e->max_sessions; i++) {
@@ -2112,18 +2112,21 @@ void jko_ink_reset_session(jko_engine_t *eng, const char *session_id) {
         }
     }
     pthread_mutex_unlock(&e->mu);
+    if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
 }
 
 void jko_ink_get_stats(const jko_engine_t *eng, jko_gen_stats_t *out) {
-    const jko_ink_t *e = (const jko_ink_t *)eng;
+    jko_ink_t *e = (jko_ink_t *)eng;
+    pthread_mutex_lock(&e->mu);
     *out = e->last_stats;
+    out->kv_pages_used  = e->pages_used;
+    pthread_mutex_unlock(&e->mu);
     out->load_s         = e->load_s;
     out->vram_gib       = (double)e->vram_bytes / (1024.0 * 1024.0 * 1024.0);
     out->rss_mib        = jko_sys_read_rss_mib();
     out->watts          = jko_sys_read_watts();
     out->max_ctx        = e->max_ctx;
     out->max_sessions   = e->max_sessions;
-    out->kv_pages_used  = e->pages_used;
     out->kv_pages_total = e->total_pages;
     out->is_jko         = false;
     out->dflash2_active = e->ds_active;
@@ -2269,8 +2272,9 @@ int jko_ink_generate_tokens_ex(
 
     // Compile per-request JSON schema off-lock on the heap
     jko_js_schema_t *req_schema = NULL;
-    if (jko_req_scope_compile_schema(opts, jko_js_compile_shared, &req_schema) != 0) {
-        return -1;
+    int sc_rc = jko_req_scope_compile_schema(opts, jko_js_compile_shared, &req_schema);
+    if (sc_rc != 0) {
+        return sc_rc;
     }
 
     int max_p = (e->max_ctx > 1) ? (int)(e->max_ctx - 1) : 1;
@@ -2767,7 +2771,7 @@ static void *ink_cbatch_worker(void *arg) {
     char piece[256];
 
     for (;;) {
-        // 1. Wait for work or admit queued requests
+        // 1. Wait for work under cb_gate.mu (strict lock order: e->mu -> cb_gate.mu)
         pthread_mutex_lock(&e->cb_gate.mu);
         for (;;) {
             uint32_t n_act = 0;
@@ -2780,8 +2784,11 @@ static void *ink_cbatch_worker(void *arg) {
             if (n_act > 0 || (e->cb_head && e->cb_gate.sync_waiters == 0)) break;
             pthread_cond_wait(&e->cb_gate.cv, &e->cb_gate.mu);
         }
+        pthread_mutex_unlock(&e->cb_gate.mu);
 
-        // Admit as many queued requests as we have free slots (skipping same session_id already active!)
+        // Acquire e->mu BEFORE touching e->sess[] metadata, then briefly lock cb_gate.mu to admit queued requests
+        pthread_mutex_lock(&e->mu);
+        pthread_mutex_lock(&e->cb_gate.mu);
         if (e->cb_gate.sync_waiters == 0) {
             ink_cb_req_t **pp = &e->cb_head;
             while (*pp) {
@@ -2824,8 +2831,11 @@ static void *ink_cbatch_worker(void *arg) {
         for (uint32_t i = 0; i < e->max_sessions; i++) if (slots[i].in_use) n_act_after++;
         jko_cb_gate_set_active_locked(&e->cb_gate, n_act_after);
         pthread_mutex_unlock(&e->cb_gate.mu);
+        if (n_act_after == 0) {
+            pthread_mutex_unlock(&e->mu);
+            continue;
+        }
 
-        pthread_mutex_lock(&e->mu);
         jko_cb_step_guard_t cb_guard;
         jko_cb_step_guard_enter(&cb_guard, &e->js_active, NULL);
         bool greedy = (e->sp.temperature <= 0.0f && e->sp.repeat_penalty <= 1.0f);
@@ -3182,6 +3192,10 @@ int jko_ink_submit_tokens_ex(
     bool is_stoch = false;
     if (opts && opts->sample_params) {
         is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
+    } else if (!opts) {
+        pthread_mutex_lock(&e->mu);
+        is_stoch = (e->sp.temperature > 0.0f || e->sp.repeat_penalty > 1.001f);
+        pthread_mutex_unlock(&e->mu);
     }
     if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch) {
         return jko_ink_generate_tokens_ex(eng, session_id, in_ptoks, n_ptoks, max_tokens, opts, cb, cb_user, out_stats);

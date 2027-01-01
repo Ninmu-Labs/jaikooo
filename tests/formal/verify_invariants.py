@@ -12,7 +12,7 @@ Checks:
   3. AMDGCN ISA static audit: proves ZERO GPU scratch spills (private_segment_fixed_size == 0)
      across EVERY compiled kernel in build/*.s.
   4. Public C ABI contract check on build/libjaikooo.so (only jko_* exported, ABI v1, live ctypes call).
-  5. Binary size budget guard (jaikooo <= 372 KB, libjaikooo.so <= 295 KB for dual Qwen4 + Inkling 2 Mini engines + HTTP auth/security).
+  5. Binary size budget guard (jaikooo <= 376 KB, libjaikooo.so <= 304 KB for dual Qwen4 + Inkling 2 Mini engines + security/concurrency hardening).
 """
 from __future__ import annotations
 

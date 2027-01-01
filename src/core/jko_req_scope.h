@@ -13,9 +13,12 @@
 // Shared Continuous-Batching / Synchronous-Request Ownership Gate
 //
 // Guarantees that synchronous single-request paths (json_schema, vision,
-// stochastic sampling) NEVER overwrite or reset KV state belonging to an
-// active continuous-batching session, and cannot be starved by new batched
-// arrivals. Lock ordering: ALWAYS acquire cb_mu strictly outside e->mu.
+// stochastic sampling, and external session resets) NEVER overwrite or reset
+// KV state belonging to an active continuous-batching session, and cannot be
+// starved by new batched arrivals.
+// Strict lock ordering: e->mu -> cb_gate.mu (cb_gate.mu is a leaf lock; NEVER
+// acquire e->mu while holding cb_gate.mu). jko_cb_gate_sync_enter() acquires
+// and releases cb_gate.mu BEFORE the caller acquires e->mu.
 // ============================================================================
 
 typedef struct {

@@ -139,9 +139,29 @@ typedef struct {
 static bool send_all(int fd, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return false;
-        sent += (size_t)n;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, 200);
+        if (pr == 0) {
+            if (atomic_load_explicit(&g_stop_server, memory_order_relaxed)) return false;
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (atomic_load_explicit(&g_stop_server, memory_order_relaxed)) return false;
+                continue;
+            }
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (atomic_load_explicit(&g_stop_server, memory_order_relaxed)) return false;
+            continue;
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -503,25 +523,38 @@ static bool tv_push_lit_n(http_tokvec_t *tv, const jko_tokenizer_t *tok, const c
     return ok;
 }
 
+typedef enum {
+    RF_NONE = 0,
+    RF_JSON_OBJ = 1,
+    RF_JSON_SCHEMA_OK = 2,
+    RF_JSON_SCHEMA_INVALID = 3,
+} rf_status_t;
+
 // Extract OpenAI response_format fields strictly from top-level JSON object (never matching inside message text).
-static void parse_response_format(const char *root_obj, const char **out_schema, size_t *out_schema_len, bool *out_json_obj) {
+// Preserves explicit json_schema request state so missing/malformed/oversized schemas are rejected rather than dropped.
+static rf_status_t parse_response_format(const char *root_obj, const char **out_schema, size_t *out_schema_len) {
     *out_schema     = NULL;
     *out_schema_len = 0;
-    *out_json_obj   = false;
     const char *rf = json_member(root_obj, "response_format");
-    if (!rf || *rf != '{') return;
+    if (!rf) return RF_NONE;
+    if (*rf != '{') return RF_JSON_SCHEMA_INVALID;
     const char *rft = json_member(rf, "type");
-    if (rft && strncmp(rft, "\"json_schema\"", 13) == 0) {
+    if (!rft) return RF_NONE;
+    if (strncmp(rft, "\"json_schema\"", 13) == 0) {
         const char *js = json_member(rf, "json_schema");
         const char *sa = (js && *js == '{') ? json_member(js, "schema") : NULL;
         const char *se = (sa && *sa == '{') ? find_json_balanced(sa, '{', '}') : NULL;
-        if (sa && se && (size_t)(se - sa) < 16384) {
-            *out_schema     = sa;
-            *out_schema_len = (size_t)(se - sa);
+        if (!sa || !se || se <= sa || (size_t)(se - sa) >= 16384u) {
+            return RF_JSON_SCHEMA_INVALID;
         }
-    } else if (rft && strncmp(rft, "\"json_object\"", 13) == 0) {
-        *out_json_obj = true;
+        *out_schema     = sa;
+        *out_schema_len = (size_t)(se - sa);
+        return RF_JSON_SCHEMA_OK;
     }
+    if (strncmp(rft, "\"json_object\"", 13) == 0) {
+        return RF_JSON_OBJ;
+    }
+    return RF_NONE;
 }
 
 static bool request_tool_choice_none(const char *root_obj) {
@@ -578,14 +611,14 @@ static bool build_prompt_tokens_from_messages(
     // Exp F2: Support OpenAI response_format: {"type":"json_schema", ...} & "json_object"
     const char *rf_sa = NULL;
     size_t rf_slen = 0;
-    bool rf_jobj = false;
-    parse_response_format(root, &rf_sa, &rf_slen, &rf_jobj);
-    if (rf_sa && rf_slen > 0) {
+    rf_status_t rf_st = parse_response_format(root, &rf_sa, &rf_slen);
+    if (rf_st == RF_JSON_SCHEMA_INVALID) return false;
+    if (rf_st == RF_JSON_SCHEMA_OK && rf_sa && rf_slen > 0) {
         if (!tv_push_lit(tv, tok,
                 "\nRespond with ONLY valid JSON strictly conforming to this JSON Schema (no markdown fences, no extra text):\n") ||
             !tv_push_lit_n(tv, tok, rf_sa, rf_slen))
             return false;
-    } else if (rf_jobj) {
+    } else if (rf_st == RF_JSON_OBJ) {
         if (!tv_push_lit(tv, tok,
                 "\nRespond with ONLY a single valid JSON object. Do not wrap in markdown fences or add extra text."))
             return false;
@@ -1001,12 +1034,27 @@ static void *handle_client(void *arg) {
         bool has_tools = (tools_arr != NULL && *tools_arr == '[' && !request_tool_choice_none(body));
         const char *rf_sa = NULL;
         size_t rf_slen = 0;
-        bool rf_jobj = false;
-        parse_response_format(body, &rf_sa, &rf_slen, &rf_jobj);
+        rf_status_t rf_st = valid_req ? parse_response_format(body, &rf_sa, &rf_slen) : RF_NONE;
+        if (rf_st == RF_JSON_SCHEMA_INVALID) {
+            const char *err = "{\"error\":{\"message\":\"Invalid, missing, or oversized response_format json_schema\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
+        if (rf_st == RF_JSON_SCHEMA_OK && has_tools) {
+            const char *err = "{\"error\":{\"message\":\"response_format json_schema cannot be combined with tools\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
         char *schema_str = NULL;
-        if (rf_sa && rf_slen > 0 && !has_tools) {
+        if (rf_st == RF_JSON_SCHEMA_OK) {
             schema_str = malloc(rf_slen + 1);
-            if (schema_str) { memcpy(schema_str, rf_sa, rf_slen); schema_str[rf_slen] = '\0'; }
+            if (!schema_str) {
+                const char *err = "{\"error\":{\"message\":\"Out of memory copying json_schema\",\"type\":\"server_error\"}}";
+                send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+                goto done;
+            }
+            memcpy(schema_str, rf_sa, rf_slen);
+            schema_str[rf_slen] = '\0';
         }
         // Fail fast with 400 Bad Request if client explicitly requested an invalid/unsupported json_schema
         if (schema_str && jko_validate_json_schema(schema_str) != 0) {
@@ -1015,7 +1063,7 @@ static void *handle_client(void *arg) {
             send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
             goto done;
         }
-        bool json_mode = (!schema_str && rf_jobj && !has_tools);
+        bool json_mode = (!schema_str && rf_st == RF_JSON_OBJ && !has_tools);
 
         const jko_tokenizer_t *tok = jko_engine_get_tokenizer(ctx->eng);
         uint32_t mctx = jko_engine_max_ctx(ctx->eng);
@@ -1062,6 +1110,46 @@ static void *handle_client(void *arg) {
                 }
             }
         }
+        // Stage 11B: Optional OpenAI image_url data-URI extraction when --mmproj is attached!
+        // Preprocess and validate combined prompt+vision capacity BEFORE sending SSE 200 OK headers.
+        float *vis_embeds = NULL;
+        uint32_t vis_n_toks = 0;
+        const jko_vision_t *vis = jko_engine_get_vision(ctx->eng);
+        if (vis) {
+            const char *iu = strstr(body, "\"image_url\"");
+            if (iu) {
+                const char *up = strstr(iu, "\"url\"");
+                const char *uq = up ? strchr(up + 5, '"') : NULL;
+                bool img_ok = false;
+                if (uq) {
+                    char *b64 = malloc(2097152);
+                    uint8_t *img_bytes = malloc(1572864);
+                    if (b64 && img_bytes && parse_json_str(uq, b64, 2097152)) {
+                        int dlen = jko_vision_decode_base64(b64, strlen(b64), img_bytes, 1572864);
+                        uint32_t iw = 0, ih = 0;
+                        uint8_t *rgb = NULL;
+                        if (dlen > 0 && jko_vision_decode_image(img_bytes, (size_t)dlen, &iw, &ih, &rgb) == 0) {
+                            if (jko_engine_encode_vision_rgb(ctx->eng, rgb, iw, ih, &vis_n_toks, &vis_embeds) == 0 &&
+                                vis_embeds && vis_n_toks > 0) {
+                                img_ok = true;
+                            }
+                            free(rgb);
+                        }
+                    }
+                    free(b64);
+                    free(img_bytes);
+                }
+                if (!img_ok || (uint64_t)tv.len + (uint64_t)vis_n_toks + 16ULL >= (uint64_t)mctx) {
+                    free(vis_embeds);
+                    free(tv.toks);
+                    free(schema_str);
+                    const char *err = "{\"error\":{\"message\":\"Invalid image_url or combined prompt+vision tokens exceed context limit\",\"type\":\"invalid_request_error\"}}";
+                    send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+                    goto done;
+                }
+            }
+        }
+
         atomic_fetch_add(&ctx->requests_total, 1);
 
         if (stream) {
@@ -1074,33 +1162,6 @@ static void *handle_client(void *arg) {
             send_all(fd, sse_hdr, strlen(sse_hdr));
         }
         if (cb.json_mode) (void)http_token_cb("{", 0, &cb);
-
-        // Stage 11B: Optional OpenAI image_url data-URI extraction when --mmproj is attached!
-        float *vis_embeds = NULL;
-        uint32_t vis_n_toks = 0;
-        const jko_vision_t *vis = jko_engine_get_vision(ctx->eng);
-        if (vis) {
-            const char *iu = strstr(body, "\"image_url\"");
-            if (iu) {
-                const char *up = strstr(iu, "\"url\"");
-                const char *uq = up ? strchr(up + 5, '"') : NULL;
-                if (uq) {
-                    char *b64 = malloc(2097152);
-                    uint8_t *img_bytes = malloc(1572864);
-                    if (b64 && img_bytes && parse_json_str(uq, b64, 2097152)) {
-                        int dlen = jko_vision_decode_base64(b64, strlen(b64), img_bytes, 1572864);
-                        uint32_t iw = 0, ih = 0;
-                        uint8_t *rgb = NULL;
-                        if (dlen > 0 && jko_vision_decode_image(img_bytes, (size_t)dlen, &iw, &ih, &rgb) == 0) {
-                            (void)jko_engine_encode_vision_rgb(ctx->eng, rgb, iw, ih, &vis_n_toks, &vis_embeds);
-                            free(rgb);
-                        }
-                    }
-                    free(b64);
-                    free(img_bytes);
-                }
-            }
-        }
 
         // Bind json_schema, sample_params, and vision embeddings strictly per-request inside the engine lock
         jko_req_opts_t req_opts = {
@@ -1117,10 +1178,15 @@ static void *handle_client(void *arg) {
         free(schema_str);
         free(vis_embeds);
         free(tv.toks);
-        if (gen_rc < 0 && !stream) {
+        if (gen_rc < 0) {
             free(cb.accum);
-            const char *err = "{\"error\":{\"message\":\"Generation failed\",\"type\":\"server_error\"}}";
-            send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+            if (stream) {
+                const char *sse_err = "data: {\"error\":{\"message\":\"Generation failed\",\"type\":\"server_error\"}}\n\n";
+                send_all(fd, sse_err, strlen(sse_err));
+            } else {
+                const char *err = "{\"error\":{\"message\":\"Generation failed\",\"type\":\"server_error\"}}";
+                send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+            }
             goto done;
         }
         append_telemetry_jsonl(ctx, &st, stream);

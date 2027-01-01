@@ -2194,9 +2194,8 @@ int glimmer_encode(const glimmer_engine_t *e, const char *text, bool add_bos, ui
 }
 
 int glimmer_encode_plain(const glimmer_engine_t *e, const char *text, uint32_t *out_ids, int max_ids) {
-    if (!e || !e->tok || !text || !out_ids || max_ids <= 0) return 0;
-    int n = jko_tokenizer_encode_literal(e->tok, text, out_ids, max_ids);
-    return (n < 0) ? 0 : n;
+    if (!e || !e->tok || !text || !out_ids || max_ids < 0) return -1;
+    return jko_tokenizer_encode_strict(e->tok, text, out_ids, max_ids, false);
 }
 
 int glimmer_decode(const glimmer_engine_t *e, uint32_t tok_id, char *out_buf, size_t buf_sz) {

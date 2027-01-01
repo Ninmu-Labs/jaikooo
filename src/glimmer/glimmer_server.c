@@ -155,25 +155,48 @@ static void u32buf_push(u32buf_t *b, uint32_t v) {
     b->data[b->len++] = v;
 }
 
-typedef struct { uint32_t *toks; uint32_t len, cap; } tokvec_t;
+typedef struct { uint32_t *toks; uint32_t len, cap; bool err; } tokvec_t;
 
 static void tv_push(tokvec_t *tv, uint32_t id) {
-    if (tv->len < tv->cap) tv->toks[tv->len++] = id;
+    if (!tv->toks || tv->err || tv->len >= tv->cap) { tv->err = true; return; }
+    tv->toks[tv->len++] = id;
 }
 
 static void tv_push_plain(tokvec_t *tv, const glimmer_engine_t *e, const char *txt) {
-    if (!txt || !*txt || tv->len >= tv->cap) return;
+    if (!txt || !*txt) return;
+    if (!tv->toks || tv->err || tv->len >= tv->cap) { tv->err = true; return; }
     int rem = (int)(tv->cap - tv->len);
     int n = glimmer_encode_plain(e, txt, tv->toks + tv->len, rem);
-    if (n > 0) tv->len += (uint32_t)n;
+    if (n < 0) { tv->err = true; return; }
+    tv->len += (uint32_t)n;
 }
 
 static bool send_all(int fd, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t w = send(fd, buf + off, len - off, MSG_NOSIGNAL);
-        if (w <= 0) return false;
-        off += (size_t)w;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, 200);
+        if (pr == 0) {
+            if (g_glim_stop) return false;
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (g_glim_stop) return false;
+                continue;
+            }
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+        ssize_t w = send(fd, buf + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (g_glim_stop) return false;
+            continue;
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -1512,20 +1535,35 @@ static void *handle_conn(void *arg) {
         }
 
         uint32_t mctx = glimmer_max_ctx(srv->e);
-        tokvec_t toks = { .toks = malloc(mctx * sizeof(uint32_t)), .len = 0, .cap = mctx };
+        tokvec_t toks = { .toks = mctx ? malloc(mctx * sizeof(uint32_t)) : NULL, .len = 0, .cap = mctx, .err = false };
         schema_reg_t *reg = calloc(1, sizeof(*reg));
+        if (!toks.toks || !reg) {
+            const char *eb = "{\"error\":{\"message\":\"Out of memory allocating prompt buffer\",\"type\":\"server_error\"}}";
+            char eh[256];
+            int ehl = snprintf(eh, sizeof(eh),
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                strlen(eb));
+            send_all(fd, eh, (size_t)ehl);
+            send_all(fd, eb, strlen(eb));
+            free(reg);
+            free(toks.toks);
+            free(buf);
+            close(fd);
+            glim_conn_done(srv);
+            return NULL;
+        }
         uint64_t t_req0 = jko_now_ns();
 
         pthread_mutex_lock(&srv->eng_mu);
         uint64_t seq = ++srv->req_seq;
         uint32_t ckpt_hint = 0;
         build_atem_tokens(srv, srv->e, body, reasoning_strength, &toks, reg, &ckpt_hint);
-        if (toks.len == 0 || toks.len >= mctx) {
+        if (toks.err || toks.len == 0 || toks.len >= mctx) {
             pthread_mutex_unlock(&srv->eng_mu);
             char eb[256];
             int el = snprintf(eb, sizeof(eb),
-                "{\"error\":{\"message\":\"Prompt length %u exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}",
-                toks.len, mctx);
+                "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}",
+                mctx);
             char eh[256];
             int ehl = snprintf(eh, sizeof(eh),
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", el);

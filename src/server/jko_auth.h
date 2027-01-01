@@ -13,8 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define JKO_AUTH_MAX_TOKEN 1024u
 #define JKO_AUTH_MAX_FILE  4096u
+#define JKO_AUTH_MAX_TOKEN JKO_AUTH_MAX_FILE
 
 typedef struct {
     bool   enabled;

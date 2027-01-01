@@ -204,6 +204,8 @@ struct jko_engine {
     _Atomic uint64_t    resets_count;
     _Atomic int         slow_delay_ms;
     _Atomic int         inflight_entered;
+    _Atomic int         inflight_exited;
+    _Atomic int         force_gen_error;
 };
 
 static const char *SCHEMA_A =
@@ -370,7 +372,15 @@ int jko_engine_sessions_json(jko_engine_t *eng, char *out, size_t out_sz) {
 
 void jko_engine_reset_session(jko_engine_t *eng, const char *session_id) {
     (void)session_id;
-    if (eng) atomic_fetch_add(&eng->resets_count, 1);
+    if (!eng) return;
+    if (eng->cb_started) jko_cb_gate_sync_enter(&eng->cb_gate);
+    pthread_mutex_lock(&eng->mu);
+    if (atomic_load(&eng->cb_live_slots) != 0) {
+        atomic_fetch_add(&eng->session_collision_violations, 1);
+    }
+    atomic_fetch_add(&eng->resets_count, 1);
+    pthread_mutex_unlock(&eng->mu);
+    if (eng->cb_started) jko_cb_gate_sync_exit(&eng->cb_gate);
 }
 
 static void record_prompt(jko_engine_t *e, const uint32_t *toks, int n) {
@@ -398,8 +408,9 @@ int jko_engine_generate_tokens_ex(
     record_prompt(e, prompt_toks, n_prompt);
 
     jko_js_schema_t *req_schema = NULL;
-    if (jko_req_scope_compile_schema(opts, test_js_compile, &req_schema) != 0) {
-        return -1;
+    int sc_rc = jko_req_scope_compile_schema(opts, test_js_compile, &req_schema);
+    if (sc_rc != 0) {
+        return sc_rc;
     }
 
     if (e->cb_started) jko_cb_gate_sync_enter(&e->cb_gate);
@@ -419,6 +430,16 @@ int jko_engine_generate_tokens_ex(
     if (delay_ms > 0) {
         atomic_store(&e->inflight_entered, 1);
         mock_sleep_us((long)delay_ms * 1000L);
+    }
+
+    if (atomic_load(&e->force_gen_error)) {
+        jko_req_scope_leave(&req_scope, test_js_reset, &e->js_schema,
+                            &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
+                            &e->rng_state, &e->pending_img_embeds, &e->pending_img_tokens, &e->pending_img_base_pos);
+        pthread_mutex_unlock(&e->mu);
+        if (e->cb_started) jko_cb_gate_sync_exit(&e->cb_gate);
+        free(req_schema);
+        return -1;
     }
 
     int ngen = 0;
@@ -462,6 +483,9 @@ int jko_engine_generate_tokens_ex(
     // Proof of P2 #8: js_pda.schema MUST NOT dangle into req_schema after leave!
     if (req_schema && e->js_pda.schema == req_schema) {
         atomic_fetch_add(&e->dangling_pda_violations, 1);
+    }
+    if (delay_ms > 0) {
+        atomic_store(&e->inflight_exited, 1);
     }
 
     pthread_mutex_unlock(&e->mu);
@@ -782,12 +806,20 @@ static void test_http_control_token_smuggling(int port, jko_engine_t *eng, bool 
 
 typedef struct {
     int port;
-    int kind; // 0 = SCHEMA_A, 1 = SCHEMA_B, 2 = unconstrained, 3 = seeded stochastic
+    int kind; // 0 = SCHEMA_A, 1 = SCHEMA_B, 2 = unconstrained, 3 = seeded stochastic, 4 = /v1/sessions/reset
     int iters;
 } race_worker_arg_t;
 
 static void *race_worker_fn(void *arg) {
     race_worker_arg_t *w = (race_worker_arg_t *)arg;
+    if (w->kind == 4) {
+        for (int i = 0; i < w->iters; i++) {
+            http_resp_t r = http_request(w->port, "POST", "/v1/sessions/reset", NULL, "{\"session_id\":\"*\"}");
+            assert(r.status == 200);
+            free(r.raw);
+        }
+        return NULL;
+    }
     char body[2048];
     if (w->kind == 0) {
         snprintf(body, sizeof(body),
@@ -831,16 +863,21 @@ static void *race_worker_fn(void *arg) {
 }
 
 static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
-    const int n_threads = 16;
+    const int n_threads = 18;
     const int iters     = 10;
-    pthread_t ths[16];
-    race_worker_arg_t args[16];
+    pthread_t ths[18];
+    race_worker_arg_t args[18];
 
     uint64_t before_schema = atomic_load(&eng->schema_reqs_served);
     uint64_t before_plain  = atomic_load(&eng->plain_reqs_served);
+    uint64_t before_resets = atomic_load(&eng->resets_count);
 
-    for (int t = 0; t < n_threads; t++) {
+    for (int t = 0; t < 16; t++) {
         args[t] = (race_worker_arg_t){ .port = port, .kind = t % 4, .iters = iters };
+        assert(pthread_create(&ths[t], NULL, race_worker_fn, &args[t]) == 0);
+    }
+    for (int t = 16; t < n_threads; t++) {
+        args[t] = (race_worker_arg_t){ .port = port, .kind = 4, .iters = iters };
         assert(pthread_create(&ths[t], NULL, race_worker_fn, &args[t]) == 0);
     }
     for (int t = 0; t < n_threads; t++) pthread_join(ths[t], NULL);
@@ -850,6 +887,7 @@ static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
     assert(atomic_load(&eng->dangling_pda_violations) == 0);
     assert(atomic_load(&eng->schema_reqs_served) - before_schema == (uint64_t)(8 * iters));
     assert(atomic_load(&eng->plain_reqs_served)  - before_plain  == (uint64_t)(8 * iters));
+    assert(atomic_load(&eng->resets_count)       - before_resets == (uint64_t)(2 * iters));
 
     // Engine baseline RNG state MUST be preserved after seeded requests!
     pthread_mutex_lock(&eng->mu);
@@ -857,13 +895,33 @@ static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
     assert(!eng->js_active && eng->js_pda.schema == NULL);
     pthread_mutex_unlock(&eng->mu);
 
-    // Invalid/uncompilable json_schema MUST return 400 Bad Request (never silently fall back to 200!)
-    const char *bad_schema_req =
+    // Invalid/uncompilable, missing-schema, and tools-conflicting json_schema MUST return 400 (never silently drop!)
+    const char *bad_schemas[] = {
         "{\"messages\":[{\"role\":\"user\",\"content\":\"bad schema\"}],"
-        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bad\",\"schema\":{\"type\":\"object\",\"properties\":{bad}}}}}";
-    http_resp_t rb = http_request(port, "POST", "/v1/chat/completions", NULL, bad_schema_req);
-    assert(rb.status == 400);
-    free(rb.raw);
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bad\",\"schema\":{\"type\":\"object\",\"properties\":{bad}}}}}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"missing schema\"}],"
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"missing\"}}}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"non-obj rf\"}],\"response_format\":\"json_schema\"}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"conflict\"}],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],"
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\"}}}}}}"
+    };
+    for (size_t bi = 0; bi < sizeof(bad_schemas) / sizeof(bad_schemas[0]); bi++) {
+        http_resp_t rb = http_request(port, "POST", "/v1/chat/completions", NULL, bad_schemas[bi]);
+        assert(rb.status == 400);
+        free(rb.raw);
+    }
+
+    // Streaming generation failure MUST emit an SSE error event and NOT emit [DONE] or finish_reason
+    atomic_store(&eng->force_gen_error, 1);
+    http_resp_t rse = http_request(port, "POST", "/v1/chat/completions", NULL,
+                                   "{\"messages\":[{\"role\":\"user\",\"content\":\"fail\"}],\"stream\":true,\"temperature\":0.7}");
+    atomic_store(&eng->force_gen_error, 0);
+    assert(rse.status == 200);
+    assert(strstr(rse.body, "\"error\"") != NULL);
+    assert(strstr(rse.body, "[DONE]") == NULL);
+    assert(strstr(rse.body, "finish_reason") == NULL);
+    free(rse.raw);
 
     // Subsequent unconstrained request still succeeds cleanly
     http_resp_t rafter = http_request(port, "POST", "/v1/chat/completions", NULL,
@@ -872,11 +930,11 @@ static void test_http_concurrent_json_schema_race(int port, jko_engine_t *eng) {
     assert(strstr(rafter.body, "PLAIN_UNCONSTRAINED_OK") != NULL);
     free(rafter.raw);
 
-    printf("[PASS] Live HTTP concurrent json_schema + jko_cb_gate_t + seed + 400 invalid schema (16 threads x 10 reqs = 160 reqs, 0 violations)\n");
+    printf("[PASS] Live HTTP concurrent json_schema + reset + jko_cb_gate_t + seed + 400/SSE error (18 threads x 10 = 180 reqs, 0 violations)\n");
 }
 
 // ============================================================================
-// Test 4: Graceful Shutdown Draining In-Flight Request (P0 #1 regression)
+// Test 4: Graceful Shutdown Draining In-Flight Request > 2s (P0 #1 regression)
 // ============================================================================
 
 typedef struct {
@@ -899,7 +957,8 @@ static void test_http_shutdown_drains_inflight(jko_engine_t *eng) {
     int port = start_test_server(&srv_th, &sarg);
 
     atomic_store(&eng->inflight_entered, 0);
-    atomic_store(&eng->slow_delay_ms, 250);
+    atomic_store(&eng->inflight_exited, 0);
+    atomic_store(&eng->slow_delay_ms, 2150); // > 2000ms to prove unbounded drain (never times out early!)
 
     pthread_t cli_th;
     slow_client_arg_t carg = { .port = port, .status = 0 };
@@ -910,10 +969,12 @@ static void test_http_shutdown_drains_inflight(jko_engine_t *eng) {
     assert(atomic_load(&eng->inflight_entered) == 1);
 
     stop_test_server(srv_th); // MUST block until cli_th's detached handler completes cleanly!
+    // Handler MUST already have exited BEFORE jko_serve_http returned!
+    assert(atomic_load(&eng->inflight_exited) == 1);
     pthread_join(cli_th, NULL);
     atomic_store(&eng->slow_delay_ms, 0);
     assert(carg.status == 200);
-    printf("[PASS] Graceful HTTP shutdown drains active in-flight handlers (zero use-after-return)\n");
+    printf("[PASS] Graceful HTTP shutdown drains >2s active in-flight handler before return (zero use-after-return)\n");
 }
 
 // ============================================================================

@@ -7845,17 +7845,26 @@ int ds41_generate_stream(ds41_engine_t *e, const char *prompt, uint32_t max_toke
     if (!ids) return -1;
     int n_prompt = 0;
     if (raw_prompt) {
-        n_prompt = jko_tokenizer_encode(e->tok, prompt, ids, (int)max_ids);
+        n_prompt = jko_tokenizer_encode_strict(e->tok, prompt, ids, (int)max_ids, true);
+        if (n_prompt < 0) { free(ids); return -1; }
     } else {
         const char *bos = (base_pos == 0U)
             ? "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"
             : "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
-        n_prompt += jko_tokenizer_encode(e->tok, bos, ids + n_prompt, (int)max_ids - n_prompt);
-        n_prompt += jko_tokenizer_encode(e->tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>", ids + n_prompt, (int)max_ids - n_prompt);
-        n_prompt += jko_tokenizer_encode_literal(e->tok, prompt, ids + n_prompt, (int)max_ids - n_prompt);
-        n_prompt += jko_tokenizer_encode(e->tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>", ids + n_prompt, (int)max_ids - n_prompt);
+        int n0 = jko_tokenizer_encode_strict(e->tok, bos, ids + n_prompt, (int)max_ids - n_prompt, true);
+        if (n0 < 0) { free(ids); return -1; }
+        n_prompt += n0;
+        int n1 = jko_tokenizer_encode_strict(e->tok, "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>", ids + n_prompt, (int)max_ids - n_prompt, true);
+        if (n1 < 0) { free(ids); return -1; }
+        n_prompt += n1;
+        int n2 = jko_tokenizer_encode_strict(e->tok, prompt, ids + n_prompt, (int)max_ids - n_prompt, false);
+        if (n2 < 0) { free(ids); return -1; }
+        n_prompt += n2;
+        int n3 = jko_tokenizer_encode_strict(e->tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>", ids + n_prompt, (int)max_ids - n_prompt, true);
+        if (n3 < 0) { free(ids); return -1; }
+        n_prompt += n3;
     }
-    if (n_prompt <= 0) { ids[0] = 0; n_prompt = 1; }
+    if (n_prompt == 0) { ids[0] = 0; n_prompt = 1; }
     if (base_pos + (uint32_t)n_prompt + 8U >= e->max_ctx) {
         if (e->tp && e->tp_rank == 0) {
             braid_tp_msg_t m = { .cmd = TP_CMD_RESET_KV };
@@ -8664,7 +8673,7 @@ ds41_session_t *ds41_session_create_tokens(ds41_engine_t *e, uint32_t slot_id, c
     if (s->rng_state == 0ULL) s->rng_state = 0x243F6A8885A308D3ULL;
 
     int cap = (e->max_ctx > 16U) ? (int)(e->max_ctx - 16U) : 1;
-    if (n_prompt > cap) n_prompt = cap;
+    if (n_prompt > cap) { free(s); return NULL; }
     s->ids = malloc((size_t)n_prompt * sizeof(uint32_t));
     if (!s->ids) { free(s); return NULL; }
     memcpy(s->ids, prompt_ids, (size_t)n_prompt * sizeof(uint32_t));
@@ -8683,20 +8692,27 @@ ds41_session_t *ds41_session_create_tokens(ds41_engine_t *e, uint32_t slot_id, c
 ds41_session_t *ds41_session_create(ds41_engine_t *e, uint32_t slot_id, const char *prompt,
                                     uint32_t max_tokens, bool raw_prompt, const ds41_sampler_cfg_t *samp) {
     if (!e || !e->tok || !prompt || slot_id >= DS41_MAX_SLOTS) return NULL;
-    uint32_t max_ids = (e->max_ctx > 4096U) ? e->max_ctx : 4096U;
+    uint32_t max_ids = (e->max_ctx > 16U) ? (e->max_ctx - 16U) : 1U;
     uint32_t *ids = malloc((size_t)max_ids * sizeof(uint32_t));
     if (!ids) return NULL;
     int n_prompt = 0;
     if (raw_prompt) {
-        n_prompt = jko_tokenizer_encode(e->tok, prompt, ids, (int)max_ids);
+        n_prompt = jko_tokenizer_encode_strict(e->tok, prompt, ids, (int)max_ids, true);
+        if (n_prompt < 0) { free(ids); return NULL; }
     } else {
-        n_prompt += jko_tokenizer_encode(e->tok, "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C><\xEF\xBD\x9C" "User\xEF\xBD\x9C>",
-                                         ids + n_prompt, (int)max_ids - n_prompt);
-        n_prompt += jko_tokenizer_encode_literal(e->tok, prompt, ids + n_prompt, (int)max_ids - n_prompt);
-        n_prompt += jko_tokenizer_encode(e->tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>",
-                                         ids + n_prompt, (int)max_ids - n_prompt);
+        int n0 = jko_tokenizer_encode_strict(e->tok, "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C><\xEF\xBD\x9C" "User\xEF\xBD\x9C>",
+                                             ids + n_prompt, (int)max_ids - n_prompt, true);
+        if (n0 < 0) { free(ids); return NULL; }
+        n_prompt += n0;
+        int n1 = jko_tokenizer_encode_strict(e->tok, prompt, ids + n_prompt, (int)max_ids - n_prompt, false);
+        if (n1 < 0) { free(ids); return NULL; }
+        n_prompt += n1;
+        int n2 = jko_tokenizer_encode_strict(e->tok, "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>",
+                                             ids + n_prompt, (int)max_ids - n_prompt, true);
+        if (n2 < 0) { free(ids); return NULL; }
+        n_prompt += n2;
     }
-    if (n_prompt <= 0) { ids[0] = 0; n_prompt = 1; }
+    if (n_prompt == 0) { ids[0] = 0; n_prompt = 1; }
     ds41_session_t *s = ds41_session_create_tokens(e, slot_id, ids, n_prompt, max_tokens, samp);
     free(ids);
     return s;
