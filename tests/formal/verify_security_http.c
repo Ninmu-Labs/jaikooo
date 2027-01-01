@@ -12,6 +12,8 @@
 #include "core/json_schema.h"
 #include "core/jko_req_scope.h"
 #include "server/jko_auth.h"
+#include "glimmer/glimmer_engine.h"
+#include "nano/nano_engine.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -206,6 +208,13 @@ struct jko_engine {
     _Atomic int         inflight_entered;
     _Atomic int         inflight_exited;
     _Atomic int         force_gen_error;
+    _Atomic int         cancel_mode;     // >0: emit up to N slow tokens (5ms each) to test TCP EOF cancel
+    _Atomic int         cancel_emitted;
+    _Atomic int         cancel_finished;
+    uint32_t            kv_toks[512];
+    int                 kv_len;
+    _Atomic uint64_t    stateless_calls;
+    _Atomic uint64_t    cbatch_calls;
     pthread_mutex_t     stats_mu;
     jko_gen_stats_t     last_stats;
 };
@@ -277,20 +286,31 @@ static void *mock_cb_worker(void *arg) {
         for (int k = 0; k < 4; k++) {
             mock_cb_req_t *r = slots[k].req;
             if (!r) continue;
-            bool keep = (slots[k].step < 3 && slots[k].ngen < r->max_tokens);
+            int cmode = atomic_load(&e->cancel_mode);
+            int target_steps = cmode > 0 ? cmode : 3;
+            bool keep = (slots[k].step < target_steps && slots[k].ngen < r->max_tokens);
             if (keep) {
-                keep = !r->cb || r->cb(plain_pieces[slots[k].step], 65, r->cb_user);
+                const char *pc = cmode > 0 ? "T" : plain_pieces[slots[k].step];
+                keep = !r->cb || r->cb(pc, 65, r->cb_user);
                 slots[k].step++;
                 slots[k].ngen++;
+                if (cmode > 0) atomic_fetch_add(&e->cancel_emitted, 1);
             }
-            if (!keep || slots[k].step >= 3 || slots[k].ngen >= r->max_tokens) {
+            if (!keep || slots[k].step >= target_steps || slots[k].ngen >= r->max_tokens) {
                 if (r->out_stats) {
                     memset(r->out_stats, 0, sizeof(*r->out_stats));
                     r->out_stats->prompt_tokens    = r->n_prompt;
                     r->out_stats->generated_tokens = slots[k].ngen;
+                    int match = 0;
+                    while (match < e->kv_len && match < r->n_prompt && e->kv_toks[match] == r->prompt_toks[match]) match++;
+                    r->out_stats->prefix_cached_toks = (uint32_t)match;
+                    int save = r->n_prompt < 512 ? r->n_prompt : 512;
+                    memcpy(e->kv_toks, r->prompt_toks, (size_t)save * sizeof(uint32_t));
+                    e->kv_len = save;
                     snprintf(r->out_stats->model_name, sizeof(r->out_stats->model_name), "mock-qwen4");
                 }
                 atomic_fetch_add(&e->plain_reqs_served, 1);
+                if (cmode > 0) atomic_store(&e->cancel_finished, 1);
                 pthread_mutex_lock(&r->done_mu);
                 r->done = true;
                 pthread_cond_signal(&r->done_cv);
@@ -301,7 +321,7 @@ static void *mock_cb_worker(void *arg) {
         }
         jko_cb_step_guard_leave(&guard, &e->js_active, &e->stochastic_active);
         pthread_mutex_unlock(&e->mu);
-        mock_sleep_us(150);
+        mock_sleep_us(atomic_load(&e->cancel_mode) > 0 ? 5000 : 150);
     }
     return NULL;
 }
@@ -386,6 +406,7 @@ void jko_engine_reset_session(jko_engine_t *eng, const char *session_id) {
     if (atomic_load(&eng->cb_live_slots) != 0) {
         atomic_fetch_add(&eng->session_collision_violations, 1);
     }
+    eng->kv_len = 0;
     atomic_fetch_add(&eng->resets_count, 1);
     pthread_mutex_unlock(&eng->mu);
     if (eng->cb_started) jko_cb_gate_sync_exit(&eng->cb_gate);
@@ -450,8 +471,31 @@ int jko_engine_generate_tokens_ex(
         return -1;
     }
 
+    const bool stateless = (opts && opts->stateless);
+    uint32_t cached_prefix = 0;
+    if (stateless) {
+        e->kv_len = 0;
+        atomic_fetch_add(&e->stateless_calls, 1);
+    } else {
+        int match = 0;
+        while (match < e->kv_len && match < n_prompt && e->kv_toks[match] == prompt_toks[match]) match++;
+        cached_prefix = (uint32_t)match;
+        int save = n_prompt < 512 ? n_prompt : 512;
+        memcpy(e->kv_toks, prompt_toks, (size_t)save * sizeof(uint32_t));
+        e->kv_len = save;
+    }
+
     int ngen = 0;
-    if (e->js_active) {
+    int cmode = atomic_load(&e->cancel_mode);
+    if (cmode > 0) {
+        for (int s = 0; s < cmode && ngen < max_tokens; s++) {
+            ngen++;
+            atomic_fetch_add(&e->cancel_emitted, 1);
+            if (cb && !cb("T", 65, cb_user)) break;
+            mock_sleep_us(5000);
+        }
+        atomic_store(&e->cancel_finished, 1);
+    } else if (e->js_active) {
         static const char *const cand_a[] = { "{\"kind\":", "\"alpha\",", "\"num\":42}" };
         static const char *const cand_b[] = { "{\"tag\":", "\"beta\",", "\"flag\":true}" };
         const char *const *chosen = NULL;
@@ -481,15 +525,17 @@ int jko_engine_generate_tokens_ex(
     }
 
     jko_gen_stats_t st = {0};
-    st.prompt_tokens    = n_prompt;
-    st.generated_tokens = ngen;
-    st.max_ctx          = e->max_ctx;
-    st.max_sessions     = 4;
+    st.prompt_tokens      = n_prompt;
+    st.generated_tokens   = ngen;
+    st.prefix_cached_toks = cached_prefix;
+    st.max_ctx            = e->max_ctx;
+    st.max_sessions       = 4;
     snprintf(st.model_name, sizeof(st.model_name), "%s", e->is_inkling ? "mock-inkling2" : "mock-qwen4");
     pthread_mutex_lock(&e->stats_mu);
     e->last_stats = st;
     pthread_mutex_unlock(&e->stats_mu);
     if (out_stats) *out_stats = st;
+    if (stateless) e->kv_len = 0;
 
     jko_req_scope_leave(&req_scope, test_js_reset, &e->js_schema,
                         &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
@@ -522,10 +568,12 @@ int jko_engine_submit_tokens_ex(
     const bool has_schema = (opts && opts->json_schema && opts->json_schema[0]);
     const bool is_stoch   = (opts && opts->sample_params &&
                              (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f));
+    const bool stateless  = (opts && opts->stateless);
     const bool has_delay  = (atomic_load(&e->slow_delay_ms) > 0);
-    if (has_schema || is_stoch || has_delay) {
+    if (has_schema || is_stoch || stateless || has_delay) {
         return jko_engine_generate_tokens_ex(e, session_id, prompt_toks, n_prompt, max_tokens, opts, cb, cb_user, out_stats);
     }
+    atomic_fetch_add(&e->cbatch_calls, 1);
 
     record_prompt(e, prompt_toks, n_prompt);
 
@@ -632,12 +680,13 @@ static http_resp_t http_request(int port, const char *method, const char *path,
 typedef struct {
     jko_engine_t *eng;
     const char   *auth_file;
+    bool          stateless;
 } srv_thread_arg_t;
 
 static void *srv_thread_fn(void *arg) {
     srv_thread_arg_t *a = (srv_thread_arg_t *)arg;
     static const char html[] = "<html>ok</html>";
-    int rc = jko_serve_http_ex(a->eng, "127.0.0.1", 0, html, sizeof(html) - 1, NULL, a->auth_file);
+    int rc = jko_serve_http_ex(a->eng, "127.0.0.1", 0, html, sizeof(html) - 1, NULL, a->auth_file, a->stateless);
     assert(rc == 0);
     return NULL;
 }
@@ -1242,10 +1291,668 @@ static void test_http_auth_live(jko_engine_t *eng) {
 
     char bad_path[] = "/tmp/jko_bad_perm_XXXXXX";
     write_temp_token_file(bad_path, "token\n", 6, 0644);
-    assert(jko_serve_http_ex(eng, "127.0.0.1", 0, "ok", 2, NULL, bad_path) != 0);
+    assert(jko_serve_http_ex(eng, "127.0.0.1", 0, "ok", 2, NULL, bad_path, false) != 0);
     unlink(bad_path);
 
     printf("[PASS] Live HTTP --auth-token-file tests (401 missing/wrong/body-smuggled, 200 valid, /health exempt, default off)\n");
+}
+
+// ============================================================================
+// Mock Glimmer & Nano Engines Backing Real Production glimmer_server.c & nano_server.c
+// ============================================================================
+
+#define GLIM_SENTINEL_TXT_TOK 99991u
+#define GLIM_SENTINEL_TC_TOK  99992u
+#define NANO_SENTINEL_TXT_TOK 88881u
+#define NANO_SENTINEL_TC_TOK  88882u
+
+struct glimmer_engine {
+    pthread_mutex_t  mu;
+    jko_tokenizer_t *tok;
+    uint32_t         max_ctx;
+    uint32_t         kv_toks[2048];
+    uint32_t         kv_len;
+    uint32_t         last_prompt[2048];
+    uint32_t         last_n_prompt;
+    uint32_t         last_ckpt_hint;
+    _Atomic uint64_t reset_calls;
+    _Atomic uint64_t gen_calls;
+    _Atomic int      emit_tool_call;
+    _Atomic int      cancel_mode;
+    _Atomic int      cancel_emitted;
+    _Atomic int      cancel_finished;
+};
+
+uint32_t glimmer_max_ctx(const glimmer_engine_t *e)      { return e ? e->max_ctx : 0u; }
+uint32_t glimmer_max_sessions(const glimmer_engine_t *e) { (void)e; return 1u; }
+bool     glimmer_has_dflash(const glimmer_engine_t *e)   { (void)e; return false; }
+double   glimmer_read_watts(void)                        { return 25.0; }
+double   glimmer_read_rss_mib(void)                      { return 64.0; }
+
+void glimmer_reset_all_sessions(glimmer_engine_t *e) {
+    if (!e) return;
+    pthread_mutex_lock(&e->mu);
+    e->kv_len = 0;
+    atomic_fetch_add(&e->reset_calls, 1);
+    pthread_mutex_unlock(&e->mu);
+}
+
+int glimmer_encode_plain(const glimmer_engine_t *e, const char *text, uint32_t *out_ids, int max_ids) {
+    if (!e || !e->tok || !text || !out_ids || max_ids < 0) return -1;
+    return jko_tokenizer_encode_strict(e->tok, text, out_ids, max_ids, false);
+}
+
+int glimmer_generate_ex(glimmer_engine_t *e, const uint32_t *prompt_toks, uint32_t n_prompt,
+                        uint32_t ckpt_hint_pos, int max_new_tokens, const glimmer_sample_t *sample,
+                        glimmer_tok_cb_t cb, void *cb_user, glimmer_stats_t *out_stats) {
+    (void)sample;
+    pthread_mutex_lock(&e->mu);
+    atomic_fetch_add(&e->gen_calls, 1);
+    e->last_ckpt_hint = ckpt_hint_pos;
+    uint32_t rec_n = n_prompt < 2048u ? n_prompt : 2048u;
+    memcpy(e->last_prompt, prompt_toks, (size_t)rec_n * sizeof(uint32_t));
+    e->last_n_prompt = rec_n;
+
+    uint32_t match = 0;
+    while (match < e->kv_len && match < n_prompt && e->kv_toks[match] == prompt_toks[match]) match++;
+    memcpy(e->kv_toks, prompt_toks, (size_t)rec_n * sizeof(uint32_t));
+    e->kv_len = rec_n;
+    pthread_mutex_unlock(&e->mu);
+
+    int ngen = 0;
+    int cmode = atomic_load(&e->cancel_mode);
+    if (cmode > 0) {
+        if (cb) {
+            (void)cb(" to=user", 100, cb_user);
+            (void)cb("", GLIM_MSG_TOK, cb_user);
+        }
+        for (int s = 0; s < cmode && ngen < max_new_tokens; s++) {
+            ngen++;
+            atomic_fetch_add(&e->cancel_emitted, 1);
+            if (cb && !cb("G", 65, cb_user)) break;
+            mock_sleep_us(5000);
+        }
+        atomic_store(&e->cancel_finished, 1);
+    } else if (atomic_load(&e->emit_tool_call)) {
+        if (cb) {
+            (void)cb(" to=alpha", 100, cb_user);
+            (void)cb("", GLIM_MSG_TOK, cb_user);
+            (void)cb("<atem:function_calls><atem:invoke name=\"alpha\"><atem:parameter name=\"x\">1</atem:parameter></atem:invoke></atem:function_calls>",
+                     GLIM_SENTINEL_TC_TOK, cb_user);
+            (void)cb("", GLIM_EOM_TOK, cb_user);
+        }
+        ngen = 4;
+    } else {
+        if (cb) {
+            (void)cb(" to=user", 100, cb_user);
+            (void)cb("", GLIM_MSG_TOK, cb_user);
+            (void)cb("GLIM_SENTINEL", GLIM_SENTINEL_TXT_TOK, cb_user);
+        }
+        ngen = 3;
+    }
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->prompt_tokens    = (int)n_prompt;
+        out_stats->cached_tokens    = (int)match;
+        out_stats->generated_tokens = ngen;
+        out_stats->hit_eos          = (cmode == 0);
+    }
+    return ngen;
+}
+
+struct nano_engine {
+    pthread_mutex_t  mu;
+    jko_tokenizer_t *tok;
+    uint32_t         max_ctx;
+    uint32_t         kv_toks[2048];
+    uint32_t         kv_len;
+    uint32_t         last_prompt[2048];
+    uint32_t         last_n_prompt;
+    _Atomic uint64_t reset_calls;
+    _Atomic uint64_t cached_gen_calls;
+    _Atomic uint64_t uncached_gen_calls;
+    _Atomic int      emit_tool_call;
+    _Atomic int      cancel_mode;
+    _Atomic int      cancel_emitted;
+    _Atomic int      cancel_finished;
+};
+
+const char *nano_model_name(const nano_engine_t *e) { (void)e; return "mock-nano"; }
+uint32_t    nano_max_ctx(const nano_engine_t *e)    { return e ? e->max_ctx : 0u; }
+bool        nano_has_mtp(const nano_engine_t *e)    { (void)e; return false; }
+
+void nano_sessions_reset(nano_engine_t *e) {
+    if (!e) return;
+    pthread_mutex_lock(&e->mu);
+    e->kv_len = 0;
+    atomic_fetch_add(&e->reset_calls, 1);
+    pthread_mutex_unlock(&e->mu);
+}
+
+int nano_encode_plain(const nano_engine_t *e, const char *text, uint32_t *out, int max_out) {
+    if (!e || !e->tok || !text || !out || max_out < 0) return -1;
+    return jko_tokenizer_encode_strict(e->tok, text, out, max_out, false);
+}
+
+static int mock_nano_gen_common(nano_engine_t *e, const uint32_t *prompt_toks, uint32_t n_prompt,
+                                bool use_cache, int max_tokens, nano_tok_cb_t cb, void *cb_user, nano_stats_t *out_stats) {
+    pthread_mutex_lock(&e->mu);
+    if (use_cache) atomic_fetch_add(&e->cached_gen_calls, 1);
+    else           atomic_fetch_add(&e->uncached_gen_calls, 1);
+    uint32_t rec_n = n_prompt < 2048u ? n_prompt : 2048u;
+    memcpy(e->last_prompt, prompt_toks, (size_t)rec_n * sizeof(uint32_t));
+    e->last_n_prompt = rec_n;
+
+    uint32_t match = 0;
+    if (use_cache) {
+        while (match < e->kv_len && match < n_prompt && e->kv_toks[match] == prompt_toks[match]) match++;
+    }
+    memcpy(e->kv_toks, prompt_toks, (size_t)rec_n * sizeof(uint32_t));
+    e->kv_len = rec_n;
+    pthread_mutex_unlock(&e->mu);
+
+    int ngen = 0;
+    int cmode = atomic_load(&e->cancel_mode);
+    if (cmode > 0) {
+        for (int s = 0; s < cmode && ngen < max_tokens; s++) {
+            ngen++;
+            atomic_fetch_add(&e->cancel_emitted, 1);
+            if (cb && !cb("N", 65, cb_user)) break;
+            mock_sleep_us(5000);
+        }
+        atomic_store(&e->cancel_finished, 1);
+    } else if (atomic_load(&e->emit_tool_call)) {
+        if (cb) {
+            (void)cb("", 9 /* TOK_TOOL_CALLS */, cb_user);
+            (void)cb("alpha", 100, cb_user);
+            (void)cb("", 32 /* TOK_ARGS */, cb_user);
+            (void)cb("{\"x\":1}", NANO_SENTINEL_TC_TOK, cb_user);
+        }
+        ngen = 4;
+    } else {
+        if (cb) (void)cb("NANO_SENTINEL", NANO_SENTINEL_TXT_TOK, cb_user);
+        ngen = 1;
+    }
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->prompt_tokens      = (int)n_prompt;
+        out_stats->prefix_cached_toks = (int)match;
+        out_stats->generated_tokens   = ngen;
+        out_stats->hit_eos            = (cmode == 0);
+    }
+    return ngen;
+}
+
+int nano_generate(nano_engine_t *e, const uint32_t *prompt_toks, uint32_t n_prompt,
+                  int max_tokens, const nano_sample_t *sp, nano_tok_cb_t cb, void *cb_user, nano_stats_t *out_stats) {
+    (void)sp;
+    return mock_nano_gen_common(e, prompt_toks, n_prompt, false, max_tokens, cb, cb_user, out_stats);
+}
+
+int nano_generate_cached(nano_engine_t *e, const uint32_t *prompt_toks, uint32_t n_prompt,
+                         uint32_t ckpt_hint_pos, int max_tokens, const nano_sample_t *sp,
+                         nano_tok_cb_t cb, void *cb_user, nano_stats_t *out_stats) {
+    (void)ckpt_hint_pos; (void)sp;
+    return mock_nano_gen_common(e, prompt_toks, n_prompt, true, max_tokens, cb, cb_user, out_stats);
+}
+
+typedef struct {
+    glimmer_engine_t *eng;
+    const char       *auth_file;
+    bool              stateless;
+} glim_srv_arg_t;
+
+static void *glim_srv_thread_fn(void *arg) {
+    glim_srv_arg_t *a = (glim_srv_arg_t *)arg;
+    assert(glimmer_run_server_ex(a->eng, "127.0.0.1", 0, "mock-glimmer", NULL, a->auth_file, a->stateless) == 0);
+    return NULL;
+}
+
+static int start_glimmer_server(pthread_t *th, glim_srv_arg_t *arg) {
+    assert(pthread_create(th, NULL, glim_srv_thread_fn, arg) == 0);
+    for (int i = 0; i < 400; i++) {
+        int p = glimmer_server_bound_port();
+        if (p > 0) return p;
+        mock_sleep_us(5000);
+    }
+    assert(!"glimmer server failed to bind");
+    return 0;
+}
+
+static void stop_glimmer_server(pthread_t th) {
+    glimmer_server_stop();
+    pthread_join(th, NULL);
+}
+
+typedef struct {
+    nano_engine_t *eng;
+    const char    *auth_file;
+    bool           stateless;
+} nano_srv_arg_t;
+
+static void *nano_srv_thread_fn(void *arg) {
+    nano_srv_arg_t *a = (nano_srv_arg_t *)arg;
+    assert(nano_serve_http_auth(a->eng, "127.0.0.1", 0, NULL, a->auth_file, a->stateless) == 0);
+    return NULL;
+}
+
+static int start_nano_server(pthread_t *th, nano_srv_arg_t *arg) {
+    assert(pthread_create(th, NULL, nano_srv_thread_fn, arg) == 0);
+    for (int i = 0; i < 400; i++) {
+        int p = nano_serve_http_bound_port();
+        if (p > 0) return p;
+        mock_sleep_us(5000);
+    }
+    assert(!"nano server failed to bind");
+    return 0;
+}
+
+static void stop_nano_server(pthread_t th) {
+    nano_serve_http_stop();
+    pthread_join(th, NULL);
+}
+
+static bool has_tok_id(const uint32_t *arr, uint32_t n, uint32_t target) {
+    for (uint32_t i = 0; i < n; i++) if (arr[i] == target) return true;
+    return false;
+}
+
+static void assert_cors_policy(int port, bool auth_enabled, const char *auth_hdr) {
+    http_resp_t r = http_request(port, "GET", "/health", NULL, NULL);
+    assert(r.status == 200);
+    if (auth_enabled) assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+    else              assert(strstr(r.raw, "Access-Control-Allow-Origin: *") != NULL);
+    free(r.raw);
+
+    r = http_request(port, "OPTIONS", "/v1/chat/completions", auth_hdr, NULL);
+    assert(r.status == 204);
+    if (auth_enabled) assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+    else              assert(strstr(r.raw, "Access-Control-Allow-Origin: *") != NULL);
+    free(r.raw);
+
+    r = http_request(port, "GET", "/v1/models", auth_hdr, NULL);
+    assert(r.status == 200);
+    if (auth_enabled) assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+    else              assert(strstr(r.raw, "Access-Control-Allow-Origin: *") != NULL);
+    free(r.raw);
+
+    r = http_request(port, "POST", "/v1/sessions/reset", auth_hdr, "{}");
+    assert(r.status == 200);
+    if (auth_enabled) assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+    else              assert(strstr(r.raw, "Access-Control-Allow-Origin: *") != NULL);
+    free(r.raw);
+
+    r = http_request(port, "POST", "/v1/chat/completions", auth_hdr,
+                     "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}]}");
+    assert(r.status == 200);
+    if (auth_enabled) assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+    else              assert(strstr(r.raw, "Access-Control-Allow-Origin: *") != NULL);
+    free(r.raw);
+
+    r = http_request(port, "POST", "/v1/chat/completions", auth_hdr,
+                     "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"stream\":true}");
+    assert(r.status == 200);
+    if (auth_enabled) assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+    else              assert(strstr(r.raw, "Access-Control-Allow-Origin: *") != NULL);
+    free(r.raw);
+
+    if (auth_enabled) {
+        r = http_request(port, "GET", "/v1/models", NULL, NULL);
+        assert(r.status == 401);
+        assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+        free(r.raw);
+    }
+}
+
+static void run_disconnect_cancel_probe(int port, const char *body,
+                                        _Atomic int *cancel_mode, _Atomic int *cancel_emitted, _Atomic int *cancel_finished) {
+    atomic_store(cancel_emitted, 0);
+    atomic_store(cancel_finished, 0);
+    atomic_store(cancel_mode, 200); // 200 * 5ms = 1000ms if not cancelled!
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+
+    char req[1024];
+    int rn = snprintf(req, sizeof(req),
+                      "POST /v1/chat/completions HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%d\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n%s",
+                      port, strlen(body), body);
+    assert(rn > 0);
+    ssize_t sw = send(fd, req, (size_t)rn, MSG_NOSIGNAL);
+    assert(sw == rn);
+
+    // Wait until token generation has actively started emitting tokens
+    for (int i = 0; i < 400 && atomic_load(cancel_emitted) < 2; i++) mock_sleep_us(2000);
+    assert(atomic_load(cancel_emitted) >= 2);
+
+    uint64_t t0 = jko_now_ns();
+    close(fd); // abrupt client TCP disconnect!
+
+    for (int i = 0; i < 200 && !atomic_load(cancel_finished); i++) mock_sleep_us(2000);
+    double elapsed_ms = (double)(jko_now_ns() - t0) * 1e-6;
+    assert(atomic_load(cancel_finished) == 1);
+    assert(elapsed_ms < 250.0);
+    assert(atomic_load(cancel_emitted) < 50);
+    atomic_store(cancel_mode, 0);
+}
+
+// ============================================================================
+// Test 6: M0 Hardening Across ALL 3 Servers (Stateless, CORS, EOF Cancel, Nano 400)
+// ============================================================================
+
+static void test_m0_all_servers(jko_engine_t *eng_http, jko_tokenizer_t *tok) {
+    char tok_path[] = "/tmp/jko_m0_tok_XXXXXX";
+    const char *secret = "m0_hardening_bearer_token_abc123";
+    char tok_contents[128];
+    snprintf(tok_contents, sizeof(tok_contents), "%s\n", secret);
+    write_temp_token_file(tok_path, tok_contents, strlen(tok_contents), 0600);
+    const char *auth_hdr = "Authorization: Bearer m0_hardening_bearer_token_abc123\r\n";
+
+    // --- 6A: http_server.c (stateless, cache_prompt:false, CORS, EOF cancel on sync & cbatch) ---
+    {
+        pthread_t th;
+        srv_thread_arg_t arg = { .eng = eng_http, .auth_file = NULL, .stateless = false };
+        int port = start_test_server(&th, &arg);
+        assert_cors_policy(port, false, NULL);
+
+        // Warm KV via cached request, then verify cache_prompt:false bypasses cbatch, gets cached_tokens=0, and clears KV!
+        http_resp_t r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                                     "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha beta\"}]}");
+        assert(r.status == 200); free(r.raw);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha beta\"}]}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") == NULL); free(r.raw);
+
+        uint64_t sl0 = atomic_load(&eng_http->stateless_calls);
+        uint64_t cb0 = atomic_load(&eng_http->cbatch_calls);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha beta\"}],\"cache_prompt\":false}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        assert(atomic_load(&eng_http->stateless_calls) == sl0 + 1);
+        assert(atomic_load(&eng_http->cbatch_calls) == cb0); // bypassed continuous batching!
+        pthread_mutex_lock(&eng_http->mu);
+        assert(eng_http->kv_len == 0); // KV wiped immediately after!
+        pthread_mutex_unlock(&eng_http->mu);
+
+        // /v1/completions with cache_prompt:false + invalid non-boolean cache_prompt -> 400
+        r = http_request(port, "POST", "/v1/completions", NULL,
+                         "{\"prompt\":\"alpha beta\",\"cache_prompt\":false}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"cache_prompt\":\"false\"}");
+        assert(r.status == 400); free(r.raw);
+
+        // Client TCP disconnect cancel: non-streaming & streaming on BOTH cbatch (temp=0) & sync (temp=0.7) paths!
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"max_tokens\":200}",
+                                    &eng_http->cancel_mode, &eng_http->cancel_emitted, &eng_http->cancel_finished);
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"stream\":true,\"max_tokens\":200}",
+                                    &eng_http->cancel_mode, &eng_http->cancel_emitted, &eng_http->cancel_finished);
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"temperature\":0.7,\"max_tokens\":200}",
+                                    &eng_http->cancel_mode, &eng_http->cancel_emitted, &eng_http->cancel_finished);
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"stream\":true,\"temperature\":0.7,\"max_tokens\":200}",
+                                    &eng_http->cancel_mode, &eng_http->cancel_emitted, &eng_http->cancel_finished);
+        stop_test_server(th);
+
+        // Server-wide --stateless + --auth-token-file
+        srv_thread_arg_t arg_sl = { .eng = eng_http, .auth_file = tok_path, .stateless = true };
+        int port_sl = start_test_server(&th, &arg_sl);
+        assert_cors_policy(port_sl, true, auth_hdr);
+        // Even with explicit "cache_prompt": true, --stateless forces stateless!
+        uint64_t sl1 = atomic_load(&eng_http->stateless_calls);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha beta\"}],\"cache_prompt\":true}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha beta\"}],\"cache_prompt\":true}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        assert(atomic_load(&eng_http->stateless_calls) == sl1 + 2);
+        stop_test_server(th);
+        printf("[PASS] http_server.c M0 hardening (--stateless, cache_prompt:false, CORS omission, sync+cbatch EOF cancel)\n");
+    }
+
+    // --- 6B: glimmer_server.c (stateless, cache_prompt:false, txt/tc cache bypass, CORS, EOF cancel) ---
+    {
+        glimmer_engine_t glim = { .mu = PTHREAD_MUTEX_INITIALIZER, .tok = tok, .max_ctx = 2048 };
+        pthread_t th;
+        glim_srv_arg_t arg = { .eng = &glim, .auth_file = NULL, .stateless = false };
+        int port = start_glimmer_server(&th, &arg);
+        assert_cors_policy(port, false, NULL);
+
+        // Turn 1 (cached): emits GLIM_SENTINEL_TXT_TOK -> populates txt_cache & KV
+        http_resp_t r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                                     "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}]}");
+        assert(r.status == 200 && strstr(r.body, "GLIM_SENTINEL") != NULL); free(r.raw);
+        // Turn 1b (cached tool call): emits GLIM_SENTINEL_TC_TOK -> populates tc_cache
+        atomic_store(&glim.emit_tool_call, 1);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}]}");
+        assert(r.status == 200);
+        char glim_tcid[64] = {0};
+        const char *idp = strstr(r.body, "call_glim_");
+        assert(idp != NULL);
+        size_t idl = strcspn(idp, "\"");
+        assert(idl < sizeof(glim_tcid));
+        memcpy(glim_tcid, idp, idl);
+        free(r.raw);
+        atomic_store(&glim.emit_tool_call, 0);
+
+        // Turn 2 (cached): MUST replay both GLIM_SENTINEL_TXT_TOK & GLIM_SENTINEL_TC_TOK and get cached_tokens > 0!
+        char turn2[1024];
+        snprintf(turn2, sizeof(turn2),
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"},"
+                 "{\"role\":\"assistant\",\"content\":\"GLIM_SENTINEL\",\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"alpha\",\"arguments\":\"{\\\"x\\\":1}\"}}]},"
+                 "{\"role\":\"tool\",\"tool_call_id\":\"%s\",\"content\":\"ok\"}]}",
+                 glim_tcid, glim_tcid);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL, turn2);
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") == NULL); free(r.raw);
+        pthread_mutex_lock(&glim.mu);
+        assert(has_tok_id(glim.last_prompt, glim.last_n_prompt, GLIM_SENTINEL_TXT_TOK));
+        assert(has_tok_id(glim.last_prompt, glim.last_n_prompt, GLIM_SENTINEL_TC_TOK));
+        pthread_mutex_unlock(&glim.mu);
+
+        // Turn 3 ("cache_prompt": false): MUST bypass txt_cache & tc_cache, reset KV before & after, cached_tokens==0!
+        char turn3[1024];
+        snprintf(turn3, sizeof(turn3),
+                 "{\"cache_prompt\":false,\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"},"
+                 "{\"role\":\"assistant\",\"content\":\"GLIM_SENTINEL\",\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"alpha\",\"arguments\":\"{\\\"x\\\":1}\"}}]},"
+                 "{\"role\":\"tool\",\"tool_call_id\":\"%s\",\"content\":\"ok\"}]}",
+                 glim_tcid, glim_tcid);
+        uint64_t rst0 = atomic_load(&glim.reset_calls);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL, turn3);
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        pthread_mutex_lock(&glim.mu);
+        assert(atomic_load(&glim.reset_calls) == rst0 + 2); // reset BEFORE and AFTER generation!
+        assert(glim.kv_len == 0);
+        assert(glim.last_ckpt_hint == 0);
+        assert(!has_tok_id(glim.last_prompt, glim.last_n_prompt, GLIM_SENTINEL_TXT_TOK));
+        assert(!has_tok_id(glim.last_prompt, glim.last_n_prompt, GLIM_SENTINEL_TC_TOK));
+        pthread_mutex_unlock(&glim.mu);
+
+        // /v1/completions with cache_prompt:false + invalid non-boolean cache_prompt -> 400
+        r = http_request(port, "POST", "/v1/completions", NULL, "{\"prompt\":\"alpha\",\"cache_prompt\":false}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"cache_prompt\":0}");
+        assert(r.status == 400); free(r.raw);
+
+        // Client TCP disconnect cancel (non-streaming & streaming)
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"max_tokens\":200}",
+                                    &glim.cancel_mode, &glim.cancel_emitted, &glim.cancel_finished);
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"stream\":true,\"max_tokens\":200}",
+                                    &glim.cancel_mode, &glim.cancel_emitted, &glim.cancel_finished);
+        stop_glimmer_server(th);
+
+        // Server-wide --stateless + --auth-token-file: txt_cache & tc_cache NEVER populated or read!
+        glim_srv_arg_t arg_sl = { .eng = &glim, .auth_file = tok_path, .stateless = true };
+        int port_sl = start_glimmer_server(&th, &arg_sl);
+        assert_cors_policy(port_sl, true, auth_hdr);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"cache_prompt\":true}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"},{\"role\":\"assistant\",\"content\":\"GLIM_SENTINEL\"},{\"role\":\"user\",\"content\":\"beta\"}],\"cache_prompt\":true}");
+        assert(r.status == 200 && strstr(r.body, "\"cached_tokens\":0") != NULL); free(r.raw);
+        pthread_mutex_lock(&glim.mu);
+        assert(!has_tok_id(glim.last_prompt, glim.last_n_prompt, GLIM_SENTINEL_TXT_TOK));
+        assert(glim.kv_len == 0);
+        pthread_mutex_unlock(&glim.mu);
+        stop_glimmer_server(th);
+        pthread_mutex_destroy(&glim.mu);
+        printf("[PASS] glimmer_server.c M0 hardening (--stateless, cache_prompt:false, txt/tc bypass, CORS omission, EOF cancel)\n");
+    }
+
+    // --- 6C: nano_server.c (stateless, cache_prompt:false, txt/tc cache bypass, CORS, EOF cancel, HTTP 400 overflow) ---
+    {
+        nano_engine_t nano = { .mu = PTHREAD_MUTEX_INITIALIZER, .tok = tok, .max_ctx = 512 };
+        pthread_t th;
+        nano_srv_arg_t arg = { .eng = &nano, .auth_file = NULL, .stateless = false };
+        int port = start_nano_server(&th, &arg);
+        assert_cors_policy(port, false, NULL);
+
+        // Turn 1 (cached): populates txt_cache & KV
+        http_resp_t r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                                     "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}]}");
+        assert(r.status == 200 && strstr(r.body, "NANO_SENTINEL") != NULL); free(r.raw);
+        // Turn 1b (cached tool call): populates tc_cache
+        atomic_store(&nano.emit_tool_call, 1);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}]}");
+        assert(r.status == 200);
+        char nano_tcid[64] = {0};
+        const char *idp = strstr(r.body, "call_nano_");
+        assert(idp != NULL);
+        size_t idl = strcspn(idp, "\"");
+        assert(idl < sizeof(nano_tcid));
+        memcpy(nano_tcid, idp, idl);
+        free(r.raw);
+        atomic_store(&nano.emit_tool_call, 0);
+
+        // Turn 2 (cached): replays NANO_SENTINEL_TXT_TOK & NANO_SENTINEL_TC_TOK and hits KV cache!
+        char turn2[1024];
+        snprintf(turn2, sizeof(turn2),
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"},"
+                 "{\"role\":\"assistant\",\"content\":\"NANO_SENTINEL\",\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"alpha\",\"arguments\":\"{\\\"x\\\":1}\"}}]},"
+                 "{\"role\":\"tool\",\"tool_call_id\":\"%s\",\"content\":\"ok\"}]}",
+                 nano_tcid, nano_tcid);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL, turn2);
+        assert(r.status == 200 && strstr(r.body, "\"prefix_cached_toks\":0") == NULL); free(r.raw);
+        pthread_mutex_lock(&nano.mu);
+        assert(has_tok_id(nano.last_prompt, nano.last_n_prompt, NANO_SENTINEL_TXT_TOK));
+        assert(has_tok_id(nano.last_prompt, nano.last_n_prompt, NANO_SENTINEL_TC_TOK));
+        pthread_mutex_unlock(&nano.mu);
+
+        // Turn 3 ("cache_prompt": false): bypasses txt_cache & tc_cache, uses uncached nano_generate, resets KV before & after!
+        char turn3[1024];
+        snprintf(turn3, sizeof(turn3),
+                 "{\"cache_prompt\":false,\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"},"
+                 "{\"role\":\"assistant\",\"content\":\"NANO_SENTINEL\",\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"alpha\",\"arguments\":\"{\\\"x\\\":1}\"}}]},"
+                 "{\"role\":\"tool\",\"tool_call_id\":\"%s\",\"content\":\"ok\"}]}",
+                 nano_tcid, nano_tcid);
+        uint64_t nrst0 = atomic_load(&nano.reset_calls);
+        uint64_t nunc0 = atomic_load(&nano.uncached_gen_calls);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL, turn3);
+        assert(r.status == 200 && strstr(r.body, "\"prefix_cached_toks\":0") != NULL); free(r.raw);
+        pthread_mutex_lock(&nano.mu);
+        assert(atomic_load(&nano.reset_calls) == nrst0 + 2);
+        assert(atomic_load(&nano.uncached_gen_calls) == nunc0 + 1);
+        assert(nano.kv_len == 0);
+        assert(!has_tok_id(nano.last_prompt, nano.last_n_prompt, NANO_SENTINEL_TXT_TOK));
+        assert(!has_tok_id(nano.last_prompt, nano.last_n_prompt, NANO_SENTINEL_TC_TOK));
+        pthread_mutex_unlock(&nano.mu);
+
+        // /v1/completions with cache_prompt:false + invalid non-boolean cache_prompt -> 400
+        r = http_request(port, "POST", "/v1/completions", NULL, "{\"prompt\":\"alpha\",\"cache_prompt\":false}");
+        assert(r.status == 200 && strstr(r.body, "\"prefix_cached_toks\":0") != NULL); free(r.raw);
+        r = http_request(port, "POST", "/v1/chat/completions", NULL,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"cache_prompt\":\"no\"}");
+        assert(r.status == 400); free(r.raw);
+
+        // Client TCP disconnect cancel (non-streaming & streaming)
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"max_tokens\":200}",
+                                    &nano.cancel_mode, &nano.cancel_emitted, &nano.cancel_finished);
+        run_disconnect_cancel_probe(port, "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"stream\":true,\"max_tokens\":200}",
+                                    &nano.cancel_mode, &nano.cancel_emitted, &nano.cancel_finished);
+        stop_nano_server(th);
+        pthread_mutex_destroy(&nano.mu);
+
+        // Server-wide --stateless + --auth-token-file + HTTP 400 context overflow (non-streaming & streaming)!
+        nano_engine_t nano_small = { .mu = PTHREAD_MUTEX_INITIALIZER, .tok = tok, .max_ctx = 128 };
+        nano_srv_arg_t arg_sl = { .eng = &nano_small, .auth_file = tok_path, .stateless = true };
+        int port_sl = start_nano_server(&th, &arg_sl);
+        assert_cors_policy(port_sl, true, auth_hdr);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"}],\"cache_prompt\":true}");
+        assert(r.status == 200 && strstr(r.body, "\"prefix_cached_toks\":0") != NULL); free(r.raw);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr,
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"alpha\"},{\"role\":\"assistant\",\"content\":\"NANO_SENTINEL\"},{\"role\":\"user\",\"content\":\"beta\"}],\"cache_prompt\":true}");
+        assert(r.status == 200 && strstr(r.body, "\"prefix_cached_toks\":0") != NULL); free(r.raw);
+        pthread_mutex_lock(&nano_small.mu);
+        assert(!has_tok_id(nano_small.last_prompt, nano_small.last_n_prompt, NANO_SENTINEL_TXT_TOK));
+        assert(nano_small.kv_len == 0);
+        pthread_mutex_unlock(&nano_small.mu);
+
+        // Overflow tests on nano_small (max_ctx = 128): MUST return 400 Bad Request (NOT 200 OK!)
+        char big_prompt[256];
+        memset(big_prompt, 'a', 180);
+        big_prompt[180] = '\0';
+        char ovf_body[512];
+        uint64_t g_before = atomic_load(&nano_small.uncached_gen_calls) + atomic_load(&nano_small.cached_gen_calls);
+        snprintf(ovf_body, sizeof(ovf_body), "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}]}", big_prompt);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr, ovf_body);
+        assert(r.status == 400 && strstr(r.body, "\"error\"") != NULL);
+        assert(strstr(r.raw, "Access-Control-Allow-") == NULL);
+        free(r.raw);
+
+        snprintf(ovf_body, sizeof(ovf_body), "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"stream\":true}", big_prompt);
+        r = http_request(port_sl, "POST", "/v1/chat/completions", auth_hdr, ovf_body);
+        assert(r.status == 400 && strstr(r.body, "\"error\"") != NULL);
+        assert(strstr(r.raw, "text/event-stream") == NULL);
+        free(r.raw);
+
+        snprintf(ovf_body, sizeof(ovf_body), "{\"prompt\":\"%s\"}", big_prompt);
+        r = http_request(port_sl, "POST", "/v1/completions", auth_hdr, ovf_body);
+        assert(r.status == 400 && strstr(r.body, "\"error\"") != NULL);
+        free(r.raw);
+
+        // Exact boundary check: prompt_tokens == max_ctx (128) MUST return 400; max_ctx - 1 (127) succeeds with 200!
+        uint32_t set_ids[64];
+        int n_set = jko_tokenizer_encode_strict(tok, "{\"reasoning_effort\": \"low\"}", set_ids, 64, false);
+        assert(n_set > 0 && 7 + n_set < 128);
+        int exact_chars = 128 - (7 + n_set); // 7 ctrl tokens: BOS, SET_O, SET_C, INST_O, INST_C, THINK_O, THINK_C
+        char exact_prompt[128];
+        memset(exact_prompt, 'a', (size_t)exact_chars);
+        exact_prompt[exact_chars] = '\0';
+        snprintf(ovf_body, sizeof(ovf_body), "{\"prompt\":\"%s\"}", exact_prompt);
+        r = http_request(port_sl, "POST", "/v1/completions", auth_hdr, ovf_body);
+        assert(r.status == 400 && strstr(r.body, "\"error\"") != NULL);
+        free(r.raw);
+        assert(atomic_load(&nano_small.uncached_gen_calls) + atomic_load(&nano_small.cached_gen_calls) == g_before);
+
+        exact_prompt[exact_chars - 1] = '\0';
+        snprintf(ovf_body, sizeof(ovf_body), "{\"prompt\":\"%s\"}", exact_prompt);
+        r = http_request(port_sl, "POST", "/v1/completions", auth_hdr, ovf_body);
+        assert(r.status == 200);
+        free(r.raw);
+        pthread_mutex_lock(&nano_small.mu);
+        assert(nano_small.last_n_prompt == 127u);
+        assert(atomic_load(&nano_small.uncached_gen_calls) + atomic_load(&nano_small.cached_gen_calls) == g_before + 1);
+        pthread_mutex_unlock(&nano_small.mu);
+
+        stop_nano_server(th);
+        pthread_mutex_destroy(&nano_small.mu);
+        printf("[PASS] nano_server.c M0 hardening (--stateless, cache_prompt:false, txt/tc bypass, CORS omission, EOF cancel, HTTP 400 overflow)\n");
+    }
+
+    unlink(tok_path);
 }
 
 int main(void) {
@@ -1279,6 +1986,7 @@ int main(void) {
     }
     test_http_shutdown_drains_inflight(eng_q4);
     test_http_auth_live(eng_q4);
+    test_m0_all_servers(eng_q4, tok_q4);
     mock_engine_destroy(eng_q4);
 
     jko_engine_t *eng_ink = mock_engine_create(tok_ink, true);

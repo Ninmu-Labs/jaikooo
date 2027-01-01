@@ -2317,30 +2317,35 @@ int jko_ink_generate_tokens_ex(
     int ret_val = -1;
 
     ink_session_t *s = ink_acquire_session(e, session_id);
+    const bool stateless = (opts && opts->stateless);
 
     // Exact multi-turn prefix reuse + Shared-Prefix CoW Checkpoint recovery!
-    uint32_t common = 0;
-    while (common < s->pos && common < (uint32_t)n_ptoks && s->tok_hist[common] == ptoks[common]) common++;
     uint32_t cached = 0;
-    if (common == s->pos && common > 0 && common < (uint32_t)n_ptoks) {
-        cached = common;
+    if (stateless) {
+        ink_reset_session_locked(e, s);
     } else {
-        // Check Shared-Prefix CoW Checkpoint (exact 64-tok page boundary, <1ms D2D restore!)
-        uint32_t c_match = 0;
-        while (c_match < e->ckpt.pos && c_match < (uint32_t)n_ptoks && e->ckpt.tok_hist[c_match] == ptoks[c_match]) c_match++;
-        if (c_match == e->ckpt.pos && e->ckpt.pos >= 256u && e->ckpt.pos < (uint32_t)n_ptoks) {
-            ink_ckpt_copy_state_locked(e, s, &e->ckpt);
-            cached = e->ckpt.pos;
+        uint32_t common = 0;
+        while (common < s->pos && common < (uint32_t)n_ptoks && s->tok_hist[common] == ptoks[common]) common++;
+        if (common == s->pos && common > 0 && common < (uint32_t)n_ptoks) {
+            cached = common;
         } else {
-            ink_reset_session_locked(e, s);
-            cached = 0;
+            // Check Shared-Prefix CoW Checkpoint (exact 64-tok page boundary, <1ms D2D restore!)
+            uint32_t c_match = 0;
+            while (c_match < e->ckpt.pos && c_match < (uint32_t)n_ptoks && e->ckpt.tok_hist[c_match] == ptoks[c_match]) c_match++;
+            if (c_match == e->ckpt.pos && e->ckpt.pos >= 256u && e->ckpt.pos < (uint32_t)n_ptoks) {
+                ink_ckpt_copy_state_locked(e, s, &e->ckpt);
+                cached = e->ckpt.pos;
+            } else {
+                ink_reset_session_locked(e, s);
+                cached = 0;
+            }
         }
     }
 
     // Target checkpoint position: exact 64-token page boundary >= 128 tokens before prompt end
     // (shares common system/repo prefix across S=4 concurrent agents AND guards against BPE boundary rollback!)
     uint32_t ckpt_target = 0;
-    if (n_ptoks >= 512) {
+    if (!stateless && n_ptoks >= 512) {
         uint32_t cand = ((uint32_t)n_ptoks >= 8192u)
             ? (((uint32_t)n_ptoks - 64u) & ~(INK_MAX_CHUNK - 1u))
             : (((uint32_t)n_ptoks - 64u) & ~(INK_PAGE_SIZE - 1u));
@@ -2560,6 +2565,7 @@ int jko_ink_generate_tokens_ex(
     ret_val = generated;
 
 unlock_cleanup:
+    if (stateless) ink_reset_session_locked(e, s);
     jko_req_scope_leave(&req_scope, jko_js_reset_shared, &e->js_schema,
                         &e->js_active, &e->js_pda, &e->sp, NULL,
                         &e->rng_state, NULL, NULL, NULL);
@@ -3212,6 +3218,7 @@ int jko_ink_submit_tokens_ex(
 
     const bool has_schema = (opts && opts->json_schema && opts->json_schema[0]);
     const bool has_vis    = (opts && opts->vis_embeds && opts->vis_n_tokens > 0);
+    const bool stateless  = (opts && opts->stateless);
     bool is_stoch = false;
     if (opts && opts->sample_params) {
         is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
@@ -3220,7 +3227,7 @@ int jko_ink_submit_tokens_ex(
         is_stoch = (e->sp.temperature > 0.0f || e->sp.repeat_penalty > 1.001f);
         pthread_mutex_unlock(&e->mu);
     }
-    if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch) {
+    if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch || stateless) {
         return jko_ink_generate_tokens_ex(eng, session_id, in_ptoks, n_ptoks, max_tokens, opts, cb, cb_user, out_stats);
     }
 

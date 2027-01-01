@@ -16,7 +16,7 @@ static void print_usage(const char *argv0) {
         "  %s verify -m <model.gguf> [-p <prompt>] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
         "  %s run    -m <model.gguf> [--draft <dflash.gguf>] [-p <prompt>] [-n <toks>] [--df-block <2..16>] [--hot-vocab <n>] [--no-plu] [--no-df] [--chat] [--tp 2 ...]\n"
         "  %s suite  -m <model.gguf> [--draft <dflash.gguf>] [--df-block <2..16>] [--hot-vocab <n>] [--long] [--tp 2 ...]\n"
-        "  %s serve  -m <model.gguf> [--draft <dflash.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--sessions <1..4>] [--telemetry-jsonl <path>] [--auth-token-file <path>] [--tp 2 ...]\n"
+        "  %s serve  -m <model.gguf> [--draft <dflash.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--sessions <1..4>] [--telemetry-jsonl <path>] [--auth-token-file <path>] [--stateless] [--tp 2 ...]\n"
         "  %s worker -m <model.gguf> [--ctx <n>] [--sessions <1..4>] --tp 2 --rank 1 --peer <rank0-ip:port> [--tp-wire fp32|bf16|q8]\n",
         argv0, argv0, argv0, argv0, argv0);
 }
@@ -290,7 +290,7 @@ static int cmd_serve(int argc, char **argv) {
     const char *model = NULL, *draft = NULL, *host = "127.0.0.1", *tp_peer = NULL, *telem = NULL, *auth_file = NULL;
     const char *mname = "Muse-Glimmer-1.5-30B";
     int port = 11438, df_block = 16, hot_vocab = GLIM_VOCAB, plu_max = 63;
-    bool use_tree = true;
+    bool use_tree = true, stateless = false;
     uint32_t max_ctx = 65536, max_sessions = 1, tp_w = 1, tp_r = 0, tp_wm = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
@@ -304,6 +304,7 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--hot-vocab") == 0 && i + 1 < argc) hot_vocab = atoi(argv[++i]);
         else if (strcmp(argv[i], "--plu-max") == 0 && i + 1 < argc) plu_max = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-tree") == 0) use_tree = false;
+        else if (strcmp(argv[i], "--stateless") == 0) stateless = true;
         else if ((strcmp(argv[i], "--telemetry-jsonl") == 0 || strcmp(argv[i], "--telemetry-log") == 0) && i + 1 < argc) telem = argv[++i];
         else if (strcmp(argv[i], "--auth-token-file") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "--auth-token-file requires a path argument\n"); return 1; }
@@ -325,7 +326,7 @@ static int cmd_serve(int argc, char **argv) {
     };
     glimmer_engine_t *e = glimmer_open(model, draft, &cfg);
     if (!e) return 1;
-    int rc = glimmer_run_server_ex(e, host, port, mname, telem, auth_file);
+    int rc = glimmer_run_server_ex(e, host, port, mname, telem, auth_file, stateless);
     glimmer_close(e);
     return rc;
 }

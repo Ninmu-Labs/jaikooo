@@ -22,7 +22,7 @@ static void print_usage(const char *argv0) {
         "  %s run    -m <model.gguf> [--mtp <mtp.gguf>] [-p <prompt>] [-n <toks>] [--trunk q8|i4|i4-all] [--temp <t>] [--no-plu] [--no-mtp] [--chat] [--tp 2 ...]\n"
         "  %s bench  -m <model.gguf> [--mtp <mtp.gguf>] [--pp <len>] [--tg <len>] [--runs <r>] [--sessions <1..8>] [--workload prose|code|edit] [--trunk q8|i4|i4-all] [--tp 2 ...]\n"
         "  %s suite  -m <model.gguf> [--mtp <mtp.gguf>] [--trunk q8|i4|i4-all] [--long] [--profile] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
-        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all] [--telemetry-jsonl <path>] [--auth-token-file <path>] [--tp 2 ...]\n"
+        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all] [--telemetry-jsonl <path>] [--auth-token-file <path>] [--stateless] [--tp 2 ...]\n"
         "  %s worker -m <model.gguf> [--ctx <n>] [--sessions <1..8>] [--trunk q8|i4|i4-all] --tp 2 --rank 1 --peer <rank0-ip:port> [--tp-wire fp32|bf16|q8]\n"
         "Default --trunk is q8 (100%% lossless stock GGUF, proven 90.0%%-93.0%% on 64K long-horizon coding; use --trunk i4-all for opt-in turbo).\n",
         argv0, argv0, argv0, argv0, argv0, argv0);
@@ -463,6 +463,7 @@ static int cmd_suite(int argc, char **argv) {
 static int cmd_serve(int argc, char **argv) {
     const char *model = NULL, *mtp = NULL, *host = "127.0.0.1", *telem = NULL, *tp_peer = NULL, *auth_file = NULL;
     int port = 8080, trunk_mode = NANO_TRUNK_Q8;
+    bool stateless = false;
     uint32_t max_ctx = 32768, tp_w = 1, tp_r = 0, tp_wm = 0, max_sess = 1;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
@@ -474,6 +475,7 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) max_sess = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--trunk") == 0 && i + 1 < argc) trunk_mode = parse_trunk_mode(argv[++i]);
+        else if (strcmp(argv[i], "--stateless") == 0) stateless = true;
         else if ((strcmp(argv[i], "--telemetry-jsonl") == 0 || strcmp(argv[i], "--telemetry-log") == 0) && i + 1 < argc) telem = argv[++i];
         else if (strcmp(argv[i], "--auth-token-file") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "--auth-token-file requires a path argument\n"); return 1; }
@@ -496,7 +498,7 @@ static int cmd_serve(int argc, char **argv) {
     };
     nano_engine_t *e = nano_open(model, mtp, &cfg);
     if (!e) return 1;
-    int rc = (tp_w == 2 && tp_r == 1) ? nano_worker_loop(e) : nano_serve_http_auth(e, host, port, telem, auth_file);
+    int rc = (tp_w == 2 && tp_r == 1) ? nano_worker_loop(e) : nano_serve_http_auth(e, host, port, telem, auth_file, stateless);
     nano_close(e);
     return rc;
 }

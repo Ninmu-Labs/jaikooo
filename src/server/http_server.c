@@ -40,6 +40,7 @@ typedef struct {
     size_t           web_html_len;
     const char      *telemetry_log_path;
     jko_auth_t       auth;
+    bool             stateless;
     pthread_mutex_t  log_mu;
     pthread_mutex_t  active_mu;
     pthread_cond_t   active_cv;
@@ -770,6 +771,7 @@ typedef struct {
     char        utf8_buf[8];
     size_t      utf8_len;
     bool        stopped_by_cb;
+    bool        client_disconnected;
 } http_gen_cb_t;
 
 // Compute how many trailing bytes in [buf, buf+len) belong to an incomplete UTF-8 sequence (0..3)
@@ -804,6 +806,10 @@ static bool send_sse_content(int fd, const char *model, const char *esc) {
 static bool http_token_cb(const char *piece, uint32_t tok_id, void *user) {
     (void)tok_id;
     http_gen_cb_t *g = (http_gen_cb_t *)user;
+    if (g->client_disconnected || jko_sock_disconnected(g->fd)) {
+        g->client_disconnected = true;
+        return false;
+    }
     char jbuf[256];
     bool json_done = false;
     if (g->json_mode && piece && piece[0]) {
@@ -869,7 +875,11 @@ static bool http_token_cb(const char *piece, uint32_t tok_id, void *user) {
         combined[emit_len] = '\0';
         char esc_piece[1024];
         json_escape(esc_piece, sizeof(esc_piece), combined);
-        return send_sse_content(g->fd, g->model, esc_piece) && !json_done;
+        if (!send_sse_content(g->fd, g->model, esc_piece)) {
+            g->client_disconnected = true;
+            return false;
+        }
+        return !json_done;
     } else {
         size_t plen = strlen(piece);
         if (g->accum_len + plen + 1 > g->accum_cap) {
@@ -886,23 +896,22 @@ static bool http_token_cb(const char *piece, uint32_t tok_id, void *user) {
     }
 }
 
-static void send_http_response(int fd, const char *status, const char *ctype, const char *body, size_t len) {
+__attribute__((noinline))
+static void send_http_response(int fd, bool auth_enabled, const char *status, const char *ctype, const char *body, size_t len) {
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %s\r\n"
                      "Content-Type: %s\r\n"
                      "Content-Length: %zu\r\n"
-                     "Access-Control-Allow-Origin: *\r\n"
-                     "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                     "%s"
                      "Connection: close\r\n\r\n",
-                     status, ctype, len);
+                     status, ctype, len, jko_cors_full_hdr(auth_enabled));
     send_all(fd, hdr, (size_t)n);
     if (body && len > 0) send_all(fd, body, len);
 }
 
-static void send_json(int fd, const char *body, size_t len) {
-    send_http_response(fd, "200 OK", "application/json", body, len);
+static void send_json(int fd, bool auth_enabled, const char *body, size_t len) {
+    send_http_response(fd, auth_enabled, "200 OK", "application/json", body, len);
 }
 
 static void *handle_client(void *arg) {
@@ -968,11 +977,11 @@ static void *handle_client(void *arg) {
     }
 
     if (strcmp(method, "OPTIONS") == 0) {
-        send_http_response(fd, "204 No Content", "text/plain", "", 0);
+        send_http_response(fd, ctx->auth.enabled, "204 No Content", "text/plain", "", 0);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) &&
                (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
         bool is_head = (strcmp(method, "HEAD") == 0);
-        send_http_response(fd, "200 OK", "text/html; charset=utf-8", is_head ? NULL : ctx->web_html, ctx->web_html_len);
+        send_http_response(fd, ctx->auth.enabled, "200 OK", "text/html; charset=utf-8", is_head ? NULL : ctx->web_html, ctx->web_html_len);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/telemetry") == 0) {
         jko_gen_stats_t st;
         jko_engine_get_stats(ctx->eng, &st);
@@ -995,11 +1004,11 @@ static void *handle_client(void *arg) {
                          st.vram_gib, jko_sys_read_rss_mib(), st.load_s, watts > 0 ? watts : 0.0,
                          st.prompt_tokens, st.generated_tokens, st.prefill_ms,
                          ctx->sys.has_xdna_npu ? "true" : "false");
-        send_json(fd, body, (size_t)n);
+        send_json(fd, ctx->auth.enabled, body, (size_t)n);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/sessions") == 0) {
         char sb[2048];
         int n = jko_engine_sessions_json(ctx->eng, sb, sizeof(sb));
-        send_json(fd, sb, (size_t)n);
+        send_json(fd, ctx->auth.enabled, sb, (size_t)n);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/sessions/reset") == 0) {
         char sid[64] = {0};
         if (hdr_end) {
@@ -1011,14 +1020,14 @@ static void *handle_client(void *arg) {
         }
         jko_engine_reset_session(ctx->eng, sid[0] ? sid : "*");
         const char *ok = "{\"status\":\"reset\"}";
-        send_json(fd, ok, strlen(ok));
+        send_json(fd, ctx->auth.enabled, ok, strlen(ok));
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         const char *hb = "{\"status\":\"ok\",\"engine\":\"jaikooo\",\"version\":\"2.3.0\",\"vendor\":\"Ninmu Labs\"}";
-        send_json(fd, hb, strlen(hb));
+        send_json(fd, ctx->auth.enabled, hb, strlen(hb));
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/theme") == 0) {
         char tb[256];
         int n = read_omarchy_theme_json(tb, sizeof(tb));
-        send_json(fd, tb, (size_t)n);
+        send_json(fd, ctx->auth.enabled, tb, (size_t)n);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
         jko_gen_stats_t st;
         jko_engine_get_stats(ctx->eng, &st);
@@ -1036,7 +1045,7 @@ static void *handle_client(void *arg) {
                          st.decode_tps, st.prefill_ms, st.spec_accept_len,
                          st.vram_gib, rss, watts > 0 ? watts : 0.0,
                          (unsigned long long)atomic_load(&ctx->requests_total));
-        send_http_response(fd, "200 OK", "text/plain; version=0.0.4; charset=utf-8", mb, (size_t)n);
+        send_http_response(fd, ctx->auth.enabled, "200 OK", "text/plain; version=0.0.4; charset=utf-8", mb, (size_t)n);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
         jko_gen_stats_t st;
         jko_engine_get_stats(ctx->eng, &st);
@@ -1046,13 +1055,17 @@ static void *handle_client(void *arg) {
         int n = snprintf(body, sizeof(body),
                          "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"ninmu-labs\"}]}",
                          esc_m);
-        send_http_response(fd, "200 OK", "application/json", body, (size_t)n);
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0 && hdr_end) {
+        send_http_response(fd, ctx->auth.enabled, "200 OK", "application/json", body, (size_t)n);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/v1/completions") == 0) && hdr_end) {
+        bool is_chat = (strcmp(path, "/v1/chat/completions") == 0);
         const char *body = skip_space(hdr_end + 4);
         const char *body_end = (*body == '{') ? json_value_end(body) : NULL;
         bool valid_req = body_end && !*skip_space(body_end);
         bool stream   = json_find_bool(body, "stream", false, &valid_req);
         bool thinking = json_find_bool(body, "enable_thinking", false, &valid_req);
+        bool cache_prompt = json_find_bool(body, "cache_prompt", true, &valid_req);
+        bool stateless = ctx->stateless || !cache_prompt;
         bool include_usage = json_find_bool(json_member(body, "stream_options"), "include_usage", false, &valid_req);
         int max_toks = json_find_int(body, "max_completion_tokens", json_find_int(body, "max_tokens", 4096));
         if (max_toks < 1) max_toks = 1;
@@ -1076,7 +1089,7 @@ static void *handle_client(void *arg) {
         bool has_tools = false;
         if (valid_req && !validate_tools_member(body, &tools_arr, &tools_len, &has_tools)) {
             const char *err = "{\"error\":{\"message\":\"Invalid or oversized tools definition\",\"type\":\"invalid_request_error\"}}";
-            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            send_http_response(fd, ctx->auth.enabled, "400 Bad Request", "application/json", err, strlen(err));
             goto done;
         }
         const char *rf_sa = NULL;
@@ -1084,12 +1097,12 @@ static void *handle_client(void *arg) {
         rf_status_t rf_st = valid_req ? parse_response_format(body, &rf_sa, &rf_slen) : RF_NONE;
         if (rf_st == RF_JSON_SCHEMA_INVALID) {
             const char *err = "{\"error\":{\"message\":\"Invalid, missing, or oversized response_format json_schema\",\"type\":\"invalid_request_error\"}}";
-            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            send_http_response(fd, ctx->auth.enabled, "400 Bad Request", "application/json", err, strlen(err));
             goto done;
         }
         if (rf_st == RF_JSON_SCHEMA_OK && has_tools) {
             const char *err = "{\"error\":{\"message\":\"response_format json_schema cannot be combined with tools\",\"type\":\"invalid_request_error\"}}";
-            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            send_http_response(fd, ctx->auth.enabled, "400 Bad Request", "application/json", err, strlen(err));
             goto done;
         }
         char *schema_str = NULL;
@@ -1097,7 +1110,7 @@ static void *handle_client(void *arg) {
             schema_str = malloc(rf_slen + 1);
             if (!schema_str) {
                 const char *err = "{\"error\":{\"message\":\"Out of memory copying json_schema\",\"type\":\"server_error\"}}";
-                send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+                send_http_response(fd, ctx->auth.enabled, "500 Internal Server Error", "application/json", err, strlen(err));
                 goto done;
             }
             memcpy(schema_str, rf_sa, rf_slen);
@@ -1107,7 +1120,7 @@ static void *handle_client(void *arg) {
         if (schema_str && jko_validate_json_schema(schema_str) != 0) {
             free(schema_str);
             const char *err = "{\"error\":{\"message\":\"Invalid or unsupported json_schema\",\"type\":\"invalid_request_error\"}}";
-            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            send_http_response(fd, ctx->auth.enabled, "400 Bad Request", "application/json", err, strlen(err));
             goto done;
         }
         bool json_mode = (!schema_str && rf_st == RF_JSON_OBJ && !has_tools);
@@ -1116,14 +1129,31 @@ static void *handle_client(void *arg) {
         uint32_t mctx = jko_engine_max_ctx(ctx->eng);
         int tok_cap = (mctx > 16) ? (int)(mctx - 16) : 4096;
         http_tokvec_t tv = { .toks = valid_req ? malloc((size_t)tok_cap * sizeof(uint32_t)) : NULL, .len = 0, .cap = tok_cap };
-        bool ok_fmt = valid_req && tok && tv.toks &&
-                      build_prompt_tokens_from_messages(tok, body, jko_engine_is_inkling2(ctx->eng),
-                                                        thinking, json_mode, &tv);
+        bool ok_fmt = false;
+        if (valid_req && tok && tv.toks) {
+            if (is_chat) {
+                ok_fmt = build_prompt_tokens_from_messages(tok, body, jko_engine_is_inkling2(ctx->eng),
+                                                           thinking, json_mode, &tv);
+            } else {
+                const char *pv = json_member(body, "prompt");
+                const char *pe = (pv && *pv == '"') ? json_value_end(pv) : NULL;
+                if (pe && pe > pv) {
+                    size_t pcap = (size_t)(pe - pv) + 1;
+                    char *pbuf = malloc(pcap);
+                    if (pbuf) {
+                        if (parse_json_str(pv, pbuf, pcap) && pbuf[0]) {
+                            ok_fmt = tv_push_lit(&tv, tok, pbuf) && tv.len > 0 && tv.len <= tv.cap;
+                        }
+                        free(pbuf);
+                    }
+                }
+            }
+        }
         if (!ok_fmt) {
             free(tv.toks);
             free(schema_str);
             const char *err = "{\"error\":\"Invalid or empty messages array\"}";
-            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            send_http_response(fd, ctx->auth.enabled, "400 Bad Request", "application/json", err, strlen(err));
             goto done;
         }
 
@@ -1191,40 +1221,54 @@ static void *handle_client(void *arg) {
                     free(tv.toks);
                     free(schema_str);
                     const char *err = "{\"error\":{\"message\":\"Invalid image_url or combined prompt+vision tokens exceed context limit\",\"type\":\"invalid_request_error\"}}";
-                    send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+                    send_http_response(fd, ctx->auth.enabled, "400 Bad Request", "application/json", err, strlen(err));
                     goto done;
                 }
             }
         }
 
+        if (jko_sock_disconnected(fd)) {
+            free(vis_embeds);
+            free(tv.toks);
+            free(schema_str);
+            goto done;
+        }
+
         atomic_fetch_add(&ctx->requests_total, 1);
 
         if (stream) {
-            const char *sse_hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Connection: close\r\n\r\n";
-            send_all(fd, sse_hdr, strlen(sse_hdr));
+            char sse_hdr[256];
+            int shn = snprintf(sse_hdr, sizeof(sse_hdr),
+                               "HTTP/1.1 200 OK\r\n"
+                               "Content-Type: text/event-stream\r\n"
+                               "Cache-Control: no-cache\r\n"
+                               "%s"
+                               "Connection: close\r\n\r\n",
+                               jko_cors_origin_hdr(ctx->auth.enabled));
+            if (shn <= 0 || !send_all(fd, sse_hdr, (size_t)shn)) cb.client_disconnected = true;
         }
-        if (cb.json_mode) (void)http_token_cb("{", 0, &cb);
+        if (cb.json_mode && !cb.client_disconnected) (void)http_token_cb("{", 0, &cb);
 
-        // Bind json_schema, sample_params, and vision embeddings strictly per-request inside the engine lock
+        // Bind json_schema, sample_params, vision embeddings, and stateless mode strictly per-request under engine lock
         jko_req_opts_t req_opts = {
             .sample_params = &sp_req,
             .json_schema   = schema_str,
             .vis_embeds    = vis_embeds,
             .vis_n_tokens  = vis_n_toks,
+            .stateless     = stateless,
         };
         jko_gen_stats_t st = {0};
-        int gen_rc = jko_engine_submit_tokens_ex(
+        int gen_rc = cb.client_disconnected ? 0 : jko_engine_submit_tokens_ex(
             ctx->eng, session_id[0] ? session_id : NULL,
             tv.toks, tv.len, max_toks, &req_opts,
             http_token_cb, &cb, &st);
         free(schema_str);
         free(vis_embeds);
         free(tv.toks);
+        if (cb.client_disconnected) {
+            free(cb.accum);
+            goto done;
+        }
         if (gen_rc < 0) {
             free(cb.accum);
             if (stream) {
@@ -1232,7 +1276,7 @@ static void *handle_client(void *arg) {
                 send_all(fd, sse_err, strlen(sse_err));
             } else {
                 const char *err = "{\"error\":{\"message\":\"Generation failed\",\"type\":\"server_error\"}}";
-                send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+                send_http_response(fd, ctx->auth.enabled, "500 Internal Server Error", "application/json", err, strlen(err));
             }
             goto done;
         }
@@ -1336,7 +1380,7 @@ static void *handle_client(void *arg) {
                              (n_tc && tc_json) ? "tool_calls" : reason, usage,
                              st.prefill_ms, st.decode_tps, st.gpu_ms_per_tok, st.eff_gbs, st.spec_accept_len,
                              st.dflash_draft_ms, st.dflash_inject_ms, st.vram_gib, st.rss_mib, watts);
-            send_http_response(fd, "200 OK", "application/json", resp, (size_t)n);
+            send_http_response(fd, ctx->auth.enabled, "200 OK", "application/json", resp, (size_t)n);
             free(resp);
             free(esc_ans);
             free(tc_json);
@@ -1345,7 +1389,7 @@ static void *handle_client(void *arg) {
         free(cb.accum);
     } else {
         const char *nf = "{\"error\":\"Not found\"}";
-        send_http_response(fd, "404 Not Found", "application/json", nf, strlen(nf));
+        send_http_response(fd, ctx->auth.enabled, "404 Not Found", "application/json", nf, strlen(nf));
     }
 
 done:
@@ -1363,11 +1407,11 @@ int jko_serve_http_validate_auth_file(const char *auth_token_file) {
 }
 
 int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len,
-                      const char *telemetry_log_path, const char *auth_token_file) {
+                      const char *telemetry_log_path, const char *auth_token_file, bool stateless) {
     atomic_store(&g_stop_server, 0);
     srv_ctx_t ctx = {
         .eng = eng, .web_html = web_html, .web_html_len = web_html_len,
-        .telemetry_log_path = telemetry_log_path
+        .telemetry_log_path = telemetry_log_path, .stateless = stateless
     };
     if (jko_auth_load_file(&ctx.auth, auth_token_file) != 0) {
         return 1;
@@ -1478,5 +1522,5 @@ int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const 
 }
 
 int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path) {
-    return jko_serve_http_ex(eng, bind_addr, port, web_html, web_html_len, telemetry_log_path, NULL);
+    return jko_serve_http_ex(eng, bind_addr, port, web_html, web_html_len, telemetry_log_path, NULL, false);
 }

@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -181,16 +182,37 @@ static inline bool jko_auth_check_request(const jko_auth_t *auth, const char *ra
     return jko_auth_ct_equal(tok_ptr, tok_len, auth->token, auth->token_len);
 }
 
+static inline const char *jko_cors_origin_hdr(bool auth_enabled) {
+    return auth_enabled ? "" : "Access-Control-Allow-Origin: *\r\n";
+}
+
+static inline const char *jko_cors_full_hdr(bool auth_enabled) {
+    return auth_enabled ? "" :
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+}
+
+// Non-blocking client-socket EOF/reset check for token callbacks (streaming & non-streaming).
+static inline bool jko_sock_disconnected(int fd) {
+    if (fd < 0) return true;
+    char b;
+    ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0) return true;
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    struct pollfd pfd = { .fd = fd, .events = POLLRDHUP, .revents = 0 };
+    int pr = poll(&pfd, 1, 0);
+    if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLRDHUP))) return true;
+    return false;
+}
+
 static inline void jko_auth_send_401(int fd) {
     static const char body[] = "{\"error\":{\"message\":\"Unauthorized\",\"type\":\"authentication_error\"}}";
-    char resp[512];
+    char resp[384];
     int n = snprintf(resp, sizeof(resp),
                      "HTTP/1.1 401 Unauthorized\r\n"
                      "Content-Type: application/json\r\n"
                      "WWW-Authenticate: Bearer\r\n"
-                     "Access-Control-Allow-Origin: *\r\n"
-                     "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                      "Content-Length: %zu\r\n"
                      "Connection: close\r\n\r\n%s",
                      sizeof(body) - 1, body);

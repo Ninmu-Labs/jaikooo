@@ -59,7 +59,7 @@ static int exec_hub(int argc, char **argv, const char *sub) {
 }
 
 #define SERVE_USAGE "%s serve [-m MODEL] [--draft MODEL] [--mmproj FILE] [--ctx N] [--kv-q8|--kv-q4] " \
-                   "[--sessions 1..8] [--port N] [--bind IP] [--telemetry-log FILE] [--auth-token-file FILE]\n"
+                   "[--sessions 1..8] [--port N] [--bind IP] [--telemetry-log FILE] [--auth-token-file FILE] [--stateless]\n"
 
 static void print_usage(const char *a) {
     printf(
@@ -200,6 +200,7 @@ int main(int argc, char **argv) {
         int         port            = 11434;
         uint32_t    ctx_len         = 0;
         uint32_t    sessions        = 4;
+        bool        stateless       = false;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model_path = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft_path = argv[++i];
@@ -211,6 +212,7 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--kv-q4") == 0) setenv("JKO_KV_Q4", "1", 1);
             else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) sessions = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--telemetry-log") == 0 && i + 1 < argc) tlog_path = argv[++i];
+            else if (strcmp(argv[i], "--stateless") == 0) stateless = true;
             else if (strcmp(argv[i], "--auth-token-file") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "[jaikooo] --auth-token-file requires a path argument\n");
@@ -233,7 +235,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[jaikooo] Failed to load --mmproj: %s\n", mmproj_path);
             jko_engine_close(eng); jko_assets_free(&a); return 1;
         }
-        int rc = jko_serve_http_ex(eng, bind_addr, port, a.web_html, a.web_html_sz, tlog_path, auth_token_file);
+        int rc = jko_serve_http_ex(eng, bind_addr, port, a.web_html, a.web_html_sz, tlog_path, auth_token_file, stateless);
         jko_engine_close(eng);
         jko_assets_free(&a);
         return rc;

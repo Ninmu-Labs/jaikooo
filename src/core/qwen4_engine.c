@@ -3400,8 +3400,9 @@ int jko_engine_generate_tokens_ex(
     if (e->js_active && !req_schema) jko_js_pda_reset(&e->js_pda, &e->js_schema);
 
     // Stage 4: Zero-Copy Multi-Turn GDN+QSA+PLE+DFlash2 Prefix State Cache Lookup!
+    const bool stateless = (opts && opts->stateless);
     uint32_t cached_prefix = 0;
-    bool cache_enabled = (getenv("JKO_NO_PREFIX_CACHE") == NULL) && (e->pending_img_tokens == 0);
+    bool cache_enabled = !stateless && (getenv("JKO_NO_PREFIX_CACHE") == NULL) && (e->pending_img_tokens == 0);
     if (cache_enabled && e->prefix_cache_valid && e->pos > 0) {
         engine_save_active_session(e);
         cached_prefix = q4_match_live_prefix(e, e->cur_session, prompt_toks, n_prompt);
@@ -3776,6 +3777,13 @@ int jko_engine_generate_tokens_ex(
     e->last_stats = st;
     pthread_mutex_unlock(&e->stats_mu);
     if (out_stats) *out_stats = st;
+
+    if (stateless) {
+        jko_engine_reset(e);
+        pthread_mutex_lock(&e->stats_mu);
+        e->last_stats.kv_pages_used = e->kv_pool.num_pages - e->kv_pool.free_top;
+        pthread_mutex_unlock(&e->stats_mu);
+    }
 
     jko_req_scope_leave(&req_scope, jko_js_reset_shared, &e->js_schema,
                         &e->js_active, &e->js_pda, &e->sample_cfg, &e->stochastic_active,
@@ -4854,6 +4862,7 @@ int jko_engine_submit_tokens_ex(
     }
     const bool has_schema = (opts && opts->json_schema && opts->json_schema[0]);
     const bool has_vis    = (opts && opts->vis_embeds && opts->vis_n_tokens > 0);
+    const bool stateless  = (opts && opts->stateless);
     bool is_stoch = false;
     if (opts && opts->sample_params) {
         is_stoch = (opts->sample_params->temperature > 0.0f || opts->sample_params->repeat_penalty > 1.001f);
@@ -4862,7 +4871,7 @@ int jko_engine_submit_tokens_ex(
         is_stoch = (e->sample_cfg.temperature > 0.0f || e->sample_cfg.repeat_penalty > 1.001f);
         pthread_mutex_unlock(&e->mu);
     }
-    if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch) {
+    if (!e->cb_started || e->max_sessions <= 1 || has_schema || has_vis || is_stoch || stateless) {
         return jko_engine_generate_tokens_ex(e, session_id, in_prompt_toks, n_prompt, max_tokens, opts, cb, cb_user, out_stats);
     }
 
