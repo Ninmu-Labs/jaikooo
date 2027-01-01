@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,13 +45,21 @@ enum {
     TOK_SETTINGS_CLOSE = 37,
 };
 
-static volatile sig_atomic_t g_nano_stop = 0;
-static volatile sig_atomic_t g_nano_cancel = 0;
-static int g_nano_srv_fd = -1;
+static _Atomic sig_atomic_t g_nano_stop = 0;
+static _Atomic sig_atomic_t g_nano_cancel = 0;
+static _Atomic int g_nano_bound_port = 0;
+
 static void nano_on_sig(int s) {
     (void)s;
-    g_nano_stop = 1;
-    if (g_nano_srv_fd >= 0) { shutdown(g_nano_srv_fd, SHUT_RDWR); }
+    atomic_store_explicit(&g_nano_stop, 1, memory_order_relaxed);
+}
+
+int nano_serve_http_bound_port(void) {
+    return atomic_load(&g_nano_bound_port);
+}
+
+void nano_serve_http_stop(void) {
+    atomic_store(&g_nano_stop, 1);
 }
 
 // ---------- Dynamic String Buffer & Token Vector ----------
@@ -134,12 +143,12 @@ static bool send_all(int fd, const char *buf, size_t len) {
         struct pollfd pfd = { .fd = fd, .events = POLLOUT };
         int pr = poll(&pfd, 1, 200);
         if (pr == 0) {
-            if (g_nano_stop) return false;
+            if (atomic_load_explicit(&g_nano_stop, memory_order_relaxed)) return false;
             continue;
         }
         if (pr < 0) {
             if (errno == EINTR) {
-                if (g_nano_stop) return false;
+                if (atomic_load_explicit(&g_nano_stop, memory_order_relaxed)) return false;
                 continue;
             }
             return false;
@@ -149,7 +158,7 @@ static bool send_all(int fd, const char *buf, size_t len) {
         if (w > 0) {
             off += (size_t)w;
         } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (g_nano_stop) return false;
+            if (atomic_load_explicit(&g_nano_stop, memory_order_relaxed)) return false;
             continue;
         } else {
             return false;
@@ -342,6 +351,7 @@ typedef struct {
     uint64_t        tot_prompt_toks;
     uint64_t        tot_cached_toks;
     jko_auth_t      auth;
+    bool            stateless;
     pthread_mutex_t active_mu;
     pthread_cond_t  active_cv;
     uint32_t        active_conns;
@@ -907,10 +917,10 @@ static bool sse_push_utf8(stream_ctx_t *c, int st, int tc_idx, const char *bytes
 
 static bool nano_srv_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
     stream_ctx_t *c = (stream_ctx_t *)user;
-    if (g_nano_stop || g_nano_cancel || !c->client_alive) return false;
-    char peek_b;
-    ssize_t pr = recv(c->fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+    if (atomic_load_explicit(&g_nano_stop, memory_order_relaxed) ||
+        atomic_load_explicit(&g_nano_cancel, memory_order_relaxed) ||
+        !c->client_alive) return false;
+    if (jko_sock_disconnected(c->fd)) {
         c->client_alive = false;
         return false;
     }
@@ -932,7 +942,9 @@ static bool nano_srv_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
         if (c->n_tcs < NANO_MAX_TCS) {
             int idx = c->n_tcs++;
             c->cur_tc = idx;
-            snprintf(c->tcs[idx].id, sizeof(c->tcs[idx].id), "call_nano_%s_%d", c->req_id + 14, idx);
+            char seq_copy[24];
+            snprintf(seq_copy, sizeof(seq_copy), "%s", c->req_id + 14);
+            snprintf(c->tcs[idx].id, sizeof(c->tcs[idx].id), "call_nano_%.20s_%u", seq_copy, (unsigned)idx);
             // Trim whitespace from tool name
             const char *nm = c->pending_name.data ? c->pending_name.data : "";
             size_t nl = c->pending_name.len;
@@ -993,7 +1005,7 @@ static char *read_http_request(int fd, size_t *out_len) {
 
     int idle_ticks = 0;
     while (len < (32ULL << 20)) {
-        if (g_nano_stop) break;
+        if (atomic_load_explicit(&g_nano_stop, memory_order_relaxed)) break;
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, 100);
         if (pr < 0) { if (errno == EINTR) continue; break; }
@@ -1056,9 +1068,13 @@ static void *handle_conn(void *arg) {
         }
     }
 
+    const char *cors_o = jko_cors_origin_hdr(srv->auth.enabled);
     if (strcmp(method, "OPTIONS") == 0) {
-        const char *r = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        send_all(fd, r, strlen(r));
+        char r[256];
+        int rl = snprintf(r, sizeof(r),
+            "HTTP/1.1 204 No Content\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n",
+            srv->auth.enabled ? "" : "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n");
+        send_all(fd, r, (size_t)rl);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         pthread_mutex_lock(&srv->eng_mu);
         nano_stats_t ls = srv->last_st;
@@ -1074,7 +1090,7 @@ static void *handle_conn(void *arg) {
             (unsigned long long)rseq, ls.decode_tps, ls.prefill_tps);
         char hdr[256];
         int hl = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", bl);
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n", cors_o, bl);
         send_all(fd, hdr, (size_t)hl);
         send_all(fd, b, (size_t)bl);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
@@ -1110,22 +1126,46 @@ static void *handle_conn(void *arg) {
         char b[256];
         int bl = snprintf(b, sizeof(b), "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"ninmu-labs\"}]}", mname);
         char hdr[256];
-        int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", bl);
+        int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n", cors_o, bl);
         send_all(fd, hdr, (size_t)hl);
         send_all(fd, b, (size_t)bl);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/sessions/reset") == 0) {
-        g_nano_cancel = 1;
+        atomic_store(&g_nano_cancel, 1);
         pthread_mutex_lock(&srv->eng_mu);
-        g_nano_cancel = 0;
+        atomic_store(&g_nano_cancel, 0);
         nano_sessions_reset(srv->e);
         tc_cache_clear(srv);
         pthread_mutex_unlock(&srv->eng_mu);
-        const char *r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"status\":\"reset\",\"reset\":true}";
-        send_all(fd, r, strlen(r));
+        char r[256];
+        int rl = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: 31\r\nConnection: close\r\n\r\n{\"status\":\"reset\",\"reset\":true}", cors_o);
+        send_all(fd, r, (size_t)rl);
     } else if (strcmp(method, "POST") == 0 &&
                (strncmp(path, "/v1/chat/completions", 20) == 0 || strncmp(path, "/v1/completions", 15) == 0)) {
         const char *body = strstr(buf, "\r\n\r\n");
         body = body ? body + 4 : "{}";
+
+        bool cache_prompt = true;
+        const char *cp_v = json_obj_get(body, "cache_prompt");
+        if (cp_v) {
+            const char *cp_s = skip_ws(cp_v);
+            size_t cp_n = strcspn(cp_s, " \t\r\n,}");
+            if (cp_n == 5 && memcmp(cp_s, "false", 5) == 0) cache_prompt = false;
+            else if (!(cp_n == 4 && memcmp(cp_s, "true", 4) == 0)) {
+                const char *eb = "{\"error\":{\"message\":\"cache_prompt must be a boolean\",\"type\":\"invalid_request_error\"}}";
+                char eh[256];
+                int ehl = snprintf(eh, sizeof(eh),
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                    cors_o, strlen(eb));
+                send_all(fd, eh, (size_t)ehl);
+                send_all(fd, eb, strlen(eb));
+                free(buf);
+                close(fd);
+                nano_conn_done(srv);
+                return NULL;
+            }
+        }
+        bool req_stateless = srv->stateless || !cache_prompt;
 
         bool stream = false;
         const char *sv = json_obj_get(body, "stream");
@@ -1176,8 +1216,8 @@ static void *handle_conn(void *arg) {
             const char *eb = "{\"error\":{\"message\":\"Out of memory allocating prompt buffer\",\"type\":\"server_error\"}}";
             char eh[256];
             int ehl = snprintf(eh, sizeof(eh),
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                strlen(eb));
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                cors_o, strlen(eb));
             send_all(fd, eh, (size_t)ehl);
             send_all(fd, eb, strlen(eb));
             free(buf);
@@ -1189,8 +1229,16 @@ static void *handle_conn(void *arg) {
         uint64_t t_req0 = jko_now_ns();
 
         pthread_mutex_lock(&srv->eng_mu);
+        if (jko_sock_disconnected(fd)) {
+            pthread_mutex_unlock(&srv->eng_mu);
+            free(toks.toks);
+            free(buf);
+            close(fd);
+            nano_conn_done(srv);
+            return NULL;
+        }
         uint64_t seq = ++srv->req_seq;
-        build_mistral_tokens(srv, srv->e, body, enable_thinking, effort, &toks, &ckpt_hint);
+        build_mistral_tokens(req_stateless ? NULL : srv, srv->e, body, enable_thinking, effort, &toks, &ckpt_hint);
         if (toks.oom || toks.err || toks.len == 0 || toks.len >= mctx) {
             pthread_mutex_unlock(&srv->eng_mu);
             const char *status = toks.oom ? "500 Internal Server Error" : "400 Bad Request";
@@ -1200,8 +1248,8 @@ static void *handle_conn(void *arg) {
                 : snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}", mctx);
             char eh[256];
             int ehl = snprintf(eh, sizeof(eh),
-                "HTTP/1.1 %s\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-                status, el);
+                "HTTP/1.1 %s\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
+                status, cors_o, el);
             send_all(fd, eh, (size_t)ehl);
             send_all(fd, eb, (size_t)el);
             free(toks.toks);
@@ -1224,27 +1272,37 @@ static void *handle_conn(void *arg) {
         snprintf(ctx.req_id, sizeof(ctx.req_id), "chatcmpl-nano-%llu", (unsigned long long)seq);
 
         if (stream) {
-            const char *sh = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-            if (!send_all(fd, sh, strlen(sh))) ctx.client_alive = false;
+            char sh[256];
+            int shl = snprintf(sh, sizeof(sh),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%sConnection: close\r\n\r\n", cors_o);
+            if (shl <= 0 || !send_all(fd, sh, (size_t)shl)) ctx.client_alive = false;
         }
 
         nano_sample_t sp = { .temperature = temp, .top_p = top_p, .top_k = top_k, .repeat_penalty = 1.0f };
         nano_stats_t st = {0};
+        if (req_stateless) nano_sessions_reset(srv->e);
         if (toks.len > 0 && toks.len < mctx && ctx.client_alive) {
-            nano_generate_cached(srv->e, toks.toks, toks.len, ckpt_hint, max_toks, &sp, nano_srv_tok_cb, &ctx, &st);
+            if (req_stateless) {
+                nano_generate(srv->e, toks.toks, toks.len, max_toks, &sp, nano_srv_tok_cb, &ctx, &st);
+            } else {
+                nano_generate_cached(srv->e, toks.toks, toks.len, ckpt_hint, max_toks, &sp, nano_srv_tok_cb, &ctx, &st);
+            }
         }
+        if (req_stateless) nano_sessions_reset(srv->e);
         if (stream && ctx.client_alive) sse_flush_utf8(&ctx);
         double ttft_ms = (ctx.t_first_tok_ns > t_req0) ? ((double)(ctx.t_first_tok_ns - t_req0) * 1e-6) : st.prefill_ms;
         const char *fr = (!st.hit_eos) ? "length" : ((ctx.n_tcs > 0) ? "tool_calls" : "stop");
 
-        // Record emitted content & tool-call exact tok_ids so Turn 2+ achieves 100% KV/GDP reuse
-        if (ctx.content.len > 0 && ctx.content_toks.len > 0) {
-            txt_cache_put(srv, ctx.content.data, ctx.content.len, ctx.content_toks.data, ctx.content_toks.len);
-        }
-        for (int i = 0; i < ctx.n_tcs; i++) {
-            const char *nm = ctx.tcs[i].name.data ? ctx.tcs[i].name.data : "";
-            const char *ag = (ctx.tcs[i].args.data && ctx.tcs[i].args.len) ? ctx.tcs[i].args.data : "{}";
-            tc_cache_put(srv, ctx.tcs[i].id, nm, ag, ctx.tcs[i].toks.data, ctx.tcs[i].toks.len);
+        // Record emitted content & tool-call exact tok_ids so Turn 2+ achieves 100% KV/GDP reuse (skipped in stateless mode)
+        if (!req_stateless && ctx.client_alive) {
+            if (ctx.content.len > 0 && ctx.content_toks.len > 0) {
+                txt_cache_put(srv, ctx.content.data, ctx.content.len, ctx.content_toks.data, ctx.content_toks.len);
+            }
+            for (int i = 0; i < ctx.n_tcs; i++) {
+                const char *nm = ctx.tcs[i].name.data ? ctx.tcs[i].name.data : "";
+                const char *ag = (ctx.tcs[i].args.data && ctx.tcs[i].args.len) ? ctx.tcs[i].args.data : "{}";
+                tc_cache_put(srv, ctx.tcs[i].id, nm, ag, ctx.tcs[i].toks.data, ctx.tcs[i].toks.len);
+            }
         }
         srv->last_st = st;
         srv->tot_prompt_toks += (uint64_t)(st.prompt_tokens > 0 ? st.prompt_tokens : 0);
@@ -1297,7 +1355,7 @@ static void *handle_conn(void *arg) {
             sbuf_appends(&tail, "data: [DONE]\n\n");
             send_all(fd, tail.data, tail.len);
             sbuf_free(&tail);
-        } else if (!stream) {
+        } else if (!stream && ctx.client_alive) {
             sbuf_t resp = {0};
             sbuf_appendf(&resp, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
                                 "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",",
@@ -1339,8 +1397,8 @@ static void *handle_conn(void *arg) {
                 st.prefill_ms, st.prefill_tps, st.decode_tps, st.spec_accept_len, st.watts);
             char hdr[256];
             int hl = snprintf(hdr, sizeof(hdr),
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                resp.len);
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                cors_o, resp.len);
             send_all(fd, hdr, (size_t)hl);
             send_all(fd, resp.data, resp.len);
             sbuf_free(&resp);
@@ -1369,10 +1427,10 @@ static void *handle_conn(void *arg) {
 }
 
 int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
-                         const char *telemetry_jsonl, const char *auth_token_file) {
-    g_nano_stop = 0;
-    g_nano_cancel = 0;
-    nano_srv_t srv = { .e = e, .req_seq = 0, .telem_path = telemetry_jsonl };
+                         const char *telemetry_jsonl, const char *auth_token_file, bool stateless) {
+    atomic_store(&g_nano_stop, 0);
+    atomic_store(&g_nano_cancel, 0);
+    nano_srv_t srv = { .e = e, .req_seq = 0, .telem_path = telemetry_jsonl, .stateless = stateless };
     if (jko_auth_load_file(&srv.auth, auth_token_file) != 0) return 1;
 
     struct sigaction sa = {0};
@@ -1392,16 +1450,28 @@ int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
     if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind"); close(srv_fd); jko_auth_clear(&srv.auth); return 1;
     }
-    listen(srv_fd, 64);
-    g_nano_srv_fd = srv_fd;
+    if (listen(srv_fd, 64) != 0) {
+        perror("listen"); close(srv_fd); jko_auth_clear(&srv.auth); return 1;
+    }
+    if (port == 0) {
+        socklen_t alen = sizeof(addr);
+        if (getsockname(srv_fd, (struct sockaddr *)&addr, &alen) == 0) port = (int)ntohs(addr.sin_port);
+    }
 
     pthread_mutex_init(&srv.eng_mu, NULL);
     pthread_mutex_init(&srv.active_mu, NULL);
     pthread_cond_init(&srv.active_cv, NULL);
-    fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d (model=%s, ctx=%u, prefix-cache=ON, auth=%s)\n",
-            bind_addr, port, nano_model_name(e), nano_max_ctx(e), srv.auth.enabled ? "bearer" : "off");
+    atomic_store(&g_nano_bound_port, port);
+    fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d (model=%s, ctx=%u, prefix-cache=%s, auth=%s)\n",
+            bind_addr, port, nano_model_name(e), nano_max_ctx(e), srv.stateless ? "STATELESS" : "ON", srv.auth.enabled ? "bearer" : "off");
 
-    while (!g_nano_stop) {
+    while (!atomic_load(&g_nano_stop)) {
+        struct pollfd pfd = { .fd = srv_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr <= 0) {
+            if (pr < 0 && errno != EINTR) break;
+            continue;
+        }
         int fd = accept(srv_fd, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) continue;
@@ -1426,8 +1496,8 @@ int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
         pthread_attr_destroy(&attr);
     }
 
-    g_nano_cancel = 1;
-    g_nano_srv_fd = -1;
+    atomic_store(&g_nano_cancel, 1);
+    atomic_store(&g_nano_bound_port, 0);
     close(srv_fd);
     // Drain ALL detached handlers before freeing srv resources or returning to nano_close()
     pthread_mutex_lock(&srv.active_mu);
@@ -1446,9 +1516,9 @@ int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
 }
 
 int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl) {
-    return nano_serve_http_auth(e, bind_addr, port, telemetry_jsonl, NULL);
+    return nano_serve_http_auth(e, bind_addr, port, telemetry_jsonl, NULL, false);
 }
 
 int nano_serve_http(nano_engine_t *e, const char *bind_addr, int port) {
-    return nano_serve_http_auth(e, bind_addr, port, NULL, NULL);
+    return nano_serve_http_auth(e, bind_addr, port, NULL, NULL, false);
 }

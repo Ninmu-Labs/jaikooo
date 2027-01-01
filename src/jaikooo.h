@@ -302,6 +302,7 @@ typedef struct {
     const char                *json_schema;   // NULL -> unconstrained; non-NULL -> bound strictly under generation lock
     const float               *vis_embeds;    // NULL -> no image
     uint32_t                   vis_n_tokens;  // 0 -> no image
+    bool                       stateless;     // true -> skip KV prefix reuse before & clear session KV after under lock
 } jko_req_opts_t;
 
 void     jko_engine_set_sample_params(jko_engine_t *eng, const jko_sample_params_t *sp);
@@ -502,7 +503,7 @@ void          jko_engine_set_pending_image(jko_engine_t *eng, const float *embed
 // ---------- Server & Linux UI ----------
 
 int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path);
-int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path, const char *auth_token_file);
+int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path, const char *auth_token_file, bool stateless);
 int jko_serve_http_validate_auth_file(const char *auth_token_file);
 int jko_serve_http_bound_port(void);
 void jko_serve_http_stop(void);

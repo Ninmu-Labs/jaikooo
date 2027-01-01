@@ -122,7 +122,9 @@ int  glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
                         const char *model_name, const char *telemetry_jsonl);
 int  glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
                            const char *model_name, const char *telemetry_jsonl,
-                           const char *auth_token_file);
+                           const char *auth_token_file, bool stateless);
+int  glimmer_server_bound_port(void);
+void glimmer_server_stop(void);
 
 double glimmer_read_gpu_gib(const glimmer_engine_t *e);
 double glimmer_read_rss_mib(void);

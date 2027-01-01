@@ -209,7 +209,7 @@ verify: $(TARGET) $(SHLIB)
 		-o $(BUILD)/fuzz_parsers -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib -lhsa-runtime64 -lzstd -lm -pthread
 	./$(BUILD)/fuzz_parsers
 	$(CC) -std=c23 -D_GNU_SOURCE -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Isrc \
-		tests/formal/verify_security_http.c src/server/http_server.c src/core/tokenizer.c src/core/gguf.c \
+		tests/formal/verify_security_http.c src/server/http_server.c src/glimmer/glimmer_server.c src/nano/nano_server.c src/core/tokenizer.c src/core/gguf.c \
 		-o $(BUILD)/verify_security_http -pthread
 	./$(BUILD)/verify_security_http
 	$(CC) -std=c23 -D_GNU_SOURCE -O2 -Wall -Wextra -Isrc -I/opt/rocm/include \

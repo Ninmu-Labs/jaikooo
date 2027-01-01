@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,14 +28,21 @@
 #include <time.h>
 #include <unistd.h>
 
-static volatile sig_atomic_t g_glim_stop = 0;
-static volatile sig_atomic_t g_glim_cancel = 0;
-static int g_glim_srv_fd = -1;
+static _Atomic sig_atomic_t g_glim_stop = 0;
+static _Atomic sig_atomic_t g_glim_cancel = 0;
+static _Atomic int g_glim_bound_port = 0;
 
 static void glim_on_sig(int s) {
     (void)s;
-    g_glim_stop = 1;
-    if (g_glim_srv_fd >= 0) shutdown(g_glim_srv_fd, SHUT_RDWR);
+    atomic_store_explicit(&g_glim_stop, 1, memory_order_relaxed);
+}
+
+int glimmer_server_bound_port(void) {
+    return atomic_load(&g_glim_bound_port);
+}
+
+void glimmer_server_stop(void) {
+    atomic_store(&g_glim_stop, 1);
 }
 
 // ---------- Dynamic String & Token Buffers ----------
@@ -180,12 +188,12 @@ static bool send_all(int fd, const char *buf, size_t len) {
         struct pollfd pfd = { .fd = fd, .events = POLLOUT };
         int pr = poll(&pfd, 1, 200);
         if (pr == 0) {
-            if (g_glim_stop) return false;
+            if (atomic_load_explicit(&g_glim_stop, memory_order_relaxed)) return false;
             continue;
         }
         if (pr < 0) {
             if (errno == EINTR) {
-                if (g_glim_stop) return false;
+                if (atomic_load_explicit(&g_glim_stop, memory_order_relaxed)) return false;
                 continue;
             }
             return false;
@@ -195,7 +203,7 @@ static bool send_all(int fd, const char *buf, size_t len) {
         if (w > 0) {
             off += (size_t)w;
         } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (g_glim_stop) return false;
+            if (atomic_load_explicit(&g_glim_stop, memory_order_relaxed)) return false;
             continue;
         } else {
             return false;
@@ -488,6 +496,7 @@ typedef struct {
     uint64_t          tot_prompt_toks;
     uint64_t          tot_cached_toks;
     jko_auth_t        auth;
+    bool              stateless;
     pthread_mutex_t   active_mu;
     pthread_cond_t    active_cv;
     uint32_t          active_conns;
@@ -533,7 +542,7 @@ static void tc_cache_put(glim_srv_t *srv, const char *id, const char *name, cons
 }
 
 static const tc_raw_entry_t *tc_cache_find(const glim_srv_t *srv, const char *id) {
-    if (!id || !*id) return NULL;
+    if (!srv || !id || !*id) return NULL;
     for (int i = 0; i < GLIM_TC_CACHE_CAP; i++) {
         if (srv->tc_cache[i].n_toks > 0 && strcmp(srv->tc_cache[i].id, id) == 0)
             return &srv->tc_cache[i];
@@ -542,7 +551,7 @@ static const tc_raw_entry_t *tc_cache_find(const glim_srv_t *srv, const char *id
 }
 
 static void txt_cache_put(glim_srv_t *srv, const char *text, size_t len, const uint32_t *toks, uint32_t n_toks) {
-    if (!text || len == 0 || !toks || n_toks == 0) return;
+    if (!srv || !text || len == 0 || !toks || n_toks == 0) return;
     txt_tok_entry_t *en = &srv->txt_cache[srv->txt_head % GLIM_TXT_CACHE_CAP];
     srv->txt_head++;
     free(en->text);
@@ -560,7 +569,7 @@ static void txt_cache_put(glim_srv_t *srv, const char *text, size_t len, const u
 }
 
 static const txt_tok_entry_t *txt_cache_find(const glim_srv_t *srv, const char *text, size_t len) {
-    if (!text || len == 0) return NULL;
+    if (!srv || !text || len == 0) return NULL;
     for (int i = 0; i < GLIM_TXT_CACHE_CAP; i++) {
         if (srv->txt_cache[i].n_toks > 0 && srv->txt_cache[i].text_len == len &&
             memcmp(srv->txt_cache[i].text, text, len) == 0)
@@ -1355,7 +1364,9 @@ static bool finalize_atem_tool(stream_ctx_t *c) {
         const char *fb = (c->cur_tool_recip.data && c->cur_tool_recip.len) ? c->cur_tool_recip.data : "";
         if (parse_atem_invoke(c->atem_buf.data, c->atem_buf.len, fb, c->reg, &nm, &ag)) {
             int idx = c->n_tcs++;
-            snprintf(c->tcs[idx].id, sizeof(c->tcs[idx].id), "call_glim_%s_%d", c->req_id + 14, idx);
+            char seq_copy[24];
+            snprintf(seq_copy, sizeof(seq_copy), "%s", c->req_id + 14);
+            snprintf(c->tcs[idx].id, sizeof(c->tcs[idx].id), "call_glim_%.20s_%u", seq_copy, (unsigned)idx);
             c->tcs[idx].name = nm;
             c->tcs[idx].args = ag;
             c->tcs[idx].toks = c->atem_toks;
@@ -1375,10 +1386,10 @@ static bool finalize_atem_tool(stream_ctx_t *c) {
 
 static bool glim_srv_tok_cb(const char *utf8, uint32_t tok_id, void *user) {
     stream_ctx_t *c = (stream_ctx_t *)user;
-    if (g_glim_stop || g_glim_cancel || !c->client_alive) return false;
-    char peek_b;
-    ssize_t pr = recv(c->fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+    if (atomic_load_explicit(&g_glim_stop, memory_order_relaxed) ||
+        atomic_load_explicit(&g_glim_cancel, memory_order_relaxed) ||
+        !c->client_alive) return false;
+    if (jko_sock_disconnected(c->fd)) {
         c->client_alive = false;
         return false;
     }
@@ -1466,7 +1477,7 @@ static char *read_http_request(int fd, size_t *out_len) {
 
     int idle_ticks = 0;
     while (len < (32ULL << 20)) {
-        if (g_glim_stop) break;
+        if (atomic_load_explicit(&g_glim_stop, memory_order_relaxed)) break;
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, 100);
         if (pr < 0) { if (errno == EINTR) continue; break; }
@@ -1528,9 +1539,13 @@ static void *handle_conn(void *arg) {
         }
     }
 
+    const char *cors_o = jko_cors_origin_hdr(srv->auth.enabled);
     if (strcmp(method, "OPTIONS") == 0) {
-        const char *r = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        send_all(fd, r, strlen(r));
+        char r[256];
+        int rl = snprintf(r, sizeof(r),
+            "HTTP/1.1 204 No Content\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n",
+            srv->auth.enabled ? "" : "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n");
+        send_all(fd, r, (size_t)rl);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
         pthread_mutex_lock(&srv->eng_mu);
         glimmer_stats_t ls = srv->last_st;
@@ -1546,7 +1561,7 @@ static void *handle_conn(void *arg) {
             (unsigned long long)rseq, ls.decode_tps, ls.prefill_tps);
         char hdr[256];
         int hl = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", bl);
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n", cors_o, bl);
         send_all(fd, hdr, (size_t)hl);
         send_all(fd, b, (size_t)bl);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
@@ -1582,22 +1597,46 @@ static void *handle_conn(void *arg) {
         char b[256];
         int bl = snprintf(b, sizeof(b), "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"ninmu-labs\"}]}", srv->model_name);
         char hdr[256];
-        int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", bl);
+        int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n", cors_o, bl);
         send_all(fd, hdr, (size_t)hl);
         send_all(fd, b, (size_t)bl);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/sessions/reset") == 0) {
-        g_glim_cancel = 1;
+        atomic_store(&g_glim_cancel, 1);
         pthread_mutex_lock(&srv->eng_mu);
-        g_glim_cancel = 0;
+        atomic_store(&g_glim_cancel, 0);
         glimmer_reset_all_sessions(srv->e);
         cache_clear(srv);
         pthread_mutex_unlock(&srv->eng_mu);
-        const char *r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"status\":\"reset\",\"reset\":true}";
-        send_all(fd, r, strlen(r));
+        char r[256];
+        int rl = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: 31\r\nConnection: close\r\n\r\n{\"status\":\"reset\",\"reset\":true}", cors_o);
+        send_all(fd, r, (size_t)rl);
     } else if (strcmp(method, "POST") == 0 &&
                (strncmp(path, "/v1/chat/completions", 20) == 0 || strncmp(path, "/v1/completions", 15) == 0)) {
         const char *body = strstr(buf, "\r\n\r\n");
         body = body ? body + 4 : "{}";
+
+        bool cache_prompt = true;
+        const char *cp_v = json_obj_get(body, "cache_prompt");
+        if (cp_v) {
+            const char *cp_s = skip_ws(cp_v);
+            size_t cp_n = strcspn(cp_s, " \t\r\n,}");
+            if (cp_n == 5 && memcmp(cp_s, "false", 5) == 0) cache_prompt = false;
+            else if (!(cp_n == 4 && memcmp(cp_s, "true", 4) == 0)) {
+                const char *eb = "{\"error\":{\"message\":\"cache_prompt must be a boolean\",\"type\":\"invalid_request_error\"}}";
+                char eh[256];
+                int ehl = snprintf(eh, sizeof(eh),
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                    cors_o, strlen(eb));
+                send_all(fd, eh, (size_t)ehl);
+                send_all(fd, eb, strlen(eb));
+                free(buf);
+                close(fd);
+                glim_conn_done(srv);
+                return NULL;
+            }
+        }
+        bool req_stateless = srv->stateless || !cache_prompt;
 
         bool stream = false;
         const char *sv = json_obj_get(body, "stream");
@@ -1644,8 +1683,8 @@ static void *handle_conn(void *arg) {
             const char *eb = "{\"error\":{\"message\":\"Out of memory allocating prompt buffer\",\"type\":\"server_error\"}}";
             char eh[256];
             int ehl = snprintf(eh, sizeof(eh),
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                strlen(eb));
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                cors_o, strlen(eb));
             send_all(fd, eh, (size_t)ehl);
             send_all(fd, eb, strlen(eb));
             free(reg);
@@ -1658,9 +1697,18 @@ static void *handle_conn(void *arg) {
         uint64_t t_req0 = jko_now_ns();
 
         pthread_mutex_lock(&srv->eng_mu);
+        if (jko_sock_disconnected(fd)) {
+            pthread_mutex_unlock(&srv->eng_mu);
+            free(reg);
+            free(toks.toks);
+            free(buf);
+            close(fd);
+            glim_conn_done(srv);
+            return NULL;
+        }
         uint64_t seq = ++srv->req_seq;
         uint32_t ckpt_hint = 0;
-        build_atem_tokens(srv, srv->e, body, reasoning_strength, &toks, reg, &ckpt_hint);
+        build_atem_tokens(req_stateless ? NULL : srv, srv->e, body, reasoning_strength, &toks, reg, req_stateless ? NULL : &ckpt_hint);
         if (toks.oom || toks.err || toks.len == 0 || toks.len >= mctx) {
             pthread_mutex_unlock(&srv->eng_mu);
             const char *status = toks.oom ? "500 Internal Server Error" : "400 Bad Request";
@@ -1670,8 +1718,8 @@ static void *handle_conn(void *arg) {
                 : snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}", mctx);
             char eh[256];
             int ehl = snprintf(eh, sizeof(eh),
-                "HTTP/1.1 %s\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-                status, el);
+                "HTTP/1.1 %s\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
+                status, cors_o, el);
             send_all(fd, eh, (size_t)ehl);
             send_all(fd, eb, (size_t)el);
             free(reg);
@@ -1694,15 +1742,19 @@ static void *handle_conn(void *arg) {
         snprintf(ctx.req_id, sizeof(ctx.req_id), "chatcmpl-glim-%llu", (unsigned long long)seq);
 
         if (stream) {
-            const char *sh = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-            if (!send_all(fd, sh, strlen(sh))) ctx.client_alive = false;
+            char sh[256];
+            int shl = snprintf(sh, sizeof(sh),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%sConnection: close\r\n\r\n", cors_o);
+            if (shl <= 0 || !send_all(fd, sh, (size_t)shl)) ctx.client_alive = false;
         }
 
         glimmer_sample_t sp = { .temperature = temp, .top_p = top_p, .top_k = top_k, .repeat_penalty = 1.0f, .seed = 42 };
         glimmer_stats_t st = {0};
+        if (req_stateless) glimmer_reset_all_sessions(srv->e);
         if (ctx.client_alive) {
-            glimmer_generate_ex(srv->e, toks.toks, toks.len, ckpt_hint ? ckpt_hint : 1U, max_toks, &sp, glim_srv_tok_cb, &ctx, &st);
+            glimmer_generate_ex(srv->e, toks.toks, toks.len, req_stateless ? 0U : (ckpt_hint ? ckpt_hint : 1U), max_toks, &sp, glim_srv_tok_cb, &ctx, &st);
         }
+        if (req_stateless) glimmer_reset_all_sessions(srv->e);
         if (ctx.client_alive) {
             finalize_atem_tool(&ctx);
             if (stream) sse_flush_utf8(&ctx);
@@ -1710,13 +1762,15 @@ static void *handle_conn(void *arg) {
         double ttft_ms = (ctx.t_first_tok_ns > t_req0) ? ((double)(ctx.t_first_tok_ns - t_req0) * 1e-6) : st.prefill_ms;
         const char *fr = (!st.hit_eos) ? "length" : ((ctx.n_tcs > 0) ? "tool_calls" : "stop");
 
-        // Cache emitted tok_ids for 100% KV prefix reuse on subsequent turns
-        if (ctx.reasoning.len > 0 && ctx.reasoning_toks.len > 0)
-            txt_cache_put(srv, ctx.reasoning.data, ctx.reasoning.len, ctx.reasoning_toks.data, ctx.reasoning_toks.len);
-        if (ctx.content.len > 0 && ctx.content_toks.len > 0)
-            txt_cache_put(srv, ctx.content.data, ctx.content.len, ctx.content_toks.data, ctx.content_toks.len);
-        for (int i = 0; i < ctx.n_tcs; i++) {
-            tc_cache_put(srv, ctx.tcs[i].id, ctx.tcs[i].name.data, ctx.tcs[i].toks.data, ctx.tcs[i].toks.len);
+        // Cache emitted tok_ids for 100% KV prefix reuse on subsequent turns (skipped in stateless mode)
+        if (!req_stateless && ctx.client_alive) {
+            if (ctx.reasoning.len > 0 && ctx.reasoning_toks.len > 0)
+                txt_cache_put(srv, ctx.reasoning.data, ctx.reasoning.len, ctx.reasoning_toks.data, ctx.reasoning_toks.len);
+            if (ctx.content.len > 0 && ctx.content_toks.len > 0)
+                txt_cache_put(srv, ctx.content.data, ctx.content.len, ctx.content_toks.data, ctx.content_toks.len);
+            for (int i = 0; i < ctx.n_tcs; i++) {
+                tc_cache_put(srv, ctx.tcs[i].id, ctx.tcs[i].name.data, ctx.tcs[i].toks.data, ctx.tcs[i].toks.len);
+            }
         }
         srv->last_st = st;
         srv->tot_prompt_toks += (uint64_t)(st.prompt_tokens > 0 ? st.prompt_tokens : 0);
@@ -1768,7 +1822,7 @@ static void *handle_conn(void *arg) {
             sbuf_appends(&tail, "data: [DONE]\n\n");
             send_all(fd, tail.data, tail.len);
             sbuf_free(&tail);
-        } else if (!stream) {
+        } else if (!stream && ctx.client_alive) {
             sbuf_t resp = {0};
             sbuf_appendf(&resp, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
                                 "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",",
@@ -1810,8 +1864,8 @@ static void *handle_conn(void *arg) {
                 st.prefill_ms, st.prefill_tps, st.decode_tps, st.spec_accept_len, st.watts);
             char hdr[256];
             int hl = snprintf(hdr, sizeof(hdr),
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                resp.len);
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                cors_o, resp.len);
             send_all(fd, hdr, (size_t)hl);
             send_all(fd, resp.data, resp.len);
             sbuf_free(&resp);
@@ -1845,14 +1899,15 @@ static void *handle_conn(void *arg) {
 
 int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
                           const char *model_name, const char *telemetry_jsonl,
-                          const char *auth_token_file) {
-    g_glim_stop = 0;
-    g_glim_cancel = 0;
+                          const char *auth_token_file, bool stateless) {
+    atomic_store(&g_glim_stop, 0);
+    atomic_store(&g_glim_cancel, 0);
     glim_srv_t srv = {
         .e = e,
         .model_name = (model_name && *model_name) ? model_name : "Muse-Glimmer-1.5-30B",
         .req_seq = 0,
-        .telem_path = telemetry_jsonl
+        .telem_path = telemetry_jsonl,
+        .stateless = stateless
     };
     if (jko_auth_load_file(&srv.auth, auth_token_file) != 0) return 1;
 
@@ -1873,17 +1928,29 @@ int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
     if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind"); close(srv_fd); jko_auth_clear(&srv.auth); return 1;
     }
-    listen(srv_fd, 64);
-    g_glim_srv_fd = srv_fd;
+    if (listen(srv_fd, 64) != 0) {
+        perror("listen"); close(srv_fd); jko_auth_clear(&srv.auth); return 1;
+    }
+    if (port == 0) {
+        socklen_t alen = sizeof(addr);
+        if (getsockname(srv_fd, (struct sockaddr *)&addr, &alen) == 0) port = (int)ntohs(addr.sin_port);
+    }
 
     pthread_mutex_init(&srv.eng_mu, NULL);
     pthread_mutex_init(&srv.active_mu, NULL);
     pthread_cond_init(&srv.active_cv, NULL);
-    fprintf(stderr, "[jaikooo-glimmer] Serving OpenAI ATEM API on http://%s:%d (model=%s, ctx=%u, sessions=%u, dflash=%s, prefix-cache=ON, auth=%s)\n",
+    atomic_store(&g_glim_bound_port, port);
+    fprintf(stderr, "[jaikooo-glimmer] Serving OpenAI ATEM API on http://%s:%d (model=%s, ctx=%u, sessions=%u, dflash=%s, prefix-cache=%s, auth=%s)\n",
             host, port, srv.model_name, glimmer_max_ctx(e), glimmer_max_sessions(e),
-            glimmer_has_dflash(e) ? "ON" : "OFF", srv.auth.enabled ? "bearer" : "off");
+            glimmer_has_dflash(e) ? "ON" : "OFF", srv.stateless ? "STATELESS" : "ON", srv.auth.enabled ? "bearer" : "off");
 
-    while (!g_glim_stop) {
+    while (!atomic_load(&g_glim_stop)) {
+        struct pollfd pfd = { .fd = srv_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr <= 0) {
+            if (pr < 0 && errno != EINTR) break;
+            continue;
+        }
         int fd = accept(srv_fd, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) continue;
@@ -1908,8 +1975,8 @@ int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
         pthread_attr_destroy(&attr);
     }
 
-    g_glim_cancel = 1;
-    g_glim_srv_fd = -1;
+    atomic_store(&g_glim_cancel, 1);
+    atomic_store(&g_glim_bound_port, 0);
     close(srv_fd);
     // Drain ALL detached handlers before freeing srv resources or returning to glimmer_close()
     pthread_mutex_lock(&srv.active_mu);
@@ -1929,5 +1996,5 @@ int glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
 
 int glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
                        const char *model_name, const char *telemetry_jsonl) {
-    return glimmer_run_server_ex(e, host, port, model_name, telemetry_jsonl, NULL);
+    return glimmer_run_server_ex(e, host, port, model_name, telemetry_jsonl, NULL, false);
 }

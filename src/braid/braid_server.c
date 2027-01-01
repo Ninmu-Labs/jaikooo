@@ -1233,23 +1233,25 @@ static void sse_ctx_free(sse_ctx_t *c) {
     sbuf_free(&c->out_tc_json);
 }
 
-static void send_http_response(int fd, int code, const char *status, const char *ctype, const char *body, size_t blen) {
+static void send_http_response(int fd, bool auth_enabled, int code, const char *status, const char *ctype, const char *body, size_t blen) {
     char hdr[512];
+    const char *cors = auth_enabled ? "" :
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 %d %s\r\n"
                         "Content-Type: %s\r\n"
-                        "Access-Control-Allow-Origin: *\r\n"
-                        "Access-Control-Allow-Headers: *\r\n"
-                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                        "%s"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n\r\n",
-                        code, status, ctype, blen);
+                        code, status, ctype, cors, blen);
     send_all(fd, hdr, (size_t)hlen);
     if (body && blen > 0) send_all(fd, body, blen);
 }
 
-static void send_http_json(int fd, int code, const char *status, const char *json_body) {
-    send_http_response(fd, code, status, "application/json", json_body, strlen(json_body));
+static void send_http_json(int fd, bool auth_enabled, int code, const char *status, const char *json_body) {
+    send_http_response(fd, auth_enabled, code, status, "application/json", json_body, strlen(json_body));
 }
 
 static void append_braid_telemetry_jsonl(const char *path, const char *model, bool has_draft,
@@ -1293,7 +1295,7 @@ typedef struct {
 } serve_slot_t;
 
 static void finish_serve_slot(serve_slot_t *sl, ds41_engine_t *eng, const char *mname,
-                              uint32_t slot_id, const char *telemetry_log_path) {
+                              uint32_t slot_id, const char *telemetry_log_path, bool auth_enabled) {
     if (!sl || !sl->active) return;
     if (!sl->sctx.aborted) {
         parser_step(&sl->sctx, true);
@@ -1367,7 +1369,7 @@ static void finish_serve_slot(serve_slot_t *sl, ds41_engine_t *eng, const char *
                      st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens, cached,
                      st.prefill_ms, st.ttft_ms, st.prefill_tps, st.decode_tps,
                      st.context_pos, cached, spec_al, exp_pct, st.nvme_wait_ms, st.resident_pct);
-        send_http_json(sl->cfd, 200, "OK", resp.data);
+        send_http_json(sl->cfd, auth_enabled, 200, "OK", resp.data);
         sbuf_free(&resp);
     }
 
@@ -1496,7 +1498,7 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
             }
 
             if (strcmp(method, "OPTIONS") == 0) {
-                send_http_response(cfd, 204, "No Content", "text/plain", "", 0);
+                send_http_response(cfd, auth.enabled, 204, "No Content", "text/plain", "", 0);
                 close(cfd);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
                 ds41_stats_t s = ds41_last_stats(eng);
@@ -1507,7 +1509,7 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
                          "\"active_slots\":%u,\"max_slots\":%u,\"memory_gib\":%.1f}",
                          mname, ds41_has_draft(eng) ? "true" : "false", ds41_max_ctx(eng),
                          s.resident_pct, s.decode_tps, s.prefill_tps, n_active, max_sessions, s.vram_gib);
-                send_http_json(cfd, 200, "OK", j);
+                send_http_json(cfd, auth.enabled, 200, "OK", j);
                 close(cfd);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
                 ds41_stats_t s = ds41_last_stats(eng);
@@ -1525,14 +1527,14 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
                                  "# TYPE jaikooo_braid_requests_total counter\njaikooo_braid_requests_total %llu\n",
                                  s.decode_tps, s.prefill_ms, al, s.resident_pct, rss,
                                  watts > 0.0 ? watts : 0.0, (unsigned long long)requests_total);
-                send_http_response(cfd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", mb, (size_t)n);
+                send_http_response(cfd, auth.enabled, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", mb, (size_t)n);
                 close(cfd);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/sessions/reset") == 0) {
                 if (n_active == 0U) {
                     ds41_reset_all_slots(eng);
-                    send_http_json(cfd, 200, "OK", "{\"status\":\"reset\"}");
+                    send_http_json(cfd, auth.enabled, 200, "OK", "{\"status\":\"reset\"}");
                 } else {
-                    send_http_json(cfd, 409, "Conflict", "{\"error\":\"cannot reset while generation slots are active\"}");
+                    send_http_json(cfd, auth.enabled, 409, "Conflict", "{\"error\":\"cannot reset while generation slots are active\"}");
                 }
                 close(cfd);
             } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0)) {
@@ -1540,7 +1542,7 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
                 snprintf(j, sizeof(j),
                          "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"ninmu-labs\"}]}",
                          mname);
-                send_http_json(cfd, 200, "OK", j);
+                send_http_json(cfd, auth.enabled, 200, "OK", j);
                 close(cfd);
             } else if (strcmp(method, "POST") == 0 &&
                        (strncmp(path, "/v1/chat/completions", 20) == 0 || strncmp(path, "/v1/completions", 15) == 0)) {
@@ -1549,7 +1551,7 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
                     if (!slots[i].active) { free_slot = (int)i; break; }
                 }
                 if (free_slot < 0) {
-                    send_http_json(cfd, 503, "Service Unavailable",
+                    send_http_json(cfd, auth.enabled, 503, "Service Unavailable",
                                    "{\"error\":\"all concurrent generation slots busy\"}");
                     close(cfd);
                     continue;
@@ -1561,13 +1563,13 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
                 braid_req_opts_t opts;
                 if (!ptv.toks || !parse_openai_request_tokens(ds41_tokenizer(eng), body, &ptv, &opts)) {
                     free(ptv.toks);
-                    send_http_json(cfd, 400, "Bad Request", "{\"error\":\"missing messages or prompt\"}");
+                    send_http_json(cfd, auth.enabled, 400, "Bad Request", "{\"error\":\"missing messages or prompt\"}");
                     close(cfd);
                     continue;
                 }
                 if (ds41_switch_slot(eng, (uint32_t)free_slot) != 0) {
                     free(ptv.toks);
-                    send_http_json(cfd, 503, "Service Unavailable",
+                    send_http_json(cfd, auth.enabled, 503, "Service Unavailable",
                                    "{\"error\":\"insufficient GPU/UMA memory to allocate concurrent KV slot\"}");
                     close(cfd);
                     continue;
@@ -1576,7 +1578,7 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
                                                                   opts.max_tok, &opts.samp);
                 free(ptv.toks);
                 if (!sess) {
-                    send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"session allocation failed\"}");
+                    send_http_json(cfd, auth.enabled, 500, "Internal Server Error", "{\"error\":\"session allocation failed\"}");
                     close(cfd);
                     continue;
                 }
@@ -1597,17 +1599,19 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
                 snprintf(sl->sctx.req_id, sizeof(sl->sctx.req_id), "chatcmpl-braid-%llu",
                          (unsigned long long)atomic_fetch_add(&g_braid_req_seq, 1));
                 if (opts.stream) {
-                    const char *shdr =
-                        "HTTP/1.1 200 OK\r\n"
-                        "Content-Type: text/event-stream\r\n"
-                        "Cache-Control: no-cache\r\n"
-                        "Access-Control-Allow-Origin: *\r\n"
-                        "Connection: close\r\n\r\n";
-                    send_all(cfd, shdr, strlen(shdr));
+                    char shdr[256];
+                    int shn = snprintf(shdr, sizeof(shdr),
+                                       "HTTP/1.1 200 OK\r\n"
+                                       "Content-Type: text/event-stream\r\n"
+                                       "Cache-Control: no-cache\r\n"
+                                       "%s"
+                                       "Connection: close\r\n\r\n",
+                                       jko_cors_origin_hdr(auth.enabled));
+                    if (shn > 0) send_all(cfd, shdr, (size_t)shn);
                 }
                 n_active++;
             } else {
-                send_http_json(cfd, 404, "Not Found", "{\"error\":\"not found\"}");
+                send_http_json(cfd, auth.enabled, 404, "Not Found", "{\"error\":\"not found\"}");
                 close(cfd);
             }
         }
@@ -1630,7 +1634,7 @@ int braid_cmd_serve_ex(ds41_engine_t *eng, const char *bind_host, int port, uint
         // Flush any pending tool_calls argument deltas at quantum boundaries so clients never idle-timeout!
         if (sl->sctx.stream && !sl->sctx.aborted) flush_sse_arg_delta(&sl->sctx);
         if (ds41_session_done(sl->sess) || sl->sctx.aborted) {
-            finish_serve_slot(sl, eng, mname, chosen, telemetry_log_path);
+            finish_serve_slot(sl, eng, mname, chosen, telemetry_log_path, auth.enabled);
         }
     }
 
