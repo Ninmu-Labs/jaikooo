@@ -3445,8 +3445,8 @@ static const mistral_sp_t MISTRAL_SPECIALS[] = {
 };
 
 int nano_encode_plain(const nano_engine_t *e, const char *text, uint32_t *out, int max_out) {
-    if (!e || !e->tok || !text || max_out <= 0) return 0;
-    return jko_tokenizer_encode(e->tok, text, out, max_out);
+    if (!e || !e->tok || !text || !out || max_out < 0) return -1;
+    return jko_tokenizer_encode_strict(e->tok, text, out, max_out, false);
 }
 
 int nano_encode(const nano_engine_t *e, const char *text, bool add_bos, uint32_t *out, int max_out) {

@@ -1,10 +1,12 @@
 #include "jaikooo.h"
+#include "jko_auth.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -15,11 +17,20 @@
 #include <time.h>
 #include <unistd.h>
 
-static volatile sig_atomic_t g_stop_server = 0;
+static _Atomic sig_atomic_t g_stop_server = 0;
+static _Atomic int g_bound_port = 0;
 
 static void handle_sigint(int sig) {
     (void)sig;
-    g_stop_server = 1;
+    atomic_store_explicit(&g_stop_server, 1, memory_order_relaxed);
+}
+
+int jko_serve_http_bound_port(void) {
+    return atomic_load(&g_bound_port);
+}
+
+void jko_serve_http_stop(void) {
+    atomic_store(&g_stop_server, 1);
 }
 
 typedef struct {
@@ -28,9 +39,20 @@ typedef struct {
     const char      *web_html;
     size_t           web_html_len;
     const char      *telemetry_log_path;
+    jko_auth_t       auth;
     pthread_mutex_t  log_mu;
+    pthread_mutex_t  active_mu;
+    pthread_cond_t   active_cv;
+    uint32_t         active_clients;
     _Atomic uint64_t requests_total;
 } srv_ctx_t;
+
+static void srv_client_done(srv_ctx_t *ctx) {
+    pthread_mutex_lock(&ctx->active_mu);
+    if (ctx->active_clients > 0) ctx->active_clients--;
+    if (ctx->active_clients == 0) pthread_cond_broadcast(&ctx->active_cv);
+    pthread_mutex_unlock(&ctx->active_mu);
+}
 
 // Read active Omarchy desktop palette (~/.local/state/omarchy/current/theme/colors.toml) into JSON.
 // Optional at compile time via -DJKO_OMARCHY=0 (0 bytes overhead on non-Omarchy Linux builds).
@@ -117,9 +139,29 @@ typedef struct {
 static bool send_all(int fd, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return false;
-        sent += (size_t)n;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, 200);
+        if (pr == 0) {
+            if (atomic_load_explicit(&g_stop_server, memory_order_relaxed)) return false;
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (atomic_load_explicit(&g_stop_server, memory_order_relaxed)) return false;
+                continue;
+            }
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (atomic_load_explicit(&g_stop_server, memory_order_relaxed)) return false;
+            continue;
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -441,98 +483,272 @@ static bool append_tool_calls(const char *arr, char *content, size_t cap) {
     return *p == ']';
 }
 
-static bool build_prompt_from_messages(const char *json, bool inkling, bool enable_thinking, char *out, size_t out_sz) {
-    const char *arr = json_member(skip_space(json), "messages");
-    if (!arr || *arr != '[') return false;
+typedef struct {
+    uint32_t *toks;
+    int       len;
+    int       cap;
+} http_tokvec_t;
 
-    if (out_sz < 512) return false;
-    size_t pos = 0;
-    pos += (size_t)snprintf(out + pos, out_sz - pos,
-                            inkling ? "<|message_system|><|content_text|>Thinking effort level: %s"
-                                    : "<|im_start|>system\nReasoning effort is set to %s.",
-                            inkling ? (enable_thinking ? "1" : "0") : (enable_thinking ? "high" : "off"));
-
-    // Fix 9: Inject OpenAI "tools":[...] definitions into Qwen4 native <tools> system schema
-    const char *ta = json_member(json, "tools");
-    if (ta && strstr(json, "\"tool_choice\":\"none\"") == NULL) {
-        const char *te = find_json_balanced(ta, '[', ']');
-        if (te && (size_t)(te - ta) < 32768 && pos + (size_t)(te - ta) + 512 < out_sz) {
-            pos += (size_t)snprintf(out + pos, out_sz - pos,
-                "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
-                "Function signatures within <tools></tools> XML tags:\n<tools>\n%.*s\n</tools>\n"
-                "For each function call, return a json object with function name and arguments within "
-                "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
-                (int)(te - ta), ta);
-        }
+__attribute__((noinline))
+static bool tv_push_ctrl(http_tokvec_t *tv, const jko_tokenizer_t *tok, const char *ctrl_str) {
+    uint32_t id = jko_tokenizer_lookup_special(tok, ctrl_str);
+    if (id != UINT32_MAX) {
+        if (tv->len >= tv->cap) return false;
+        tv->toks[tv->len++] = id;
+        return true;
     }
-    // Exp F2: Support OpenAI response_format: {"type":"json_schema", "json_schema":{"schema":{...}}} & "json_object"
-    const char *rf_js = strstr(json, "\"json_schema\"");
-    if (rf_js) {
-        const char *sp_k = strstr(rf_js, "\"schema\"");
-        const char *sa = sp_k ? strchr(sp_k + 8, '{') : NULL;
-        const char *se = sa ? find_json_balanced(sa, '{', '}') : NULL;
-        if (sa && se && (size_t)(se - sa) < 16384 && pos + (size_t)(se - sa) + 256 < out_sz) {
-            pos += (size_t)snprintf(out + pos, out_sz - pos,
-                "\nRespond with ONLY valid JSON strictly conforming to this JSON Schema (no markdown fences, no extra text):\n%.*s",
-                (int)(se - sa), sa);
+    int n = jko_tokenizer_encode_strict(tok, ctrl_str, tv->toks + tv->len, tv->cap - tv->len, false);
+    if (n < 0) return false;
+    tv->len += n;
+    return true;
+}
+
+__attribute__((noinline))
+static bool tv_push_lit(http_tokvec_t *tv, const jko_tokenizer_t *tok, const char *text) {
+    if (!text || !text[0]) return true;
+    int n = jko_tokenizer_encode_strict(tok, text, tv->toks + tv->len, tv->cap - tv->len, false);
+    if (n < 0) return false;
+    tv->len += n;
+    return true;
+}
+
+static bool tv_push_lit_n(http_tokvec_t *tv, const jko_tokenizer_t *tok, const char *text, size_t len) {
+    if (!text || len == 0) return true;
+    char *tmp = malloc(len + 1);
+    if (!tmp) return false;
+    memcpy(tmp, text, len);
+    tmp[len] = '\0';
+    bool ok = tv_push_lit(tv, tok, tmp);
+    free(tmp);
+    return ok;
+}
+
+typedef enum {
+    RF_NONE = 0,
+    RF_JSON_OBJ = 1,
+    RF_JSON_SCHEMA_OK = 2,
+    RF_JSON_SCHEMA_INVALID = 3,
+} rf_status_t;
+
+// Extract OpenAI response_format fields strictly from top-level JSON object (never matching inside message text).
+// Preserves explicit json_schema request state so missing/malformed/oversized schemas are rejected rather than dropped.
+static rf_status_t parse_response_format(const char *root_obj, const char **out_schema, size_t *out_schema_len) {
+    *out_schema     = NULL;
+    *out_schema_len = 0;
+    const char *rf = json_member(root_obj, "response_format");
+    if (!rf) return RF_NONE;
+    if (*rf != '{') return RF_JSON_SCHEMA_INVALID;
+    const char *rft = json_member(rf, "type");
+    if (!rft) return RF_NONE;
+    if (strncmp(rft, "\"json_schema\"", 13) == 0) {
+        const char *js = json_member(rf, "json_schema");
+        const char *sa = (js && *js == '{') ? json_member(js, "schema") : NULL;
+        const char *se = (sa && *sa == '{') ? find_json_balanced(sa, '{', '}') : NULL;
+        if (!sa || !se || se <= sa || (size_t)(se - sa) >= 16384u) {
+            return RF_JSON_SCHEMA_INVALID;
         }
-    } else if (strstr(json, "\"json_object\"") != NULL) {
-        pos += (size_t)snprintf(out + pos, out_sz - pos,
-            "\nRespond with ONLY a single valid JSON object. Do not wrap in markdown fences or add extra text.");
+        *out_schema     = sa;
+        *out_schema_len = (size_t)(se - sa);
+        return RF_JSON_SCHEMA_OK;
     }
-    pos += (size_t)snprintf(out + pos, out_sz - pos, "%s", inkling ? "<|end_message|>" : "<|im_end|>\n");
+    if (strncmp(rft, "\"json_object\"", 13) == 0) {
+        return RF_JSON_OBJ;
+    }
+    return RF_NONE;
+}
 
-    const char *p = arr + 1;
-    int count = 0;
-    while (*p) {
-        while (*p && *p != '{' && *p != ']') p++;
-        if (*p != '{') break;
-        const char *obj_end = find_json_balanced(p, '{', '}');
-        if (!obj_end) break;
+static bool request_tool_choice_none(const char *root_obj) {
+    const char *tc = json_member(root_obj, "tool_choice");
+    return tc && strncmp(tc, "\"none\"", 6) == 0;
+}
 
-        size_t obj_len = (size_t)(obj_end - p);
-        char role[32] = "user";
-        parse_json_str(json_member(p, "role"), role, sizeof(role));
-        if (pos >= out_sz) return false;
-        const char *calls = !strcmp(role, "assistant") ? json_member(p, "tool_calls") : NULL;
-        size_t cap = calls && *calls == '[' ? out_sz - pos : obj_len + 1;
-        char *content = malloc(cap);
-        if (!content) return false;
-        bool has_content = read_message_content(json_member(p, "content"), content, cap);
-        if (calls && *calls == '[' && !append_tool_calls(calls, content, cap)) {
-            free(content);
+// Validate optional top-level "tools" member strictly:
+// - absent or null -> valid (*out_has_tools = false)
+// - otherwise MUST be a balanced JSON array < 32 KiB of JSON tool objects (rejects {}, 42, [42], etc.)
+static bool validate_tools_member(const char *root_obj, const char **out_ta, size_t *out_len, bool *out_has_tools) {
+    *out_ta        = NULL;
+    *out_len       = 0;
+    *out_has_tools = false;
+    const char *ta = json_member(root_obj, "tools");
+    if (!ta) return true;
+    if (strncmp(ta, "null", 4) == 0 && (!ta[4] || ta[4] == ',' || ta[4] == '}' || ta[4] == ' ' || ta[4] == '\t' || ta[4] == '\r' || ta[4] == '\n')) {
+        return true;
+    }
+    if (*ta != '[') return false;
+    const char *te = find_json_balanced(ta, '[', ']');
+    if (!te || te <= ta + 1 || (size_t)(te - ta) >= 32768u) return false;
+    const char *p = skip_space(ta + 1);
+    int n_items = 0;
+    while (p < te - 1 && *p != ']') {
+        if (*p != '{') return false;
+        const char *oe = find_json_balanced(p, '{', '}');
+        if (!oe || oe >= te) return false;
+        const char *fn = json_member(p, "function");
+        const char *nm = (fn && *fn == '{') ? json_member(fn, "name") : json_member(p, "name");
+        if (!nm || *nm != '"') return false;
+        n_items++;
+        p = skip_space(oe);
+        if (*p == ',') {
+            p = skip_space(p + 1);
+            if (*p == ']') return false;
+        } else if (*p != ']') {
             return false;
         }
+    }
+    if (n_items > 0 && !request_tool_choice_none(root_obj)) {
+        *out_ta        = ta;
+        *out_len       = (size_t)(te - ta);
+        *out_has_tools = true;
+    }
+    return true;
+}
 
-        if (has_content || content[0]) {
-            const char *fmt;
-            if (!strcmp(role, "assistant"))
-                fmt = inkling ? "<|message_model|><|content_text|>%s<|end_message|><|content_model_end_sampling|>"
-                              : "<|im_start|>assistant\n<think></think>%s<|im_end|>\n";
-            else if (!strcmp(role, "system"))
-                fmt = inkling ? "<|message_system|><|content_text|>%s<|end_message|>"
-                              : "<|im_start|>system\n%s<|im_end|>\n";
-            else if (!strcmp(role, "tool"))
-                fmt = inkling ? "<|message_tool|><|content_text|>%s<|end_message|>"
-                              : "<|im_start|>user\n<tool_response>\n%s\n</tool_response><|im_end|>\n";
-            else
-                fmt = inkling ? "<|message_user|><|content_text|>%s<|end_message|>"
-                              : "<|im_start|>user\n%s<|im_end|>\n";
-            pos += (size_t)snprintf(out + pos, out_sz - pos, fmt, content);
-            count++;
+// Assemble chat template directly as token IDs: structural delimiters are emitted as real control tokens
+// while ALL untrusted message payloads (user/assistant/tool/system/tools/schema) are tokenized strictly literally.
+static bool build_prompt_tokens_from_messages(
+    const jko_tokenizer_t *tok,
+    const char            *json,
+    bool                   inkling,
+    bool                   enable_thinking,
+    bool                   json_mode_prefix_brace,
+    http_tokvec_t         *tv) {
+
+    const char *root = skip_space(json);
+    const char *arr = json_member(root, "messages");
+    if (!tok || !arr || *arr != '[' || !tv || !tv->toks || tv->cap < 32) return false;
+    tv->len = 0;
+
+    // 1. Structural system header
+    if (inkling) {
+        if (!tv_push_ctrl(tv, tok, "<|message_system|>") ||
+            !tv_push_ctrl(tv, tok, "<|content_text|>") ||
+            !tv_push_lit(tv, tok, enable_thinking ? "Thinking effort level: 1" : "Thinking effort level: 0"))
+            return false;
+    } else {
+        if (!tv_push_ctrl(tv, tok, "<|im_start|>") ||
+            !tv_push_lit(tv, tok, enable_thinking ? "system\nReasoning effort is set to high."
+                                                  : "system\nReasoning effort is set to off."))
+            return false;
+    }
+
+    // Fix 9: Inject validated OpenAI "tools":[...] definitions into Qwen4 native <tools> system schema (literally encoded!)
+    const char *ta = NULL;
+    size_t ta_len = 0;
+    bool has_tools = false;
+    if (!validate_tools_member(root, &ta, &ta_len, &has_tools)) return false;
+    if (has_tools && ta && ta_len > 0) {
+        if (!tv_push_lit(tv, tok,
+                "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
+                "Function signatures within <tools></tools> XML tags:\n<tools>\n") ||
+            !tv_push_lit_n(tv, tok, ta, ta_len) ||
+            !tv_push_lit(tv, tok,
+                "\n</tools>\n"
+                "For each function call, return a json object with function name and arguments within "
+                "<tool_call></tool_call> XML tags:\n<tool_call>\n"
+                "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"))
+            return false;
+    }
+
+    // Exp F2: Support OpenAI response_format: {"type":"json_schema", ...} & "json_object"
+    const char *rf_sa = NULL;
+    size_t rf_slen = 0;
+    rf_status_t rf_st = parse_response_format(root, &rf_sa, &rf_slen);
+    if (rf_st == RF_JSON_SCHEMA_INVALID) return false;
+    if (rf_st == RF_JSON_SCHEMA_OK && rf_sa && rf_slen > 0) {
+        if (!tv_push_lit(tv, tok,
+                "\nRespond with ONLY valid JSON strictly conforming to this JSON Schema (no markdown fences, no extra text):\n") ||
+            !tv_push_lit_n(tv, tok, rf_sa, rf_slen))
+            return false;
+    } else if (rf_st == RF_JSON_OBJ) {
+        if (!tv_push_lit(tv, tok,
+                "\nRespond with ONLY a single valid JSON object. Do not wrap in markdown fences or add extra text."))
+            return false;
+    }
+
+    if (inkling) {
+        if (!tv_push_ctrl(tv, tok, "<|end_message|>")) return false;
+    } else {
+        if (!tv_push_ctrl(tv, tok, "<|im_end|>") || !tv_push_lit(tv, tok, "\n")) return false;
+    }
+
+    // 2. Untrusted conversation messages — every payload encoded with jko_tokenizer_encode_literal!
+    const char *p = skip_space(arr + 1);
+    int count = 0;
+    while (*p && *p != ']') {
+        const char *obj_end = json_value_end(p);
+        if (!obj_end) return false;
+        if (*p == '{') {
+            size_t obj_len = (size_t)(obj_end - p);
+            char role[32] = "user";
+            parse_json_str(json_member(p, "role"), role, sizeof(role));
+            const char *calls = !strcmp(role, "assistant") ? json_member(p, "tool_calls") : NULL;
+            size_t cap = (calls && *calls == '[') ? (obj_len * 2 + 4096) : (obj_len + 1);
+            if (cap < 64) cap = 64;
+            char *content = malloc(cap);
+            if (!content) return false;
+            bool has_content = read_message_content(json_member(p, "content"), content, cap);
+            if (calls && *calls == '[' && !append_tool_calls(calls, content, cap)) {
+                free(content);
+                return false;
+            }
+
+            if (has_content || content[0]) {
+                bool ok;
+                if (inkling) {
+                    const char *role_tok = !strcmp(role, "assistant") ? "<|message_model|>"
+                                         : !strcmp(role, "system")    ? "<|message_system|>"
+                                         : !strcmp(role, "tool")      ? "<|message_tool|>"
+                                                                      : "<|message_user|>";
+                    ok = tv_push_ctrl(tv, tok, role_tok) &&
+                         tv_push_ctrl(tv, tok, "<|content_text|>") &&
+                         tv_push_lit(tv, tok, content) &&
+                         tv_push_ctrl(tv, tok, "<|end_message|>") &&
+                         (strcmp(role, "assistant") != 0 || tv_push_ctrl(tv, tok, "<|content_model_end_sampling|>"));
+                } else {
+                    const bool is_asst = !strcmp(role, "assistant");
+                    const bool is_tool = !strcmp(role, "tool");
+                    const char *hdr = is_asst                 ? "assistant\n"
+                                    : !strcmp(role, "system") ? "system\n"
+                                    : is_tool                 ? "user\n<tool_response>\n"
+                                                              : "user\n";
+                    ok = tv_push_ctrl(tv, tok, "<|im_start|>") &&
+                         tv_push_lit(tv, tok, hdr) &&
+                         (!is_asst || (tv_push_ctrl(tv, tok, "<think>") && tv_push_ctrl(tv, tok, "</think>"))) &&
+                         tv_push_lit(tv, tok, content) &&
+                         (!is_tool || tv_push_lit(tv, tok, "\n</tool_response>")) &&
+                         tv_push_ctrl(tv, tok, "<|im_end|>") &&
+                         tv_push_lit(tv, tok, "\n");
+                }
+                free(content);
+                if (!ok) return false;
+                count++;
+            } else {
+                free(content);
+            }
         }
-
-        free(content);
-        if (pos >= out_sz) return false;
-        p = obj_end;
+        p = skip_space(obj_end);
+        if (*p == ',') p = skip_space(p + 1);
+        else if (*p != ']') return false;
     }
 
     if (count == 0) return false;
-    pos += (size_t)snprintf(out + pos, out_sz - pos,
-                            inkling ? (enable_thinking ? "<|message_model|><|content_thinking|>" : "<|message_model|><|content_text|>")
-                                    : enable_thinking ? "<|im_start|>assistant\n<think>"
-                                            : "<|im_start|>assistant\n<think></think>");
-    return pos < out_sz;
+
+    // 3. Structural assistant generation prompt
+    if (inkling) {
+        if (!tv_push_ctrl(tv, tok, "<|message_model|>") ||
+            !tv_push_ctrl(tv, tok, enable_thinking ? "<|content_thinking|>" : "<|content_text|>"))
+            return false;
+    } else {
+        if (!tv_push_ctrl(tv, tok, "<|im_start|>") ||
+            !tv_push_lit(tv, tok, "assistant\n") ||
+            !tv_push_ctrl(tv, tok, "<think>"))
+            return false;
+        if (!enable_thinking && !tv_push_ctrl(tv, tok, "</think>")) return false;
+    }
+    if (json_mode_prefix_brace) {
+        if (!tv_push_lit(tv, tok, "{")) return false;
+    }
+    return tv->len > 0 && tv->len <= tv->cap;
 }
 
 
@@ -701,11 +917,24 @@ static void *handle_client(void *arg) {
     // Read HTTP headers + body (up to 1 MiB for 128K prompts & vision data-URIs!)
     size_t cap = 1048576, len = 0;
     char *req = malloc(cap);
-    if (!req) { close(fd); return NULL; }
+    if (!req) goto done;
 
     char *hdr_end = NULL;
     size_t content_len = 0;
+    int idle_ticks = 0;
     while (len + 1 < cap) {
+        if (atomic_load(&g_stop_server)) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            if (++idle_ticks >= 300) break; // 30s idle read timeout
+            continue;
+        }
+        idle_ticks = 0;
         ssize_t r = recv(fd, req + len, cap - 1 - len, 0);
         if (r <= 0) break;
         len += (size_t)r;
@@ -714,7 +943,10 @@ static void *handle_client(void *arg) {
             hdr_end = strstr(req, "\r\n\r\n");
             if (hdr_end) {
                 const char *cl = strcasestr(req, "Content-Length:");
-                if (cl && cl < hdr_end) content_len = (size_t)atoll(cl + 15);
+                if (cl && cl < hdr_end) {
+                    long long v = atoll(cl + 15);
+                    if (v > 0) content_len = (size_t)v;
+                }
             }
         }
         if (hdr_end) {
@@ -723,10 +955,17 @@ static void *handle_client(void *arg) {
         }
     }
 
-    if (len == 0) { free(req); close(fd); return NULL; }
+    if (len == 0) goto done;
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
+
+    if (ctx->auth.enabled && !jko_auth_is_exempt_route(method, path)) {
+        if (!jko_auth_check_request(&ctx->auth, req, len)) {
+            jko_auth_send_401(fd);
+            goto done;
+        }
+    }
 
     if (strcmp(method, "OPTIONS") == 0) {
         send_http_response(fd, "204 No Content", "text/plain", "", 0);
@@ -828,44 +1067,72 @@ static void *handle_client(void *arg) {
             session_id[si] = '\0';
         }
         if (!session_id[0]) {
-            const char *js = strstr(body, "\"session_id\"");
-            if (js) {
-                const char *sq = strchr(js + 12, '"');
-                if (sq) parse_json_str(sq, session_id, sizeof(session_id));
-            }
+            const char *js = json_member(body, "session_id");
+            if (js && *js == '"') parse_json_str(js, session_id, sizeof(session_id));
         }
 
-        char *prompt_buf = valid_req ? malloc(1048576) : NULL;
-        bool ok_fmt = valid_req && prompt_buf && build_prompt_from_messages(body, jko_engine_is_inkling2(ctx->eng),
-                                                               thinking, prompt_buf, 1048576);
+        const char *tools_arr = NULL;
+        size_t tools_len = 0;
+        bool has_tools = false;
+        if (valid_req && !validate_tools_member(body, &tools_arr, &tools_len, &has_tools)) {
+            const char *err = "{\"error\":{\"message\":\"Invalid or oversized tools definition\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
+        const char *rf_sa = NULL;
+        size_t rf_slen = 0;
+        rf_status_t rf_st = valid_req ? parse_response_format(body, &rf_sa, &rf_slen) : RF_NONE;
+        if (rf_st == RF_JSON_SCHEMA_INVALID) {
+            const char *err = "{\"error\":{\"message\":\"Invalid, missing, or oversized response_format json_schema\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
+        if (rf_st == RF_JSON_SCHEMA_OK && has_tools) {
+            const char *err = "{\"error\":{\"message\":\"response_format json_schema cannot be combined with tools\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
+        char *schema_str = NULL;
+        if (rf_st == RF_JSON_SCHEMA_OK) {
+            schema_str = malloc(rf_slen + 1);
+            if (!schema_str) {
+                const char *err = "{\"error\":{\"message\":\"Out of memory copying json_schema\",\"type\":\"server_error\"}}";
+                send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+                goto done;
+            }
+            memcpy(schema_str, rf_sa, rf_slen);
+            schema_str[rf_slen] = '\0';
+        }
+        // Fail fast with 400 Bad Request if client explicitly requested an invalid/unsupported json_schema
+        if (schema_str && jko_validate_json_schema(schema_str) != 0) {
+            free(schema_str);
+            const char *err = "{\"error\":{\"message\":\"Invalid or unsupported json_schema\",\"type\":\"invalid_request_error\"}}";
+            send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+            goto done;
+        }
+        bool json_mode = (!schema_str && rf_st == RF_JSON_OBJ && !has_tools);
+
+        const jko_tokenizer_t *tok = jko_engine_get_tokenizer(ctx->eng);
+        uint32_t mctx = jko_engine_max_ctx(ctx->eng);
+        int tok_cap = (mctx > 16) ? (int)(mctx - 16) : 4096;
+        http_tokvec_t tv = { .toks = valid_req ? malloc((size_t)tok_cap * sizeof(uint32_t)) : NULL, .len = 0, .cap = tok_cap };
+        bool ok_fmt = valid_req && tok && tv.toks &&
+                      build_prompt_tokens_from_messages(tok, body, jko_engine_is_inkling2(ctx->eng),
+                                                        thinking, json_mode, &tv);
         if (!ok_fmt) {
-            free(prompt_buf);
+            free(tv.toks);
+            free(schema_str);
             const char *err = "{\"error\":\"Invalid or empty messages array\"}";
             send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
-            free(req);
-            close(fd);
-            return NULL;
+            goto done;
         }
 
         jko_gen_stats_t st_init;
         jko_engine_get_stats(ctx->eng, &st_init);
-        bool has_tools = (json_member(body, "tools") != NULL && strstr(body, "\"tool_choice\":\"none\"") == NULL);
-        char *schema_str = NULL;
-        const char *rf_js = strstr(body, "\"json_schema\"");
-        if (rf_js && !has_tools) {
-            const char *sp_k = strstr(rf_js, "\"schema\"");
-            const char *sa = sp_k ? strchr(sp_k + 8, '{') : NULL;
-            const char *se = sa ? find_json_balanced(sa, '{', '}') : NULL;
-            if (sa && se && (size_t)(se - sa) < 16384) {
-                size_t slen = (size_t)(se - sa);
-                schema_str = malloc(slen + 1);
-                if (schema_str) { memcpy(schema_str, sa, slen); schema_str[slen] = '\0'; }
-            }
-        }
-        bool json_mode = (!schema_str && strstr(body, "\"json_object\"") != NULL);
         http_gen_cb_t cb = {
             .fd = fd, .stream = (stream && !has_tools), .model = st_init.model_name,
-            .accum = NULL, .accum_len = 0, .accum_cap = 0, .n_stop = 0, .tail_len = 0
+            .accum = NULL, .accum_len = 0, .accum_cap = 0, .n_stop = 0, .tail_len = 0,
+            .json_mode = json_mode
         };
         jko_sample_params_t sp_req = {0};
         sp_req.temperature    = json_find_float(body, "temperature", 0.0f);
@@ -875,33 +1142,61 @@ static void *handle_client(void *arg) {
         sp_req.repeat_penalty = json_find_float(body, "repeat_penalty", 1.0f);
         int seed_i = json_find_int(body, "seed", 0);
         if (seed_i > 0) sp_req.seed = (uint64_t)seed_i;
-        const char *sp = strstr(body, "\"stop\"");
+        const char *sp = json_member(body, "stop");
         if (sp) {
-            const char *sc = strchr(sp + 6, ':');
-            if (sc) {
-                sc++;
-                while (*sc == ' ' || *sc == '\t' || *sc == '\n' || *sc == '\r') sc++;
-                if (*sc == '"') {
-                    parse_json_str(sc, cb.stop_seqs[0], sizeof(cb.stop_seqs[0]));
-                    if (cb.stop_seqs[0][0]) cb.n_stop = 1;
-                } else if (*sc == '[') {
-                    sc++;
-                    while (*sc && *sc != ']' && cb.n_stop < 4) {
-                        while (*sc && *sc != '"' && *sc != ']') sc++;
-                        if (*sc != '"') break;
-                        sc = parse_json_str(sc, cb.stop_seqs[cb.n_stop], sizeof(cb.stop_seqs[0]));
-                        if (cb.stop_seqs[cb.n_stop][0]) cb.n_stop++;
-                    }
+            if (*sp == '"') {
+                parse_json_str(sp, cb.stop_seqs[0], sizeof(cb.stop_seqs[0]));
+                if (cb.stop_seqs[0][0]) cb.n_stop = 1;
+            } else if (*sp == '[') {
+                const char *sc = sp + 1;
+                while (*sc && *sc != ']' && cb.n_stop < 4) {
+                    while (*sc && *sc != '"' && *sc != ']') sc++;
+                    if (*sc != '"') break;
+                    sc = parse_json_str(sc, cb.stop_seqs[cb.n_stop], sizeof(cb.stop_seqs[0]));
+                    if (cb.stop_seqs[cb.n_stop][0]) cb.n_stop++;
                 }
             }
         }
-        jko_engine_set_sample_params(ctx->eng, &sp_req);
-        if (json_mode && !has_tools) {
-            // Wave 4 (Exp C2): Zero-overhead constrained json_object — force '{' prefix & auto-stop at depth 0!
-            size_t cur_len = strlen(prompt_buf);
-            if (cur_len + 2 < 1048576) { prompt_buf[cur_len] = '{'; prompt_buf[cur_len + 1] = '\0'; }
-            cb.json_mode = true;
+        // Stage 11B: Optional OpenAI image_url data-URI extraction when --mmproj is attached!
+        // Preprocess and validate combined prompt+vision capacity BEFORE sending SSE 200 OK headers.
+        float *vis_embeds = NULL;
+        uint32_t vis_n_toks = 0;
+        const jko_vision_t *vis = jko_engine_get_vision(ctx->eng);
+        if (vis) {
+            const char *iu = strstr(body, "\"image_url\"");
+            if (iu) {
+                const char *up = strstr(iu, "\"url\"");
+                const char *uq = up ? strchr(up + 5, '"') : NULL;
+                bool img_ok = false;
+                if (uq) {
+                    char *b64 = malloc(2097152);
+                    uint8_t *img_bytes = malloc(1572864);
+                    if (b64 && img_bytes && parse_json_str(uq, b64, 2097152)) {
+                        int dlen = jko_vision_decode_base64(b64, strlen(b64), img_bytes, 1572864);
+                        uint32_t iw = 0, ih = 0;
+                        uint8_t *rgb = NULL;
+                        if (dlen > 0 && jko_vision_decode_image(img_bytes, (size_t)dlen, &iw, &ih, &rgb) == 0) {
+                            if (jko_engine_encode_vision_rgb(ctx->eng, rgb, iw, ih, &vis_n_toks, &vis_embeds) == 0 &&
+                                vis_embeds && vis_n_toks > 0) {
+                                img_ok = true;
+                            }
+                            free(rgb);
+                        }
+                    }
+                    free(b64);
+                    free(img_bytes);
+                }
+                if (!img_ok || (uint64_t)tv.len + (uint64_t)vis_n_toks + 16ULL >= (uint64_t)mctx) {
+                    free(vis_embeds);
+                    free(tv.toks);
+                    free(schema_str);
+                    const char *err = "{\"error\":{\"message\":\"Invalid image_url or combined prompt+vision tokens exceed context limit\",\"type\":\"invalid_request_error\"}}";
+                    send_http_response(fd, "400 Bad Request", "application/json", err, strlen(err));
+                    goto done;
+                }
+            }
         }
+
         atomic_fetch_add(&ctx->requests_total, 1);
 
         if (stream) {
@@ -915,44 +1210,32 @@ static void *handle_client(void *arg) {
         }
         if (cb.json_mode) (void)http_token_cb("{", 0, &cb);
 
-        // Stage 11B: Optional OpenAI image_url data-URI extraction when --mmproj is attached!
-        float *vis_embeds = NULL;
-        uint32_t vis_n_toks = 0;
-        const jko_vision_t *vis = jko_engine_get_vision(ctx->eng);
-        if (vis) {
-            const char *iu = strstr(body, "\"image_url\"");
-            if (iu) {
-                const char *up = strstr(iu, "\"url\"");
-                const char *uq = up ? strchr(up + 5, '"') : NULL;
-                if (uq) {
-                    char *b64 = malloc(2097152);
-                    uint8_t *img_bytes = malloc(1572864);
-                    if (b64 && img_bytes && parse_json_str(uq, b64, 2097152)) {
-                        int dlen = jko_vision_decode_base64(b64, strlen(b64), img_bytes, 1572864);
-                        uint32_t iw = 0, ih = 0;
-                        uint8_t *rgb = NULL;
-                        if (dlen > 0 && jko_vision_decode_image(img_bytes, (size_t)dlen, &iw, &ih, &rgb) == 0) {
-                            (void)jko_vision_encode_rgb(vis, rgb, iw, ih, &vis_n_toks, &vis_embeds);
-                            free(rgb);
-                        }
-                    }
-                    free(b64);
-                    free(img_bytes);
-                }
-            }
-        }
-        if (vis_embeds && vis_n_toks > 0) jko_engine_set_pending_image(ctx->eng, vis_embeds, vis_n_toks);
-
+        // Bind json_schema, sample_params, and vision embeddings strictly per-request inside the engine lock
+        jko_req_opts_t req_opts = {
+            .sample_params = &sp_req,
+            .json_schema   = schema_str,
+            .vis_embeds    = vis_embeds,
+            .vis_n_tokens  = vis_n_toks,
+        };
         jko_gen_stats_t st = {0};
-        bool use_js_pda = (schema_str != NULL && jko_engine_set_json_schema(ctx->eng, schema_str) == 0);
-        if ((vis_embeds && vis_n_toks > 0) || use_js_pda) {
-            jko_engine_generate_session(ctx->eng, session_id[0] ? session_id : NULL, prompt_buf, max_toks, false, thinking, http_token_cb, &cb, &st);
-        } else {
-            jko_engine_submit_request(ctx->eng, session_id[0] ? session_id : NULL, prompt_buf, max_toks, false, thinking, http_token_cb, &cb, &st);
-        }
-        if (use_js_pda) jko_engine_set_json_schema(ctx->eng, NULL);
+        int gen_rc = jko_engine_submit_tokens_ex(
+            ctx->eng, session_id[0] ? session_id : NULL,
+            tv.toks, tv.len, max_toks, &req_opts,
+            http_token_cb, &cb, &st);
         free(schema_str);
         free(vis_embeds);
+        free(tv.toks);
+        if (gen_rc < 0) {
+            free(cb.accum);
+            if (stream) {
+                const char *sse_err = "data: {\"error\":{\"message\":\"Generation failed\",\"type\":\"server_error\"}}\n\n";
+                send_all(fd, sse_err, strlen(sse_err));
+            } else {
+                const char *err = "{\"error\":{\"message\":\"Generation failed\",\"type\":\"server_error\"}}";
+                send_http_response(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+            }
+            goto done;
+        }
         append_telemetry_jsonl(ctx, &st, stream);
         double watts = st.watts;
         unsigned cached = st.prefix_cached_toks;
@@ -1060,27 +1343,49 @@ static void *handle_client(void *arg) {
             free(trimmed);
         }
         free(cb.accum);
-        free(prompt_buf);
     } else {
         const char *nf = "{\"error\":\"Not found\"}";
         send_http_response(fd, "404 Not Found", "application/json", nf, strlen(nf));
     }
 
+done:
     free(req);
     close(fd);
+    srv_client_done(ctx);
     return NULL;
 }
 
-int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path) {
+int jko_serve_http_validate_auth_file(const char *auth_token_file) {
+    jko_auth_t tmp;
+    int rc = jko_auth_load_file(&tmp, auth_token_file);
+    jko_auth_clear(&tmp);
+    return rc;
+}
+
+int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len,
+                      const char *telemetry_log_path, const char *auth_token_file) {
+    atomic_store(&g_stop_server, 0);
     srv_ctx_t ctx = {
         .eng = eng, .web_html = web_html, .web_html_len = web_html_len,
         .telemetry_log_path = telemetry_log_path
     };
+    if (jko_auth_load_file(&ctx.auth, auth_token_file) != 0) {
+        return 1;
+    }
     pthread_mutex_init(&ctx.log_mu, NULL);
+    pthread_mutex_init(&ctx.active_mu, NULL);
+    pthread_cond_init(&ctx.active_cv, NULL);
     jko_sys_probe(&ctx.sys);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) { perror("socket"); return 1; }
+    if (sfd < 0) {
+        perror("socket");
+        jko_auth_clear(&ctx.auth);
+        pthread_cond_destroy(&ctx.active_cv);
+        pthread_mutex_destroy(&ctx.active_mu);
+        pthread_mutex_destroy(&ctx.log_mu);
+        return 1;
+    }
     int opt = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
@@ -1093,13 +1398,28 @@ int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const cha
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
         close(sfd);
+        jko_auth_clear(&ctx.auth);
+        pthread_cond_destroy(&ctx.active_cv);
+        pthread_mutex_destroy(&ctx.active_mu);
+        pthread_mutex_destroy(&ctx.log_mu);
         return 1;
     }
     if (listen(sfd, 32) < 0) {
         perror("listen");
         close(sfd);
+        jko_auth_clear(&ctx.auth);
+        pthread_cond_destroy(&ctx.active_cv);
+        pthread_mutex_destroy(&ctx.active_mu);
+        pthread_mutex_destroy(&ctx.log_mu);
         return 1;
     }
+    if (port == 0) {
+        socklen_t alen = sizeof(addr);
+        if (getsockname(sfd, (struct sockaddr *)&addr, &alen) == 0) {
+            port = (int)ntohs(addr.sin_port);
+        }
+    }
+    atomic_store(&g_bound_port, port);
 
     struct sigaction sa = {0};
     sa.sa_handler = handle_sigint;
@@ -1108,30 +1428,55 @@ int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const cha
     signal(SIGPIPE, SIG_IGN);
 
     const char *ba = bind_addr ? bind_addr : "127.0.0.1";
-    printf("[jaikooo] HTTP daemon LIVE on http://%s:%d (UI %.1f KB, /v1/chat/completions, /api/telemetry)\n",
-           ba, port, (double)web_html_len / 1024.0);
+    printf("[jaikooo] HTTP daemon LIVE on http://%s:%d (UI %.1f KB, /v1/chat/completions, /api/telemetry, auth=%s)\n",
+           ba, port, (double)web_html_len / 1024.0, ctx.auth.enabled ? "bearer" : "off");
     fflush(stdout);
 
-    while (!g_stop_server) {
+    while (!atomic_load(&g_stop_server)) {
+        struct pollfd pfd = { .fd = sfd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr <= 0) {
+            if (pr < 0 && errno != EINTR) break;
+            continue;
+        }
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
         client_arg_t *ca = malloc(sizeof(*ca));
+        if (!ca) { close(cfd); continue; }
         ca->ctx = &ctx;
         ca->fd  = cfd;
+        pthread_mutex_lock(&ctx.active_mu);
+        ctx.active_clients++;
+        pthread_mutex_unlock(&ctx.active_mu);
         pthread_t th;
         if (pthread_create(&th, NULL, handle_client, ca) == 0) {
             pthread_detach(th);
         } else {
+            srv_client_done(&ctx);
             free(ca);
             close(cfd);
         }
     }
 
     printf("\n[jaikooo] Shutting down HTTP daemon cleanly...\n");
-    pthread_mutex_destroy(&ctx.log_mu);
+    atomic_store(&g_bound_port, 0);
     close(sfd);
+    // Drain ALL detached handlers before releasing stack-owned ctx, auth, or returning to caller
+    pthread_mutex_lock(&ctx.active_mu);
+    while (ctx.active_clients > 0) {
+        pthread_cond_wait(&ctx.active_cv, &ctx.active_mu);
+    }
+    pthread_mutex_unlock(&ctx.active_mu);
+    jko_auth_clear(&ctx.auth);
+    pthread_cond_destroy(&ctx.active_cv);
+    pthread_mutex_destroy(&ctx.active_mu);
+    pthread_mutex_destroy(&ctx.log_mu);
     return 0;
+}
+
+int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path) {
+    return jko_serve_http_ex(eng, bind_addr, port, web_html, web_html_len, telemetry_log_path, NULL);
 }

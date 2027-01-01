@@ -182,8 +182,15 @@ typedef struct jko_tokenizer jko_tokenizer_t;
 
 jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g);
 void             jko_tokenizer_free(jko_tokenizer_t *t);
+int              jko_tokenizer_encode_ex(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out, bool parse_special);
+int              jko_tokenizer_encode_strict(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out, bool parse_special);
+int              jko_tokenizer_encode_literal(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out);
 int              jko_tokenizer_encode(const jko_tokenizer_t *t, const char *text, uint32_t *out, int max_out);
 int              jko_tokenizer_decode(const jko_tokenizer_t *t, uint32_t id, char *buf, size_t buf_sz);
+uint32_t         jko_tokenizer_lookup_special(const jko_tokenizer_t *t, const char *token_str);
+bool             jko_tokenizer_is_control(const jko_tokenizer_t *t, uint32_t id);
+int              jko_tokenizer_encode_chat_prompt(const jko_tokenizer_t *t, bool inkling, bool enable_thinking,
+                                                  const char *user_prompt, uint32_t *out, int max_out);
 uint32_t         jko_tok_eos(const jko_tokenizer_t *t);
 uint32_t         jko_tok_im_start(const jko_tokenizer_t *t);
 uint32_t         jko_tok_im_end(const jko_tokenizer_t *t);
@@ -290,8 +297,18 @@ typedef struct {
     char     stop[4][32];
 } jko_sample_params_t;
 
+typedef struct {
+    const jko_sample_params_t *sample_params; // NULL -> use engine default sample_cfg
+    const char                *json_schema;   // NULL -> unconstrained; non-NULL -> bound strictly under generation lock
+    const float               *vis_embeds;    // NULL -> no image
+    uint32_t                   vis_n_tokens;  // 0 -> no image
+} jko_req_opts_t;
+
 void     jko_engine_set_sample_params(jko_engine_t *eng, const jko_sample_params_t *sp);
 int      jko_engine_set_json_schema(jko_engine_t *eng, const char *schema_json);
+int      jko_validate_json_schema(const char *schema_json);
+const jko_tokenizer_t *jko_engine_get_tokenizer(const jko_engine_t *eng);
+uint32_t jko_engine_max_ctx(const jko_engine_t *eng);
 uint32_t jko_sample_logits(float *logits, uint32_t vocab, const uint32_t *recent, uint32_t n_recent,
                            const jko_sample_params_t *sp, uint64_t *rng_state);
 
@@ -311,6 +328,16 @@ void jko_ink_get_stats(const jko_engine_t *eng, jko_gen_stats_t *out);
 int  jko_ink_sessions_json(jko_engine_t *eng, char *out, size_t out_sz);
 void jko_ink_set_sample_params(jko_engine_t *eng, const jko_sample_params_t *sp);
 int  jko_ink_set_json_schema(jko_engine_t *eng, const char *schema_json);
+const jko_tokenizer_t *jko_ink_get_tokenizer(const jko_engine_t *eng);
+uint32_t jko_ink_max_ctx(const jko_engine_t *eng);
+int  jko_ink_generate_tokens_ex(
+    jko_engine_t *eng, const char *session_id, const uint32_t *prompt_toks, int n_prompt,
+    int max_tokens, const jko_req_opts_t *opts,
+    jko_token_cb_t cb, void *cb_user, jko_gen_stats_t *out_stats);
+int  jko_ink_submit_tokens_ex(
+    jko_engine_t *eng, const char *session_id, const uint32_t *prompt_toks, int n_prompt,
+    int max_tokens, const jko_req_opts_t *opts,
+    jko_token_cb_t cb, void *cb_user, jko_gen_stats_t *out_stats);
 int  jko_ink_generate_session(
     jko_engine_t *eng, const char *session_id, const char *prompt,
     int max_tokens, bool use_chat_template, bool enable_thinking,
@@ -339,6 +366,28 @@ void jko_engine_reset(jko_engine_t *eng);
 void jko_engine_reset_session(jko_engine_t *eng, const char *session_id);
 void jko_engine_get_stats(const jko_engine_t *eng, jko_gen_stats_t *out);
 int  jko_engine_sessions_json(jko_engine_t *eng, char *out, size_t out_sz);
+
+int jko_engine_generate_tokens_ex(
+    jko_engine_t         *eng,
+    const char           *session_id,
+    const uint32_t       *prompt_toks,
+    int                   n_prompt,
+    int                   max_tokens,
+    const jko_req_opts_t *opts,
+    jko_token_cb_t        cb,
+    void                 *cb_user,
+    jko_gen_stats_t      *out_stats);
+
+int jko_engine_submit_tokens_ex(
+    jko_engine_t         *eng,
+    const char           *session_id,
+    const uint32_t       *prompt_toks,
+    int                   n_prompt,
+    int                   max_tokens,
+    const jko_req_opts_t *opts,
+    jko_token_cb_t        cb,
+    void                 *cb_user,
+    jko_gen_stats_t      *out_stats);
 
 int jko_engine_generate_session(
     jko_engine_t    *eng,
@@ -446,11 +495,17 @@ int           jko_vision_encode_rgb(
 
 int           jko_engine_attach_mmproj(jko_engine_t *eng, const char *mmproj_gguf_path);
 const jko_vision_t *jko_engine_get_vision(const jko_engine_t *eng);
+int           jko_engine_encode_vision_rgb(jko_engine_t *eng, const uint8_t *rgb, uint32_t w, uint32_t h,
+                                           uint32_t *out_n_tokens, float **out_embeds);
 void          jko_engine_set_pending_image(jko_engine_t *eng, const float *embeds, uint32_t n_tokens);
 
 // ---------- Server & Linux UI ----------
 
 int jko_serve_http(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path);
+int jko_serve_http_ex(jko_engine_t *eng, const char *bind_addr, int port, const char *web_html, size_t web_html_len, const char *telemetry_log_path, const char *auth_token_file);
+int jko_serve_http_validate_auth_file(const char *auth_token_file);
+int jko_serve_http_bound_port(void);
+void jko_serve_http_stop(void);
 int jko_run_tui(jko_engine_t *eng, bool enable_thinking);
 
 // Read live AMD Strix Halo package power (Watts) and process OS RAM RSS (MiB)

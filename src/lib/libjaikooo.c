@@ -120,7 +120,7 @@ JKO_API void jko_close(jko_ctx_t *ctx) {
 }
 
 JKO_API void jko_reset(jko_ctx_t *ctx) {
-    if (ctx && ctx->eng) jko_engine_reset(ctx->eng);
+    if (ctx && ctx->eng) jko_engine_reset_session(ctx->eng, "*");
 }
 
 JKO_API void jko_get_stats(const jko_ctx_t *ctx, jko_stats_t *out_stats) {

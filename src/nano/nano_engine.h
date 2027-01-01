@@ -146,6 +146,7 @@ int nano_bench_concurrent(
 
 int nano_serve_http(nano_engine_t *e, const char *bind_addr, int port);
 int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl);
+int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl, const char *auth_token_file);
 int nano_worker_loop(nano_engine_t *e);
 
 #ifdef __cplusplus

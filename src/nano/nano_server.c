@@ -5,11 +5,13 @@
 
 #include "nano_engine.h"
 #include "../jaikooo.h"
+#include "../server/jko_auth.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -53,16 +55,17 @@ static void nano_on_sig(int s) {
 
 // ---------- Dynamic String Buffer & Token Vector ----------
 
-typedef struct { char *data; size_t len, cap; } sbuf_t;
+typedef struct { char *data; size_t len, cap; bool err; } sbuf_t;
 
-static void sbuf_free(sbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
+static void sbuf_free(sbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; b->err = false; }
 
 static bool sbuf_reserve(sbuf_t *b, size_t extra) {
+    if (b->err) return false;
     if (b->len + extra + 1 <= b->cap) return true;
     size_t ncap = b->cap ? b->cap * 2 : 256;
     while (ncap < b->len + extra + 1) ncap *= 2;
     char *nd = realloc(b->data, ncap);
-    if (!nd) return false;
+    if (!nd) { b->err = true; return false; }
     b->data = nd; b->cap = ncap;
     return true;
 }
@@ -109,25 +112,48 @@ static bool sbuf_appendf(sbuf_t *b, const char *fmt, ...) {
     return true;
 }
 
-typedef struct { uint32_t *toks; uint32_t len, cap; } tokvec_t;
+typedef struct { uint32_t *toks; uint32_t len, cap; bool err; bool oom; } tokvec_t;
 
 static void tv_push(tokvec_t *tv, uint32_t id) {
-    if (tv->len < tv->cap) tv->toks[tv->len++] = id;
+    if (!tv->toks || tv->err || tv->len >= tv->cap) { tv->err = true; return; }
+    tv->toks[tv->len++] = id;
 }
 
 static void tv_push_plain(tokvec_t *tv, const nano_engine_t *e, const char *txt) {
-    if (!txt || !*txt || tv->len >= tv->cap) return;
+    if (!txt || !*txt) return;
+    if (!tv->toks || tv->err || tv->len >= tv->cap) { tv->err = true; return; }
     int rem = (int)(tv->cap - tv->len);
     int n = nano_encode_plain(e, txt, tv->toks + tv->len, rem);
-    if (n > 0) tv->len += (uint32_t)n;
+    if (n < 0) { tv->err = true; return; }
+    tv->len += (uint32_t)n;
 }
 
 static bool send_all(int fd, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t w = send(fd, buf + off, len - off, MSG_NOSIGNAL);
-        if (w <= 0) return false;
-        off += (size_t)w;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, 200);
+        if (pr == 0) {
+            if (g_nano_stop) return false;
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (g_nano_stop) return false;
+                continue;
+            }
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+        ssize_t w = send(fd, buf + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (g_nano_stop) return false;
+            continue;
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -218,7 +244,46 @@ static const char *json_parse_str(const char *p, sbuf_t *out) {
     return (*p == '"') ? p + 1 : NULL;
 }
 
-// Find a top-level field value inside a JSON object `{...}`
+// Zero-allocation JSON object key comparator (no heap allocs -> cannot fail on OOM)
+static const char *json_parse_key_stack(const char *p, char *buf, size_t cap, size_t *out_len, bool *overflow) {
+    *out_len = 0;
+    *overflow = false;
+    p = skip_ws(p);
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+            if (!*p) return NULL;
+            char e = *p++;
+            if      (e == '"')  ch = '"';
+            else if (e == '\\') ch = '\\';
+            else if (e == '/')  ch = '/';
+            else if (e == 'n')  ch = '\n';
+            else if (e == 'r')  ch = '\r';
+            else if (e == 't')  ch = '\t';
+            else if (e == 'b')  ch = '\b';
+            else if (e == 'f')  ch = '\f';
+            else if (e == 'u') {
+                unsigned v = 0;
+                for (int i = 0; i < 4 && *p; i++) {
+                    char h = *p++;
+                    v <<= 4;
+                    if (h >= '0' && h <= '9') v |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') v |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') v |= (unsigned)(h - 'A' + 10);
+                }
+                if (v < 0x80u) ch = (char)v;
+                else { *overflow = true; continue; }
+            } else ch = e;
+        }
+        if (*out_len < cap) buf[(*out_len)++] = ch;
+        else *overflow = true;
+    }
+    return (*p == '"') ? p + 1 : NULL;
+}
+
+// Find a top-level field value inside a JSON object `{...}` (zero heap allocations)
 static const char *json_obj_get(const char *obj, const char *key) {
     const char *p = skip_ws(obj);
     if (!p || *p != '{') return NULL;
@@ -226,15 +291,15 @@ static const char *json_obj_get(const char *obj, const char *key) {
     size_t klen = strlen(key);
     while (*p && *p != '}') {
         if (*p != '"') break;
-        sbuf_t k = {0};
-        const char *after_k = json_parse_str(p, &k);
-        if (!after_k) { sbuf_free(&k); return NULL; }
+        char kbuf[128];
+        size_t kl = 0;
+        bool kov = false;
+        const char *after_k = json_parse_key_stack(p, kbuf, sizeof(kbuf), &kl, &kov);
+        if (!after_k) return NULL;
         p = skip_ws(after_k);
-        if (*p != ':') { sbuf_free(&k); return NULL; }
+        if (*p != ':') return NULL;
         p = skip_ws(p + 1);
-        bool match = (k.len == klen && k.data && memcmp(k.data, key, klen) == 0);
-        sbuf_free(&k);
-        if (match) return p;
+        if (!kov && kl == klen && memcmp(kbuf, key, klen) == 0) return p;
         p = json_skip_val(p);
         if (!p) return NULL;
         p = skip_ws(p);
@@ -276,7 +341,18 @@ typedef struct {
     nano_stats_t    last_st;
     uint64_t        tot_prompt_toks;
     uint64_t        tot_cached_toks;
+    jko_auth_t      auth;
+    pthread_mutex_t active_mu;
+    pthread_cond_t  active_cv;
+    uint32_t        active_conns;
 } nano_srv_t;
+
+static void nano_conn_done(nano_srv_t *srv) {
+    pthread_mutex_lock(&srv->active_mu);
+    if (srv->active_conns > 0) srv->active_conns--;
+    if (srv->active_conns == 0) pthread_cond_broadcast(&srv->active_cv);
+    pthread_mutex_unlock(&srv->active_mu);
+}
 
 static void tc_cache_clear(nano_srv_t *srv) {
     for (int i = 0; i < NANO_TC_CACHE_CAP; i++) {
@@ -440,6 +516,11 @@ static void append_tools_json(const char *tools_arr, sbuf_t *out) {
                 const char *pv = json_obj_get(fn, "parameters");
                 if (nv) json_parse_str(nv, &name);
                 if (dv) json_parse_str(dv, &desc);
+                if (name.err || desc.err) {
+                    out->err = true;
+                    sbuf_free(&name); sbuf_free(&desc);
+                    return;
+                }
                 sbuf_appends(out, "{\"type\": \"function\", \"function\": {\"name\": \"");
                 if (name.data) sbuf_append_json_esc(out, name.data, name.len);
                 sbuf_appends(out, "\", \"description\": \"");
@@ -479,6 +560,7 @@ static void build_mistral_tokens(
         sbuf_t pr = {0};
         const char *pv = json_obj_get(body, "prompt");
         if (pv) json_parse_str(pv, &pr);
+        if (pr.err) { tv->oom = tv->err = true; sbuf_free(&pr); return; }
         tv_push(tv, TOK_SETTINGS_OPEN);
         char set_j[96];
         snprintf(set_j, sizeof(set_j), "{\"reasoning_effort\": \"%s\"}", effort);
@@ -501,15 +583,20 @@ static void build_mistral_tokens(
         if (!end) break;
         if (*p == '{') {
             if (n_msgs >= mcap) {
-                mcap = mcap ? mcap * 2 : 16;
-                msgs = realloc(msgs, (size_t)mcap * sizeof(parsed_msg_t));
+                int ncap = mcap ? mcap * 2 : 16;
+                parsed_msg_t *nm = realloc(msgs, (size_t)ncap * sizeof(parsed_msg_t));
+                if (!nm) { tv->oom = tv->err = true; break; }
+                msgs = nm;
+                mcap = ncap;
             }
             parsed_msg_t *m = &msgs[n_msgs++];
             memset(m, 0, sizeof(*m));
             sbuf_t rs = {0};
             const char *rv = json_obj_get(p, "role");
             if (rv) json_parse_str(rv, &rs);
+            if (rs.err) { sbuf_free(&rs); tv->oom = tv->err = true; break; }
             m->role = rs.data ? rs.data : strdup("user");
+            if (!m->role) { tv->oom = tv->err = true; break; }
             const char *cv = json_obj_get(p, "content");
             const char *rc = json_obj_get(p, "reasoning_content");
             if (rc && *skip_ws(rc) == '"') json_parse_str(rc, &m->reasoning);
@@ -517,6 +604,10 @@ static void build_mistral_tokens(
                 (strcmp(m->role, "assistant") == 0 && m->reasoning.len == 0) ? &m->reasoning : NULL);
             const char *tcid = json_obj_get(p, "tool_call_id");
             if (tcid && *skip_ws(tcid) == '"') json_parse_str(tcid, &m->tool_call_id);
+            if (m->content.err || m->reasoning.err || m->tool_call_id.err) {
+                tv->oom = tv->err = true;
+                break;
+            }
             m->tool_calls_raw = json_obj_get(p, "tool_calls");
         }
         p = skip_ws(end);
@@ -524,7 +615,7 @@ static void build_mistral_tokens(
     }
 
     bool first_user = true;
-    for (int i = 0; i < n_msgs; i++) {
+    for (int i = 0; i < n_msgs && !tv->err; i++) {
         parsed_msg_t *m = &msgs[i];
         bool is_first_of_role = (i == 0 || strcmp(msgs[i - 1].role, m->role) != 0);
         bool is_last_of_role  = (i + 1 == n_msgs || strcmp(msgs[i + 1].role, m->role) != 0);
@@ -541,6 +632,7 @@ static void build_mistral_tokens(
                 if (has_tools) {
                     sbuf_t tj = {0};
                     append_tools_json(tools_v, &tj);
+                    if (tj.err) { tv->oom = tv->err = true; sbuf_free(&tj); break; }
                     tv_push(tv, TOK_AVAIL_TOOLS_O);
                     if (tj.data) tv_push_plain(tv, e, tj.data);
                     tv_push(tv, TOK_AVAIL_TOOLS_C);
@@ -597,6 +689,11 @@ static void build_mistral_tokens(
                                     const char *ae = json_skip_val(av);
                                     if (ae && ae > av) sbuf_append(&fargs, av, (size_t)(ae - av));
                                 }
+                            }
+                            if (fid.err || fname.err || fargs.err) {
+                                tv->oom = tv->err = true;
+                                sbuf_free(&fid); sbuf_free(&fname); sbuf_free(&fargs);
+                                break;
                             }
                             const char *args_str = (fargs.data && fargs.len) ? fargs.data : "{}";
                             const tc_raw_entry_t *ce = tc_cache_lookup(srv, fid.data, fname.data, args_str);
@@ -894,7 +991,14 @@ static char *read_http_request(int fd, size_t *out_len) {
     size_t hdr_end = 0, content_len = 0;
     bool have_hdr = false;
 
+    int idle_ticks = 0;
     while (len < (32ULL << 20)) {
+        if (g_nano_stop) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) { if (++idle_ticks >= 300) break; continue; }
+        idle_ticks = 0;
         if (len + 4096 >= cap) {
             cap *= 2;
             char *nb = realloc(buf, cap);
@@ -937,10 +1041,20 @@ static void *handle_conn(void *arg) {
 
     size_t req_len = 0;
     char *buf = read_http_request(fd, &req_len);
-    if (!buf) { close(fd); return NULL; }
+    if (!buf) { close(fd); nano_conn_done(srv); return NULL; }
 
     char method[16] = {0}, path[256] = {0};
     sscanf(buf, "%15s %255s", method, path);
+
+    if (srv->auth.enabled && !jko_auth_is_exempt_route(method, path)) {
+        if (!jko_auth_check_request(&srv->auth, buf, req_len)) {
+            jko_auth_send_401(fd);
+            free(buf);
+            close(fd);
+            nano_conn_done(srv);
+            return NULL;
+        }
+    }
 
     if (strcmp(method, "OPTIONS") == 0) {
         const char *r = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1057,13 +1171,45 @@ static void *handle_conn(void *arg) {
         }
 
         uint32_t mctx = nano_max_ctx(srv->e);
-        tokvec_t toks = { .toks = malloc(mctx * sizeof(uint32_t)), .len = 0, .cap = mctx };
+        tokvec_t toks = { .toks = mctx ? malloc(mctx * sizeof(uint32_t)) : NULL, .len = 0, .cap = mctx, .err = false };
+        if (!toks.toks) {
+            const char *eb = "{\"error\":{\"message\":\"Out of memory allocating prompt buffer\",\"type\":\"server_error\"}}";
+            char eh[256];
+            int ehl = snprintf(eh, sizeof(eh),
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                strlen(eb));
+            send_all(fd, eh, (size_t)ehl);
+            send_all(fd, eb, strlen(eb));
+            free(buf);
+            close(fd);
+            nano_conn_done(srv);
+            return NULL;
+        }
         uint32_t ckpt_hint = 0;
         uint64_t t_req0 = jko_now_ns();
 
         pthread_mutex_lock(&srv->eng_mu);
         uint64_t seq = ++srv->req_seq;
         build_mistral_tokens(srv, srv->e, body, enable_thinking, effort, &toks, &ckpt_hint);
+        if (toks.oom || toks.err || toks.len == 0 || toks.len >= mctx) {
+            pthread_mutex_unlock(&srv->eng_mu);
+            const char *status = toks.oom ? "500 Internal Server Error" : "400 Bad Request";
+            char eb[256];
+            int el = toks.oom
+                ? snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Out of memory building prompt\",\"type\":\"server_error\"}}")
+                : snprintf(eb, sizeof(eb), "{\"error\":{\"message\":\"Prompt encoding failed or exceeds max_ctx %u\",\"type\":\"invalid_request_error\"}}", mctx);
+            char eh[256];
+            int ehl = snprintf(eh, sizeof(eh),
+                "HTTP/1.1 %s\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+                status, el);
+            send_all(fd, eh, (size_t)ehl);
+            send_all(fd, eb, (size_t)el);
+            free(toks.toks);
+            free(buf);
+            close(fd);
+            nano_conn_done(srv);
+            return NULL;
+        }
 
         stream_ctx_t ctx = {0};
         ctx.fd = fd;
@@ -1218,10 +1364,17 @@ static void *handle_conn(void *arg) {
 
     free(buf);
     close(fd);
+    nano_conn_done(srv);
     return NULL;
 }
 
-int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl) {
+int nano_serve_http_auth(nano_engine_t *e, const char *bind_addr, int port,
+                         const char *telemetry_jsonl, const char *auth_token_file) {
+    g_nano_stop = 0;
+    g_nano_cancel = 0;
+    nano_srv_t srv = { .e = e, .req_seq = 0, .telem_path = telemetry_jsonl };
+    if (jko_auth_load_file(&srv.auth, auth_token_file) != 0) return 1;
+
     struct sigaction sa = {0};
     sa.sa_handler = nano_on_sig;
     sigemptyset(&sa.sa_mask);
@@ -1231,19 +1384,22 @@ int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const 
     signal(SIGPIPE, SIG_IGN);
 
     int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv_fd < 0) { perror("socket"); return 1; }
+    if (srv_fd < 0) { perror("socket"); jko_auth_clear(&srv.auth); return 1; }
     int one = 1;
     setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
     inet_pton(AF_INET, bind_addr, &addr.sin_addr);
-    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); close(srv_fd); return 1; }
+    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind"); close(srv_fd); jko_auth_clear(&srv.auth); return 1;
+    }
     listen(srv_fd, 64);
     g_nano_srv_fd = srv_fd;
 
-    nano_srv_t srv = { .e = e, .req_seq = 0, .telem_path = telemetry_jsonl };
     pthread_mutex_init(&srv.eng_mu, NULL);
-    fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d (model=%s, ctx=%u, prefix-cache=ON)\n",
-            bind_addr, port, nano_model_name(e), nano_max_ctx(e));
+    pthread_mutex_init(&srv.active_mu, NULL);
+    pthread_cond_init(&srv.active_cv, NULL);
+    fprintf(stderr, "[jaikooo-nano] Serving OpenAI API on http://%s:%d (model=%s, ctx=%u, prefix-cache=ON, auth=%s)\n",
+            bind_addr, port, nano_model_name(e), nano_max_ctx(e), srv.auth.enabled ? "bearer" : "off");
 
     while (!g_nano_stop) {
         int fd = accept(srv_fd, NULL, NULL);
@@ -1255,26 +1411,44 @@ int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const 
         if (!job) { close(fd); continue; }
         job->srv = &srv;
         job->fd  = fd;
+        pthread_mutex_lock(&srv.active_mu);
+        srv.active_conns++;
+        pthread_mutex_unlock(&srv.active_mu);
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&th, &attr, handle_conn, job) != 0) {
+            nano_conn_done(&srv);
             free(job);
             close(fd);
         }
         pthread_attr_destroy(&attr);
     }
 
+    g_nano_cancel = 1;
     g_nano_srv_fd = -1;
     close(srv_fd);
+    // Drain ALL detached handlers before freeing srv resources or returning to nano_close()
+    pthread_mutex_lock(&srv.active_mu);
+    while (srv.active_conns > 0) {
+        pthread_cond_wait(&srv.active_cv, &srv.active_mu);
+    }
+    pthread_mutex_unlock(&srv.active_mu);
     pthread_mutex_lock(&srv.eng_mu);
     tc_cache_clear(&srv);
     pthread_mutex_unlock(&srv.eng_mu);
+    pthread_cond_destroy(&srv.active_cv);
+    pthread_mutex_destroy(&srv.active_mu);
     pthread_mutex_destroy(&srv.eng_mu);
+    jko_auth_clear(&srv.auth);
     return 0;
 }
 
+int nano_serve_http_ex(nano_engine_t *e, const char *bind_addr, int port, const char *telemetry_jsonl) {
+    return nano_serve_http_auth(e, bind_addr, port, telemetry_jsonl, NULL);
+}
+
 int nano_serve_http(nano_engine_t *e, const char *bind_addr, int port) {
-    return nano_serve_http_ex(e, bind_addr, port, NULL);
+    return nano_serve_http_auth(e, bind_addr, port, NULL, NULL);
 }

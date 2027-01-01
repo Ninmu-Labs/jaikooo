@@ -189,24 +189,31 @@ static inline int16_t js_parse_node(jko_js_schema_t *sc, const char *p, const ch
                 char tv[24];
                 q = js_parse_str(q, lim, tv, sizeof(tv));
                 if (!q) return -1;
-                nd->type_mask |= js_type_bit(tv);
+                uint8_t tb = js_type_bit(tv);
+                if (tb == 0) return -1;
+                nd->type_mask |= tb;
             } else if (*q == '[') {
                 const char *ae = js_skip_val(q, lim, depth + 1);
                 if (!ae) return -1;
                 const char *ap = q + 1;
+                int n_types = 0;
                 while (ap < ae - 1) {
                     ap = js_skip_ws(ap, ae - 1);
-                    if (ap < ae - 1 && *ap == '"') {
-                        char tv[24];
-                        ap = js_parse_str(ap, ae - 1, tv, sizeof(tv));
-                        if (!ap) return -1;
-                        nd->type_mask |= js_type_bit(tv);
-                    } else if (ap < ae - 1) ap++;
+                    if (ap >= ae - 1) break;
+                    if (*ap == ',') { ap++; continue; }
+                    if (*ap != '"') return -1;
+                    char tv[24];
+                    ap = js_parse_str(ap, ae - 1, tv, sizeof(tv));
+                    if (!ap) return -1;
+                    uint8_t tb = js_type_bit(tv);
+                    if (tb == 0) return -1;
+                    nd->type_mask |= tb;
+                    n_types++;
                 }
+                if (n_types == 0) return -1;
                 q = ae;
             } else {
-                q = js_skip_val(q, lim, depth + 1);
-                if (!q) return -1;
+                return -1;
             }
         } else if (strcmp(key, "additionalProperties") == 0) {
             if (q + 5 <= lim && memcmp(q, "false", 5) == 0) nd->additional_ok = false;
@@ -292,8 +299,9 @@ static inline int16_t js_parse_node(jko_js_schema_t *sc, const char *p, const ch
         else if (nd->items_node >= 0) nd->type_mask = JKO_JST_ARR;
         else if (nd->n_enum > 0) nd->type_mask = JKO_JST_STR;
         else nd->type_mask = JKO_JST_ANY;
+    } else if (nd->type_mask == 0) {
+        return -1;
     }
-    if (nd->type_mask == 0) nd->type_mask = JKO_JST_ANY;
     // Match required names to property indices
     for (uint16_t r = 0; r < n_req; r++) {
         for (uint16_t i = 0; i < nd->n_props; i++) {

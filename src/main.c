@@ -59,7 +59,7 @@ static int exec_hub(int argc, char **argv, const char *sub) {
 }
 
 #define SERVE_USAGE "%s serve [-m MODEL] [--draft MODEL] [--mmproj FILE] [--ctx N] [--kv-q8|--kv-q4] " \
-                   "[--sessions 1..8] [--port N] [--bind IP] [--telemetry-log FILE]\n"
+                   "[--sessions 1..8] [--port N] [--bind IP] [--telemetry-log FILE] [--auth-token-file FILE]\n"
 
 static void print_usage(const char *a) {
     printf(
@@ -191,14 +191,15 @@ int main(int argc, char **argv) {
                 return 0;
             }
         }
-        const char *model_path = default_qwen4_model();
-        const char *draft_path = NULL;
-        const char *bind_addr   = "127.0.0.1";
-        const char *tlog_path   = NULL;
-        const char *mmproj_path = NULL;
-        int         port        = 11434;
-        uint32_t    ctx_len     = 0;
-        uint32_t    sessions    = 4;
+        const char *model_path      = default_qwen4_model();
+        const char *draft_path      = NULL;
+        const char *bind_addr       = "127.0.0.1";
+        const char *tlog_path       = NULL;
+        const char *mmproj_path     = NULL;
+        const char *auth_token_file = NULL;
+        int         port            = 11434;
+        uint32_t    ctx_len         = 0;
+        uint32_t    sessions        = 4;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model_path = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft_path = argv[++i];
@@ -210,8 +211,16 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--kv-q4") == 0) setenv("JKO_KV_Q4", "1", 1);
             else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) sessions = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--telemetry-log") == 0 && i + 1 < argc) tlog_path = argv[++i];
+            else if (strcmp(argv[i], "--auth-token-file") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "[jaikooo] --auth-token-file requires a path argument\n");
+                    return 1;
+                }
+                auth_token_file = argv[++i];
+            }
             else if (argv[i][0] != '-') model_path = argv[i];
         }
+        if (auth_token_file && jko_serve_http_validate_auth_file(auth_token_file) != 0) return 1;
         jko_assets_t a;
         if (jko_assets_unpack(&a) != 0) return 1;
         jko_engine_t *eng = jko_engine_open_ex(
@@ -224,7 +233,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[jaikooo] Failed to load --mmproj: %s\n", mmproj_path);
             jko_engine_close(eng); jko_assets_free(&a); return 1;
         }
-        int rc = jko_serve_http(eng, bind_addr, port, a.web_html, a.web_html_sz, tlog_path);
+        int rc = jko_serve_http_ex(eng, bind_addr, port, a.web_html, a.web_html_sz, tlog_path, auth_token_file);
         jko_engine_close(eng);
         jko_assets_free(&a);
         return rc;

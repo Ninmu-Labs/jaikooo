@@ -3,6 +3,7 @@
 
 #include "nano_engine.h"
 #include "../jaikooo.h"
+#include "../server/jko_auth.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -21,7 +22,7 @@ static void print_usage(const char *argv0) {
         "  %s run    -m <model.gguf> [--mtp <mtp.gguf>] [-p <prompt>] [-n <toks>] [--trunk q8|i4|i4-all] [--temp <t>] [--no-plu] [--no-mtp] [--chat] [--tp 2 ...]\n"
         "  %s bench  -m <model.gguf> [--mtp <mtp.gguf>] [--pp <len>] [--tg <len>] [--runs <r>] [--sessions <1..8>] [--workload prose|code|edit] [--trunk q8|i4|i4-all] [--tp 2 ...]\n"
         "  %s suite  -m <model.gguf> [--mtp <mtp.gguf>] [--trunk q8|i4|i4-all] [--long] [--profile] [--tp 2 --rank 0|1 --peer <ip:port> --tp-wire fp32|bf16|q8]\n"
-        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all] [--telemetry-jsonl <path>] [--tp 2 ...]\n"
+        "  %s serve  -m <model.gguf> [--mtp <mtp.gguf>] [--host <addr>] [--port <port>] [--ctx <n>] [--trunk q8|i4|i4-all] [--telemetry-jsonl <path>] [--auth-token-file <path>] [--tp 2 ...]\n"
         "  %s worker -m <model.gguf> [--ctx <n>] [--sessions <1..8>] [--trunk q8|i4|i4-all] --tp 2 --rank 1 --peer <rank0-ip:port> [--tp-wire fp32|bf16|q8]\n"
         "Default --trunk is q8 (100%% lossless stock GGUF, proven 90.0%%-93.0%% on 64K long-horizon coding; use --trunk i4-all for opt-in turbo).\n",
         argv0, argv0, argv0, argv0, argv0, argv0);
@@ -130,22 +131,48 @@ static int cmd_run(int argc, char **argv) {
     if (!e) return 1;
     if (tp_w == 2 && tp_r == 1) { int rc = nano_worker_loop(e); nano_close(e); return rc; }
 
-    char *fmt_buf = NULL;
-    const char *in_text = prompt;
-    if (chat) {
-        size_t fl = strlen(prompt) + 128;
-        fmt_buf = malloc(fl);
-        snprintf(fmt_buf, fl, "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]%s[/INST]", prompt);
-        in_text = fmt_buf;
-    }
-
     uint32_t *toks = malloc(max_ctx * sizeof(uint32_t));
-    int n = nano_encode(e, in_text, true, toks, (int)max_ctx);
-    free(fmt_buf);
+    if (!toks) { nano_close(e); return 1; }
+    int n = 0;
+    bool ok_tok = true;
+    if (chat) {
+        const struct { uint32_t ctrl; const char *lit; } segs[] = {
+            { 1,  NULL },
+            { 36, "{\"reasoning_effort\": \"low\"}" },
+            { 37, NULL },
+            { 3,  prompt },
+            { 4,  NULL },
+        };
+        for (size_t s = 0; s < sizeof(segs) / sizeof(segs[0]) && ok_tok; s++) {
+            if (n >= (int)max_ctx) { ok_tok = false; break; }
+            toks[n++] = segs[s].ctrl;
+            if (segs[s].lit && segs[s].lit[0]) {
+                int rem = (int)max_ctx - n;
+                int k = nano_encode_plain(e, segs[s].lit, toks + n, rem);
+                if (k <= 0 || k >= rem) { ok_tok = false; break; }
+                n += k;
+            }
+        }
+    } else {
+        n = nano_encode(e, prompt, true, toks, (int)max_ctx);
+        ok_tok = (n > 0 && n < (int)max_ctx);
+    }
+    if (!ok_tok) {
+        fprintf(stderr, "[jaikooo-nano] Prompt exceeds context window (%u tokens)\n", max_ctx);
+        free(toks);
+        nano_close(e);
+        return 1;
+    }
 
     nano_sample_t sp = { .temperature = temp, .top_p = 0.95f, .top_k = 40, .repeat_penalty = 1.0f, .seed = 42 };
     nano_stats_t st = {0};
-    nano_generate(e, toks, (uint32_t)n, max_toks, &sp, stream_stdout_cb, NULL, &st);
+    int grc = nano_generate(e, toks, (uint32_t)n, max_toks, &sp, stream_stdout_cb, NULL, &st);
+    if (grc < 0) {
+        fprintf(stderr, "\n[jaikooo-nano] Generation failed\n");
+        free(toks);
+        nano_close(e);
+        return 1;
+    }
     printf("\n\n[jaikooo-nano] pp=%d tok (%.1f tok/s, %.1f ms) | tg=%d tok (%.2f tok/s, AL=%.2f) | %.1f W (%.2f tok/J) | %.2f GiB GTT\n",
            st.prompt_tokens, st.prefill_tps, st.prefill_ms,
            st.generated_tokens, st.decode_tps, st.spec_accept_len,
@@ -434,7 +461,7 @@ static int cmd_suite(int argc, char **argv) {
 // HTTP Server lives in src/nano/nano_server.c (full Mistral 5 Nano template, raw tok_id streaming tool calls, prefix checkpoint cache!)
 
 static int cmd_serve(int argc, char **argv) {
-    const char *model = NULL, *mtp = NULL, *host = "127.0.0.1", *telem = NULL, *tp_peer = NULL;
+    const char *model = NULL, *mtp = NULL, *host = "127.0.0.1", *telem = NULL, *tp_peer = NULL, *auth_file = NULL;
     int port = 8080, trunk_mode = NANO_TRUNK_Q8;
     uint32_t max_ctx = 32768, tp_w = 1, tp_r = 0, tp_wm = 0, max_sess = 1;
     for (int i = 2; i < argc; i++) {
@@ -442,14 +469,24 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) model = argv[++i];
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp = argv[++i];
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
+        else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) max_sess = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--trunk") == 0 && i + 1 < argc) trunk_mode = parse_trunk_mode(argv[++i]);
         else if ((strcmp(argv[i], "--telemetry-jsonl") == 0 || strcmp(argv[i], "--telemetry-log") == 0) && i + 1 < argc) telem = argv[++i];
+        else if (strcmp(argv[i], "--auth-token-file") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "--auth-token-file requires a path argument\n"); return 1; }
+            auth_file = argv[++i];
+        }
         else parse_tp_arg(argc, argv, &i, &tp_w, &tp_r, &tp_wm, &tp_peer);
     }
     if (!model) { fprintf(stderr, "Missing -m <model.gguf>\n"); return 1; }
+    if (auth_file) {
+        jko_auth_t precheck;
+        if (jko_auth_load_file(&precheck, auth_file) != 0) return 1;
+        jko_auth_clear(&precheck);
+    }
     nano_config_t cfg = {
         .max_ctx = max_ctx, .max_batch = 1024, .max_sessions = max_sess,
         .trunk_mode = trunk_mode, .use_f16_router = true,
@@ -459,7 +496,7 @@ static int cmd_serve(int argc, char **argv) {
     };
     nano_engine_t *e = nano_open(model, mtp, &cfg);
     if (!e) return 1;
-    int rc = (tp_w == 2 && tp_r == 1) ? nano_worker_loop(e) : nano_serve_http_ex(e, host, port, telem);
+    int rc = (tp_w == 2 && tp_r == 1) ? nano_worker_loop(e) : nano_serve_http_auth(e, host, port, telem, auth_file);
     nano_close(e);
     return rc;
 }

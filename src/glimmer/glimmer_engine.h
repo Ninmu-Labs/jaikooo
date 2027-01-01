@@ -103,6 +103,7 @@ void              glimmer_reset_all_sessions(glimmer_engine_t *e);
 void              glimmer_set_spec(glimmer_engine_t *e, bool enable_dflash, bool enable_plu);
 
 int  glimmer_encode(const glimmer_engine_t *e, const char *text, bool add_bos, uint32_t *out_ids, int max_ids);
+int  glimmer_encode_plain(const glimmer_engine_t *e, const char *text, uint32_t *out_ids, int max_ids);
 int  glimmer_decode(const glimmer_engine_t *e, uint32_t tok_id, char *out_buf, size_t buf_sz);
 
 int  glimmer_verify_oracle(glimmer_engine_t *e, const uint32_t *tokens, uint32_t B);
@@ -119,6 +120,9 @@ int  glimmer_bench_sessions(glimmer_engine_t *e, uint32_t S, uint32_t prompt_len
 int  glimmer_worker_loop(glimmer_engine_t *e);
 int  glimmer_run_server(glimmer_engine_t *e, const char *host, int port,
                         const char *model_name, const char *telemetry_jsonl);
+int  glimmer_run_server_ex(glimmer_engine_t *e, const char *host, int port,
+                           const char *model_name, const char *telemetry_jsonl,
+                           const char *auth_token_file);
 
 double glimmer_read_gpu_gib(const glimmer_engine_t *e);
 double glimmer_read_rss_mib(void);
