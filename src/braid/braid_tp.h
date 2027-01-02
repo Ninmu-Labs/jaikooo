@@ -47,6 +47,7 @@ enum {
 braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_peer, uint32_t wire_mode);
 void         braid_tp_close(braid_tp_t *tp);
 uint32_t     braid_tp_wire_mode(const braid_tp_t *tp);
+bool         braid_tp_is_striped(const braid_tp_t *tp);
 
 // Full-duplex AllReduce sum over `n` floats (FP32, BF16, or blockwise Q8_128).
 int braid_tp_allreduce_sum(braid_tp_t *tp, float *buf, size_t n);
@@ -75,6 +76,7 @@ int braid_tp_exchange_bytes(braid_tp_t *tp, const void *tx, void *rx, size_t len
 // Rank 0 -> Rank 1 command control channel (+ variable-length payload for B > 32 prefill)
 int braid_tp_send_cmd(braid_tp_t *tp, const braid_tp_msg_t *msg);
 int braid_tp_recv_cmd(braid_tp_t *tp, braid_tp_msg_t *msg);
+int braid_tp_recv_cmd_wait(braid_tp_t *tp, braid_tp_msg_t *msg, int timeout_ms);
 int braid_tp_send_bytes(braid_tp_t *tp, const void *buf, size_t len);
 int braid_tp_recv_bytes(braid_tp_t *tp, void *buf, size_t len);
 

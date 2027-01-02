@@ -14,29 +14,33 @@ typedef struct {
     size_t         pos;
 } reader_t;
 
+__attribute__((noinline))
 static bool r_skip(reader_t *r, size_t n) {
-    if (r->pos + n > r->size) return false;
+    if (n > r->size - r->pos) return false;
     r->pos += n;
     return true;
 }
 
+__attribute__((noinline))
 static bool r_u32(reader_t *r, uint32_t *out) {
-    if (r->pos + 4 > r->size) return false;
+    if (4 > r->size - r->pos) return false;
     memcpy(out, r->base + r->pos, 4);
     r->pos += 4;
     return true;
 }
 
+__attribute__((noinline))
 static bool r_u64(reader_t *r, uint64_t *out) {
-    if (r->pos + 8 > r->size) return false;
+    if (8 > r->size - r->pos) return false;
     memcpy(out, r->base + r->pos, 8);
     r->pos += 8;
     return true;
 }
 
+__attribute__((noinline))
 static bool r_str_view(reader_t *r, const char **ptr, size_t *len) {
     uint64_t n = 0;
-    if (!r_u64(r, &n) || r->pos + n > r->size) return false;
+    if (!r_u64(r, &n) || n > r->size - r->pos) return false;
     *ptr = (const char *)(r->base + r->pos);
     *len = (size_t)n;
     r->pos += (size_t)n;
@@ -44,13 +48,14 @@ static bool r_str_view(reader_t *r, const char **ptr, size_t *len) {
 }
 
 static size_t gguf_scalar_size(uint32_t t) {
-    switch (t) {
-        case 0: case 1: case 7: return 1;
-        case 2: case 3:         return 2;
-        case 4: case 5: case 6: return 4;
-        case 10: case 11: case 12: return 8;
-        default: return 0;
-    }
+    static const uint8_t tbl[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+    return t < 13 ? tbl[t] : 0;
+}
+
+__attribute__((noinline))
+static bool r_skip_mul(reader_t *r, uint64_t cnt, size_t sz) {
+    uint64_t tot = 0;
+    return !__builtin_mul_overflow(cnt, (uint64_t)sz, &tot) && r_skip(r, (size_t)tot);
 }
 
 static bool skip_val(reader_t *r, uint32_t t) {
@@ -62,7 +67,8 @@ static bool skip_val(reader_t *r, uint32_t t) {
         uint32_t et = 0; uint64_t cnt = 0;
         if (!r_u32(r, &et) || !r_u64(r, &cnt)) return false;
         size_t sz = gguf_scalar_size(et);
-        if (sz > 0) return r_skip(r, (size_t)cnt * sz);
+        if (sz > 0) return r_skip_mul(r, cnt, sz);
+        if (et != 8 && et != 9) return false;
         for (uint64_t i = 0; i < cnt; i++) {
             if (!skip_val(r, et)) return false;
         }
@@ -81,64 +87,68 @@ static bool read_u32_any(reader_t *r, uint32_t t, uint32_t *out) {
         return true;
     }
     if (t == 9) {
-        // Array of integers (e.g. inkling2_loop.attention.head_count = [24, 24, ...]): read element 0
         uint32_t et = 0; uint64_t cnt = 0;
         if (!r_u32(r, &et) || !r_u64(r, &cnt)) return false;
         size_t sz = gguf_scalar_size(et);
-        if (cnt > 0 && (et == 4 || et == 5)) {
-            if (!r_u32(r, out)) return false;
-            return r_skip(r, (size_t)(cnt - 1) * 4);
+        if (cnt > 0 && (et == 4 || et == 5 || et == 10 || et == 11)) {
+            if (et == 4 || et == 5) { if (!r_u32(r, out)) return false; }
+            else { uint64_t v = 0; if (!r_u64(r, &v)) return false; *out = (uint32_t)v; }
+            return r_skip_mul(r, cnt - 1, sz);
         }
-        if (cnt > 0 && (et == 10 || et == 11)) {
-            uint64_t v = 0;
-            if (!r_u64(r, &v)) return false;
-            *out = (uint32_t)v;
-            return r_skip(r, (size_t)(cnt - 1) * 8);
-        }
-        if (sz > 0) return r_skip(r, (size_t)cnt * sz);
+        if (sz > 0) return r_skip_mul(r, cnt, sz);
+        if (et != 8 && et != 9) return false;
         for (uint64_t i = 0; i < cnt; i++) if (!skip_val(r, et)) return false;
         return true;
     }
     return skip_val(r, t);
 }
 
-static const char *ggml_type_name(uint32_t t) {
-    switch (t) {
-        case 0:  return "F32";
-        case 1:  return "F16";
-        case 2:  return "Q4_0";
-        case 8:  return "Q8_0";
-        case 10: return "Q2_K";
-        case 11: return "Q3_K";
-        case 12: return "Q4_K";
-        case 13: return "Q5_K";
-        case 14: return "Q6_K";
-        case 20: return "IQ4_NL";
-        case 23: return "IQ4_XS";
-        case 30: return "BF16";
-        case 39: return "MXFP4";
-        case 40: return "NVFP4";
-        case 64: return "I4R128";
-        default: return "OTHER";
+static bool read_u64_arr(reader_t *r, uint32_t t, uint64_t *dst, uint32_t max_n, uint32_t *out_cnt) {
+    if (t != 9) return skip_val(r, t);
+    uint32_t et = 0; uint64_t cnt = 0;
+    if (!r_u32(r, &et) || !r_u64(r, &cnt)) return false;
+    size_t sz = gguf_scalar_size(et);
+    if (et != 4 && et != 5 && et != 10 && et != 11) {
+        return sz > 0 && r_skip_mul(r, cnt, sz);
     }
+    if (out_cnt) *out_cnt = (uint32_t)(cnt < max_n ? cnt : max_n);
+    for (uint64_t j = 0; j < cnt; j++) {
+        uint64_t v = 0;
+        if (et == 10 || et == 11) { if (!r_u64(r, &v)) return false; }
+        else { uint32_t v32 = 0; if (!r_u32(r, &v32)) return false; v = v32; }
+        if (j < max_n) dst[j] = v;
+    }
+    return true;
 }
 
-static uint64_t ggml_tensor_bytes(uint32_t type, uint64_t nelem) {
-    switch (type) {
-        case 0:  return nelem * 4;
-        case 1:  return nelem * 2;
-        case 30: return nelem * 2;
-        case 2:  return (nelem / 32) * 18;
-        case 8:  return (nelem / 32) * 34;
-        case 12: return (nelem / 256) * 144;
-        case 13: return (nelem / 256) * 176;
-        case 14: return (nelem / 256) * 210;
-        case 20: return (nelem / 32) * 18;
-        case 39: return (nelem / 32) * 17; // MXFP4: 1 E8M0 scale + 16B packed FP4 E2M1 nibbles = 17B / 32
-        case 40: return (nelem / 64) * 36; // NVFP4: 4 UE4M3 scales + 32B packed E2M1 nibbles = 36B / 64
-        case 64: return (nelem / 128) * 66; // 4.125 bits/weight (128x4b + fp16 scale = 66B)
-        default: return nelem;
+static const char *ggml_type_name(uint32_t t) {
+    static const uint8_t ids[] = {0,1,2,8,10,11,12,13,14,16,17,20,23,29,30,39,40,64};
+    static const char nms[] =
+        "F32\0F16\0Q4_0\0Q8_0\0Q2_K\0Q3_K\0Q4_K\0Q5_K\0Q6_K\0"
+        "IQ2_XXS\0IQ2_XS\0IQ4_NL\0IQ4_XS\0IQ1_M\0BF16\0MXFP4\0NVFP4\0I4R128";
+    const char *p = nms;
+    for (size_t i = 0; i < sizeof(ids); i++) {
+        if (ids[i] == t) return p;
+        p += strlen(p) + 1;
     }
+    return "OTHER";
+}
+
+static bool ggml_tensor_bytes_checked(uint32_t type, uint64_t nelem, uint64_t *out_bytes) {
+    static const struct { uint8_t t, sh, bsz; } tbl[] = {
+        {0,0,4}, {1,0,2}, {2,5,18}, {8,5,34}, {10,8,84}, {11,8,110},
+        {12,8,144}, {13,8,176}, {14,8,210}, {16,8,66}, {17,8,74},
+        {20,5,18}, {23,8,136}, {29,8,56}, {30,0,2}, {39,5,17}, {40,6,36}, {64,7,66}
+    };
+    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+        if (tbl[i].t == type) {
+            uint64_t m = (1ULL << tbl[i].sh) - 1ULL;
+            if ((nelem & m) != 0) return false;
+            return !__builtin_mul_overflow(nelem >> tbl[i].sh, (uint64_t)tbl[i].bsz, out_bytes);
+        }
+    }
+    *out_bytes = nelem;
+    return true;
 }
 
 static bool key_eq(const char *k, size_t klen, const char *lit) {
@@ -148,6 +158,14 @@ static bool key_eq(const char *k, size_t klen, const char *lit) {
 static bool key_ends(const char *k, size_t klen, const char *suffix) {
     size_t slen = strlen(suffix);
     return klen >= slen && memcmp(k + (klen - slen), suffix, slen) == 0;
+}
+
+static bool read_str_copy(reader_t *r, char *dst, size_t cap) {
+    const char *v = NULL; size_t vl = 0;
+    if (!r_str_view(r, &v, &vl)) return false;
+    size_t cp = vl < cap - 1 ? vl : cap - 1;
+    memcpy(dst, v, cp);
+    return true;
 }
 
 int jko_gguf_open(const char *path, jko_gguf_t *g) {
@@ -181,140 +199,105 @@ int jko_gguf_open(const char *path, jko_gguf_t *g) {
     reader_t r = {(const uint8_t *)base, (size_t)st.st_size, 0};
     if (r.size < 24 || memcmp(r.base, "GGUF", 4) != 0) {
         fprintf(stderr, "[jaikooo/gguf] Not a GGUF file: %s\n", path);
-        jko_gguf_close(g);
-        return -1;
+        goto fail;
     }
     r.pos = 4;
-    if (!r_u32(&r, &g->version) || !r_u64(&r, &g->n_tensors) || !r_u64(&r, &g->n_kv)) {
-        jko_gguf_close(g);
-        return -1;
-    }
+    if (!r_u32(&r, &g->version) || !r_u64(&r, &g->n_tensors) || !r_u64(&r, &g->n_kv))
+        goto fail;
 
     uint32_t alignment = 32;
     for (uint64_t i = 0; i < g->n_kv; i++) {
         const char *k = NULL; size_t klen = 0; uint32_t vt = 0;
-        if (!r_str_view(&r, &k, &klen) || !r_u32(&r, &vt)) {
-            jko_gguf_close(g);
-            return -1;
-        }
+        if (!r_str_view(&r, &k, &klen) || !r_u32(&r, &vt))
+            goto fail;
+        bool ok = true;
         if (key_eq(k, klen, "general.architecture") && vt == 8) {
-            const char *v = NULL; size_t vl = 0;
-            if (r_str_view(&r, &v, &vl)) {
-                size_t cp = vl < sizeof(g->arch) - 1 ? vl : sizeof(g->arch) - 1;
-                memcpy(g->arch, v, cp);
-            }
+            ok = read_str_copy(&r, g->arch, sizeof(g->arch));
         } else if (key_eq(k, klen, "general.name") && vt == 8) {
-            const char *v = NULL; size_t vl = 0;
-            if (r_str_view(&r, &v, &vl)) {
-                size_t cp = vl < sizeof(g->name) - 1 ? vl : sizeof(g->name) - 1;
-                memcpy(g->name, v, cp);
-            }
+            ok = read_str_copy(&r, g->name, sizeof(g->name));
         } else if (key_eq(k, klen, "general.alignment")) {
-            read_u32_any(&r, vt, &alignment);
-        } else if (key_ends(k, klen, ".block_count")) {
-            read_u32_any(&r, vt, &g->block_count);
-        } else if (key_ends(k, klen, ".embedding_length")) {
-            read_u32_any(&r, vt, &g->embedding_length);
-        } else if (key_ends(k, klen, ".context_length")) {
-            read_u32_any(&r, vt, &g->context_length);
-        } else if (key_ends(k, klen, ".attention.head_count")) {
-            read_u32_any(&r, vt, &g->head_count);
-        } else if (key_ends(k, klen, ".attention.head_count_kv")) {
-            read_u32_any(&r, vt, &g->head_count_kv);
-        } else if (key_ends(k, klen, ".expert_count")) {
-            read_u32_any(&r, vt, &g->expert_count);
-        } else if (key_ends(k, klen, ".expert_used_count")) {
-            read_u32_any(&r, vt, &g->expert_used_count);
-        } else if (key_ends(k, klen, ".expert_feed_forward_length")) {
-            read_u32_any(&r, vt, &g->expert_ffn_length);
-        } else if (key_ends(k, klen, ".loop.start")) {
-            read_u32_any(&r, vt, &g->loop_start);
-        } else if (key_ends(k, klen, ".loop.end")) {
-            read_u32_any(&r, vt, &g->loop_end);
-        } else if (key_ends(k, klen, ".loop.count")) {
-            read_u32_any(&r, vt, &g->loop_count);
-        } else if (key_ends(k, klen, ".loop.gate_rank")) {
-            read_u32_any(&r, vt, &g->loop_gate_rank);
-        } else if (key_ends(k, klen, ".vocab_size_unpadded")) {
-            read_u32_any(&r, vt, &g->vocab_unpadded);
-        } else if (key_ends(k, klen, ".attention.sliding_window")) {
-            read_u32_any(&r, vt, &g->sliding_window);
-        } else if (key_ends(k, klen, ".ple.ngram_size")) {
-            read_u32_any(&r, vt, &g->ple_ngram_size);
-        } else if (key_ends(k, klen, ".ple.heads_per_ngram")) {
-            read_u32_any(&r, vt, &g->ple_heads_per_ngram);
-        } else if (key_ends(k, klen, ".embedding_length_per_layer_input")) {
-            read_u32_any(&r, vt, &g->ple_embd_len);
-        } else if (key_ends(k, klen, ".ple.layer_multipliers") && vt == 9) {
-            uint32_t et = 0; uint64_t cnt = 0;
-            r_u32(&r, &et); r_u64(&r, &cnt);
-            for (uint64_t j = 0; j < cnt; j++) {
-                uint64_t v = 0;
-                if (et == 10 || et == 11) r_u64(&r, &v);
-                else { uint32_t v32 = 0; r_u32(&r, &v32); v = v32; }
-                if (j < 8) g->ple_multipliers[j] = v;
-            }
-        } else if (key_ends(k, klen, ".ple.head_offsets") && vt == 9) {
-            uint32_t et = 0; uint64_t cnt = 0;
-            r_u32(&r, &et); r_u64(&r, &cnt);
-            g->ple_head_count = (uint32_t)(cnt < 32 ? cnt : 32);
-            for (uint64_t j = 0; j < cnt; j++) {
-                uint64_t v = 0;
-                if (et == 10 || et == 11) r_u64(&r, &v);
-                else { uint32_t v32 = 0; r_u32(&r, &v32); v = v32; }
-                if (j < 32) g->ple_head_offsets[j] = v;
-            }
-        } else if (key_ends(k, klen, ".ple.head_vocab_sizes") && vt == 9) {
-            uint32_t et = 0; uint64_t cnt = 0;
-            r_u32(&r, &et); r_u64(&r, &cnt);
-            for (uint64_t j = 0; j < cnt; j++) {
-                uint64_t v = 0;
-                if (et == 10 || et == 11) r_u64(&r, &v);
-                else { uint32_t v32 = 0; r_u32(&r, &v32); v = v32; }
-                if (j < 32) g->ple_head_vocab_sizes[j] = v;
-            }
+            ok = read_u32_any(&r, vt, &alignment);
+        } else if (key_ends(k, klen, ".ple.layer_multipliers")) {
+            ok = read_u64_arr(&r, vt, g->ple_multipliers, 8, NULL);
+        } else if (key_ends(k, klen, ".ple.head_offsets")) {
+            ok = read_u64_arr(&r, vt, g->ple_head_offsets, 32, &g->ple_head_count);
+        } else if (key_ends(k, klen, ".ple.head_vocab_sizes")) {
+            ok = read_u64_arr(&r, vt, g->ple_head_vocab_sizes, 32, NULL);
         } else {
-            if (!skip_val(&r, vt)) {
-                jko_gguf_close(g);
-                return -1;
+            static const char u32_sufs[] =
+                ".block_count\0.embedding_length\0.context_length\0"
+                ".attention.head_count\0.attention.head_count_kv\0"
+                ".expert_count\0.expert_used_count\0.expert_feed_forward_length\0"
+                ".loop.start\0.loop.end\0.loop.count\0.loop.gate_rank\0"
+                ".vocab_size_unpadded\0.attention.sliding_window\0"
+                ".ple.ngram_size\0.ple.heads_per_ngram\0.embedding_length_per_layer_input\0";
+            static const uint16_t u32_offs[] = {
+                offsetof(jko_gguf_t, block_count), offsetof(jko_gguf_t, embedding_length),
+                offsetof(jko_gguf_t, context_length), offsetof(jko_gguf_t, head_count),
+                offsetof(jko_gguf_t, head_count_kv), offsetof(jko_gguf_t, expert_count),
+                offsetof(jko_gguf_t, expert_used_count), offsetof(jko_gguf_t, expert_ffn_length),
+                offsetof(jko_gguf_t, loop_start), offsetof(jko_gguf_t, loop_end),
+                offsetof(jko_gguf_t, loop_count), offsetof(jko_gguf_t, loop_gate_rank),
+                offsetof(jko_gguf_t, vocab_unpadded), offsetof(jko_gguf_t, sliding_window),
+                offsetof(jko_gguf_t, ple_ngram_size), offsetof(jko_gguf_t, ple_heads_per_ngram),
+                offsetof(jko_gguf_t, ple_embd_len),
+            };
+            bool matched = false;
+            const char *sp = u32_sufs;
+            for (size_t j = 0; j < sizeof(u32_offs) / sizeof(u32_offs[0]); j++) {
+                if (key_ends(k, klen, sp)) {
+                    ok = read_u32_any(&r, vt, (uint32_t *)((uint8_t *)g + u32_offs[j]));
+                    matched = true;
+                    break;
+                }
+                sp += strlen(sp) + 1;
             }
+            if (!matched) ok = skip_val(&r, vt);
         }
+        if (!ok) goto fail;
     }
 
     g->tensors = calloc(g->n_tensors, sizeof(jko_gguf_tensor_t));
-    if (!g->tensors) {
-        jko_gguf_close(g);
-        return -1;
-    }
+    if (!g->tensors) goto fail;
 
     // Allocate a contiguous copy of null-terminated tensor names
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         const char *np = NULL; size_t nl = 0;
-        if (!r_str_view(&r, &np, &nl)) { jko_gguf_close(g); return -1; }
+        if (!r_str_view(&r, &np, &nl)) goto fail;
         char *ncopy = malloc(nl + 1);
+        if (!ncopy) goto fail;
         memcpy(ncopy, np, nl);
         ncopy[nl] = '\0';
         g->tensors[i].name = ncopy;
 
-        if (!r_u32(&r, &g->tensors[i].n_dims)) { jko_gguf_close(g); return -1; }
+        if (!r_u32(&r, &g->tensors[i].n_dims) || g->tensors[i].n_dims == 0 || g->tensors[i].n_dims > 4)
+            goto fail;
         uint64_t nelem = 1;
         for (uint32_t d = 0; d < g->tensors[i].n_dims; d++) {
             uint64_t dv = 1;
-            if (!r_u64(&r, &dv)) { jko_gguf_close(g); return -1; }
-            if (d < 4) g->tensors[i].dims[d] = dv;
-            nelem *= dv;
+            if (!r_u64(&r, &dv) || dv == 0 || __builtin_mul_overflow(nelem, dv, &nelem)) goto fail;
+            g->tensors[i].dims[d] = dv;
         }
-        if (!r_u32(&r, &g->tensors[i].type) || !r_u64(&r, &g->tensors[i].offset)) {
-            jko_gguf_close(g);
-            return -1;
-        }
-        g->tensors[i].nbytes = ggml_tensor_bytes(g->tensors[i].type, nelem);
+        if (!r_u32(&r, &g->tensors[i].type) || !r_u64(&r, &g->tensors[i].offset)) goto fail;
+        uint64_t nb = 0;
+        if (!ggml_tensor_bytes_checked(g->tensors[i].type, nelem, &nb)) goto fail;
+        g->tensors[i].nbytes = nb;
     }
 
     size_t align = alignment ? alignment : 32;
+    if (align > (1ULL << 20) || (align & (align - 1)) != 0) goto fail;
     g->data_offset  = (r.pos + align - 1) & ~(align - 1);
+    if (g->data_offset > g->file_size) goto fail;
+    size_t payload_sz = g->file_size - g->data_offset;
+    for (uint64_t i = 0; i < g->n_tensors; i++) {
+        if (g->tensors[i].offset > payload_sz || g->tensors[i].nbytes > payload_sz - g->tensors[i].offset)
+            goto fail;
+    }
     g->load_time_ns = jko_now_ns() - t0;
     return 0;
+fail:
+    jko_gguf_close(g);
+    return -1;
 }
 
 void jko_gguf_close(jko_gguf_t *g) {
@@ -337,20 +320,19 @@ const jko_gguf_tensor_t *jko_gguf_find_tensor(const jko_gguf_t *g, const char *n
 }
 
 void jko_gguf_print_report(const jko_gguf_t *g, const char *path) {
-    printf("========================================================================\n");
-    printf("  jaikooo Zero-Copy GGUF Inspector\n");
-    printf("========================================================================\n");
-    printf("  File              : %s (%.2f GiB)\n", path, (double)g->file_size / (1024.0 * 1024.0 * 1024.0));
-    printf("  Zero-Copy Load    : %.3f ms (mmap + MADV_HUGEPAGE, 0 bytes copied!)\n", (double)g->load_time_ns / 1e6);
-    printf("  Model / Arch      : %s [%s]\n", g->name[0] ? g->name : "(unnamed)", g->arch);
-    printf("  Dimensions        : layers=%u, d_model=%u, ctx=%u, Q/KV=%u/%u\n",
+    static const char sep[] = "========================================\n";
+    printf("%sjaikooo GGUF Inspector\n%s"
+           "File  : %s (%.2f GiB)\nLoad  : %.3f ms\nModel : %s [%s]\n"
+           "Dims  : L=%u D=%u ctx=%u Q/KV=%u/%u\n",
+           sep, sep, path, (double)g->file_size / (1024.0 * 1024.0 * 1024.0),
+           (double)g->load_time_ns / 1e6, g->name[0] ? g->name : "(unnamed)", g->arch,
            g->block_count, g->embedding_length, g->context_length, g->head_count, g->head_count_kv);
     if (g->expert_count > 0) {
-        printf("  Sparse MoE        : %u routed experts (top-%u active), ffn=%u\n",
+        printf("MoE   : %u routed (top-%u), ffn=%u\n",
                g->expert_count, g->expert_used_count, g->expert_ffn_length);
     }
     if (g->ple_head_count > 0) {
-        printf("  PLE N-gram Table  : ngram=%u, heads/ngram=%u (total %u heads, d=%u)\n",
+        printf("PLE   : ngram=%u heads/ng=%u (%u heads, d=%u)\n",
                g->ple_ngram_size, g->ple_heads_per_ngram, g->ple_head_count, g->ple_embd_len);
     }
 
@@ -395,20 +377,20 @@ void jko_gguf_print_report(const jko_gguf_t *g, const char *path) {
     if (strcmp(g->arch, "qwen4exp") == 0) {
         uint64_t total_active = b_dense_gdn_qsa + b_hc + b_shexp + b_moe_active + b_lmhead + b_other;
         double gb_active = (double)total_active / 1e9;
-        printf("------------------------------------------------------------------------\n");
-        printf("  Strix Halo Single-Token Active Bandwidth Breakdown (M=1):\n");
-        printf("    GDN + QSA Dense  : %7.1f MB (%4.1f%%)\n", (double)b_dense_gdn_qsa / 1e6, 100.0 * b_dense_gdn_qsa / total_active);
-        printf("    MoE Active (8/256):%7.1f MB (%4.1f%%)  [total MoE on disk: %.2f GB]\n",
-               (double)b_moe_active / 1e6, 100.0 * b_moe_active / total_active, (double)b_moe_total / 1e9);
-        printf("    LM Head (248K)   : %7.1f MB (%4.1f%%)  [jaikooo SVD screen -> ~34 MB!]\n",
-               (double)b_lmhead / 1e6, 100.0 * b_lmhead / total_active);
-        printf("    Hyper-Connections: %7.1f MB (%4.1f%%)\n", (double)b_hc / 1e6, 100.0 * b_hc / total_active);
-        printf("    Shared Experts   : %7.1f MB (%4.1f%%)\n", (double)b_shexp / 1e6, 100.0 * b_shexp / total_active);
-        printf("    PLE 3-gram Table : %7.1f MB on disk  [Zen 5 CPU reads ONLY ~1.1 KB/tok!]\n", (double)b_ple_table / 1e6);
-        printf("    --------------------------------------------------------------------\n");
-        printf("    TOTAL ACTIVE/TOK : %.3f GB -> Ceiling @ 215 GB/s = %.1f tok/s (raw M=1)\n",
-               gb_active, 215.0 / gb_active);
-        printf("    + DFlash2 (AL=4.5) + Dense I4R128 + SVD LM Head -> Target: 165-265 tok/s\n");
+        printf("Active BW (M=1):\n"
+               "  Dense : %7.1f MB (%4.1f%%)\n"
+               "  MoE   : %7.1f MB (%4.1f%%) [disk %.2f GB]\n"
+               "  Head  : %7.1f MB (%4.1f%%)\n"
+               "  HC    : %7.1f MB (%4.1f%%)\n"
+               "  ShExp : %7.1f MB (%4.1f%%)\n"
+               "  PLE   : %7.1f MB disk\n"
+               "  TOTAL : %.3f GB -> %.1f tok/s @ 215 GB/s\n",
+               (double)b_dense_gdn_qsa / 1e6, 100.0 * b_dense_gdn_qsa / total_active,
+               (double)b_moe_active / 1e6, 100.0 * b_moe_active / total_active, (double)b_moe_total / 1e9,
+               (double)b_lmhead / 1e6, 100.0 * b_lmhead / total_active,
+               (double)b_hc / 1e6, 100.0 * b_hc / total_active,
+               (double)b_shexp / 1e6, 100.0 * b_shexp / total_active,
+               (double)b_ple_table / 1e6, gb_active, 215.0 / gb_active);
     }
-    printf("========================================================================\n");
+    fputs(sep, stdout);
 }

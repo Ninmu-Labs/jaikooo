@@ -63,6 +63,7 @@ struct braid_uring {
     struct io_uring_cqe *cqes;
 
     uint32_t inflight;
+    uint32_t expected_len[BRAID_URING_MAX_INFLIGHT];
     braid_io_stats_t stats;
 };
 
@@ -220,7 +221,9 @@ int braid_uring_submit_batch(braid_uring_t *u, const braid_io_req_t *reqs, uint3
             sqe->addr      = (uint64_t)(uintptr_t)req->dst_ptr;
             sqe->len       = req->byte_size;
             sqe->buf_index = fixed ? (uint16_t)req->buf_index : 0;
-            sqe->user_data = req->user_tag;
+            uint32_t eslot = idx & (BRAID_URING_MAX_INFLIGHT - 1U);
+            u->expected_len[eslot] = req->byte_size;
+            sqe->user_data = (uint64_t)eslot;
 
             u->sq_array[idx] = idx;
             u->stats.bytes_read += req->byte_size;
@@ -229,14 +232,23 @@ int braid_uring_submit_batch(braid_uring_t *u, const braid_io_req_t *reqs, uint3
         }
 
         atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, tail + chunk, memory_order_release);
-        int r = sys_io_uring_enter(u->ring_fd, chunk, 0, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            fprintf(stderr, "[jaikooo-braid/uring] submit enter failed: %s\n", strerror(errno));
-            return -1;
+        uint32_t to_submit = chunk;
+        while (to_submit > 0) {
+            int r = sys_io_uring_enter(u->ring_fd, to_submit, 0, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                fprintf(stderr, "[jaikooo-braid/uring] submit enter failed: %s\n", strerror(errno));
+                return -1;
+            }
+            if (r == 0) {
+                fprintf(stderr, "[jaikooo-braid/uring] submit enter returned 0 with %u pending\n", to_submit);
+                return -1;
+            }
+            u->inflight += (uint32_t)r;
+            u->stats.ops_submitted += (uint32_t)r;
+            if ((uint32_t)r >= to_submit) to_submit = 0;
+            else to_submit -= (uint32_t)r;
         }
-        u->inflight += (uint32_t)r;
-        u->stats.ops_submitted += (uint32_t)r;
         submitted_total += chunk;
     }
 
@@ -351,12 +363,15 @@ int braid_uring_poll(braid_uring_t *u) {
 
     while (head != tail) {
         struct io_uring_cqe *cqe = &u->cqes[head & mask];
-        if (cqe->res < 0) {
-            fprintf(stderr, "[jaikooo-braid/uring] CQE error res=%d (%s) tag=%llu\n",
-                    cqe->res, strerror(-cqe->res), (unsigned long long)cqe->user_data);
+        uint32_t eslot = (uint32_t)(cqe->user_data & (BRAID_URING_MAX_INFLIGHT - 1U));
+        uint32_t want  = u->expected_len[eslot];
+        if (cqe->res < 0 || (want > 0 && (uint32_t)cqe->res < want)) {
+            int err = (cqe->res < 0) ? cqe->res : -EIO;
+            fprintf(stderr, "[jaikooo-braid/uring] CQE error/short read res=%d want=%u slot=%u\n",
+                    cqe->res, want, eslot);
             atomic_store_explicit((_Atomic uint32_t *)u->cq_head, head + 1, memory_order_release);
             if (u->inflight > 0) u->inflight--;
-            return cqe->res;
+            return err;
         }
         head++;
         completed++;

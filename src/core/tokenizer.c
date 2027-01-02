@@ -73,6 +73,7 @@ static void init_gpt2_byte_tables(jko_tokenizer_t *t) {
 }
 
 static uint32_t tok_lookup(const jko_tokenizer_t *t, const char *s, size_t len) {
+    if (!t || !t->tok_ht || !t->tokens || t->n_vocab == 0) return UINT32_MAX;
     uint64_t h = fnv1a(s, len);
     uint32_t idx = (uint32_t)h & t->tok_ht_mask;
     while (t->tok_ht[idx].id != UINT32_MAX) {
@@ -102,8 +103,25 @@ static uint32_t next_pow2(uint32_t x) {
     return p;
 }
 
+__attribute__((noinline))
+static bool tr_bytes(const uint8_t *base, size_t size, size_t *pos, void *dst, size_t n) {
+    if (n > size - *pos) return false;
+    if (dst) memcpy(dst, base + *pos, n);
+    *pos += n;
+    return true;
+}
+
+__attribute__((noinline))
+static bool tr_str(const uint8_t *base, size_t size, size_t *pos, const char **sp, uint64_t *sl) {
+    if (!tr_bytes(base, size, pos, sl, 8) || *sl > size - *pos) return false;
+    *sp = (const char *)(base + *pos);
+    *pos += (size_t)*sl;
+    return true;
+}
+
 // Parse tokenizer arrays directly from mmap'd GGUF file (zero string copying!)
 jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
+    if (!g || !g->mmap_base || g->file_size < 24) return NULL;
     const uint8_t *base = (const uint8_t *)g->mmap_base;
     size_t size = g->file_size;
     size_t pos = 24; // after magic(4), ver(4), n_tensors(8), n_kv(8)
@@ -116,10 +134,9 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
     uint8_t *tok_types = NULL;
     uint64_t tok_types_cnt = 0;
 
-    for (uint64_t i = 0; i < g->n_kv; i++) {
-        uint64_t klen = 0; memcpy(&klen, base + pos, 8); pos += 8;
-        const char *k = (const char *)(base + pos); pos += (size_t)klen;
-        uint32_t vt = 0; memcpy(&vt, base + pos, 4); pos += 4;
+    for (uint64_t i = 0; i < g->n_kv && pos < size; i++) {
+        const char *k = NULL; uint64_t klen = 0; uint32_t vt = 0;
+        if (!tr_str(base, size, &pos, &k, &klen) || !tr_bytes(base, size, &pos, &vt, 4)) goto fail;
 
         bool is_tokens     = (klen == 21 && memcmp(k, "tokenizer.ggml.tokens", 21) == 0);
         bool is_merges     = (klen == 21 && memcmp(k, "tokenizer.ggml.merges", 21) == 0);
@@ -128,11 +145,10 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
         bool is_pre        = (klen == 18 && memcmp(k, "tokenizer.ggml.pre", 18) == 0);
 
         if (is_eos && (vt == 4 || vt == 5)) {
-            memcpy(&t->eos_id, base + pos, 4);
-            pos += 4;
+            if (!tr_bytes(base, size, &pos, &t->eos_id, 4)) goto fail;
         } else if (is_pre && vt == 8) {
-            uint64_t sl = 0; memcpy(&sl, base + pos, 8); pos += 8;
-            const char *sp = (const char *)(base + pos); pos += (size_t)sl;
+            const char *sp = NULL; uint64_t sl = 0;
+            if (!tr_str(base, size, &pos, &sp, &sl)) goto fail;
             if ((sl == 8 && memcmp(sp, "inkling2", 8) == 0) ||
                 (sl >= 5 && memcmp(sp, "o200k", 5) == 0) ||
                 (sl >= 5 && memcmp(sp, "joyai", 5) == 0) ||
@@ -141,23 +157,20 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
             }
         } else if (is_tokens && vt == 9) {
             uint32_t et = 0; uint64_t cnt = 0;
-            memcpy(&et, base + pos, 4); pos += 4;
-            memcpy(&cnt, base + pos, 8); pos += 8;
+            if (!tr_bytes(base, size, &pos, &et, 4) || !tr_bytes(base, size, &pos, &cnt, 8) ||
+                et != 8 || cnt == 0 || cnt > (1ULL << 24)) goto fail;
+            free(t->tokens); free(t->tok_ht);
             t->n_vocab = (uint32_t)cnt;
-            t->tokens  = malloc(cnt * sizeof(str_view_t));
+            t->tokens  = malloc((size_t)cnt * sizeof(str_view_t));
             uint32_t ht_sz = next_pow2((uint32_t)(cnt * 2));
-            t->tok_ht      = malloc(ht_sz * sizeof(hash_slot_t));
-            if (!t->tokens || !t->tok_ht) {
-                free(tok_types);
-                jko_tokenizer_free(t);
-                return NULL;
-            }
+            t->tok_ht      = malloc((size_t)ht_sz * sizeof(hash_slot_t));
+            if (!t->tokens || !t->tok_ht) goto fail;
             t->tok_ht_mask = ht_sz - 1;
             for (uint32_t s = 0; s < ht_sz; s++) t->tok_ht[s].id = UINT32_MAX;
 
             for (uint64_t j = 0; j < cnt; j++) {
-                uint64_t sl = 0; memcpy(&sl, base + pos, 8); pos += 8;
-                const char *sp = (const char *)(base + pos); pos += (size_t)sl;
+                const char *sp = NULL; uint64_t sl = 0;
+                if (!tr_str(base, size, &pos, &sp, &sl)) goto fail;
                 t->tokens[j].ptr = sp;
                 t->tokens[j].len = (uint32_t)sl;
                 uint64_t h = fnv1a(sp, (size_t)sl);
@@ -168,21 +181,19 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
             }
         } else if (is_merges && vt == 9) {
             uint32_t et = 0; uint64_t cnt = 0;
-            memcpy(&et, base + pos, 4); pos += 4;
-            memcpy(&cnt, base + pos, 8); pos += 8;
-            uint32_t ht_sz = next_pow2((uint32_t)(cnt * 2));
-            t->merge_ht      = malloc(ht_sz * sizeof(hash_slot_t));
-            if (!t->merge_ht) {
-                free(tok_types);
-                jko_tokenizer_free(t);
-                return NULL;
+            if (!tr_bytes(base, size, &pos, &et, 4) || !tr_bytes(base, size, &pos, &cnt, 8) ||
+                et != 8 || cnt > (1ULL << 24)) goto fail;
+            free(t->merge_ht); t->merge_ht = NULL;
+            if (cnt > 0) {
+                uint32_t ht_sz = next_pow2((uint32_t)(cnt * 2));
+                t->merge_ht      = malloc((size_t)ht_sz * sizeof(hash_slot_t));
+                if (!t->merge_ht) goto fail;
+                t->merge_ht_mask = ht_sz - 1;
+                for (uint32_t s = 0; s < ht_sz; s++) t->merge_ht[s].id = UINT32_MAX;
             }
-            t->merge_ht_mask = ht_sz - 1;
-            for (uint32_t s = 0; s < ht_sz; s++) t->merge_ht[s].id = UINT32_MAX;
-
             for (uint64_t j = 0; j < cnt; j++) {
-                uint64_t sl = 0; memcpy(&sl, base + pos, 8); pos += 8;
-                const char *sp = (const char *)(base + pos); pos += (size_t)sl;
+                const char *sp = NULL; uint64_t sl = 0;
+                if (!tr_str(base, size, &pos, &sp, &sl)) goto fail;
                 uint64_t h = fnv1a(sp, (size_t)sl);
                 uint32_t slot = (uint32_t)h & t->merge_ht_mask;
                 while (t->merge_ht[slot].id != UINT32_MAX) slot = (slot + 1) & t->merge_ht_mask;
@@ -190,50 +201,50 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
                 t->merge_ht[slot].id   = (uint32_t)j;
             }
         } else if (is_token_type && vt == 9) {
-            uint32_t et = 0; uint64_t cnt = 0;
-            memcpy(&et, base + pos, 4); pos += 4;
-            memcpy(&cnt, base + pos, 8); pos += 8;
-            if ((et == 4 || et == 5) && cnt > 0 && cnt <= (1ULL << 22) && pos + cnt * 4ULL <= size) {
+            uint32_t et = 0; uint64_t cnt = 0, tot = 0;
+            if (!tr_bytes(base, size, &pos, &et, 4) || !tr_bytes(base, size, &pos, &cnt, 8)) goto fail;
+            if ((et == 4 || et == 5) && cnt > 0 && cnt <= (1ULL << 22) &&
+                !__builtin_mul_overflow(cnt, 4ULL, &tot) && tot <= size - pos) {
                 free(tok_types);
                 tok_types = calloc((size_t)cnt, 1);
-                if (!tok_types) {
-                    jko_tokenizer_free(t);
-                    return NULL;
-                }
+                if (!tok_types) goto fail;
                 tok_types_cnt = cnt;
                 for (uint64_t j = 0; j < cnt; j++) {
                     int32_t tt = 0;
                     memcpy(&tt, base + pos + (size_t)j * 4, 4);
                     if (tt == 3) tok_types[j] = 1; // GGUF CONTROL token
                 }
-                pos += (size_t)cnt * 4;
+                pos += (size_t)tot;
             } else {
                 static const uint8_t sz_tbl[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
-                if (et < 13 && sz_tbl[et] > 0) pos += (size_t)cnt * sz_tbl[et];
+                if (et < 13 && sz_tbl[et] > 0 && !__builtin_mul_overflow(cnt, (uint64_t)sz_tbl[et], &tot) &&
+                    tr_bytes(base, size, &pos, NULL, (size_t)tot)) {
+                } else goto fail;
             }
         } else {
-            // Skip value
+            static const uint8_t sz_tbl[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
             if (vt == 8) {
-                uint64_t sl = 0; memcpy(&sl, base + pos, 8); pos += 8 + (size_t)sl;
+                const char *sp = NULL; uint64_t sl = 0;
+                if (!tr_str(base, size, &pos, &sp, &sl)) goto fail;
             } else if (vt == 9) {
                 uint32_t et = 0; uint64_t cnt = 0;
-                memcpy(&et, base + pos, 4); pos += 4;
-                memcpy(&cnt, base + pos, 8); pos += 8;
-                static const uint8_t sz_tbl[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+                if (!tr_bytes(base, size, &pos, &et, 4) || !tr_bytes(base, size, &pos, &cnt, 8)) goto fail;
                 if (et < 13 && sz_tbl[et] > 0) {
-                    pos += (size_t)cnt * sz_tbl[et];
+                    uint64_t tot = 0;
+                    if (__builtin_mul_overflow(cnt, (uint64_t)sz_tbl[et], &tot) || !tr_bytes(base, size, &pos, NULL, (size_t)tot)) goto fail;
                 } else if (et == 8) {
                     for (uint64_t j = 0; j < cnt; j++) {
-                        uint64_t sl = 0; memcpy(&sl, base + pos, 8); pos += 8 + (size_t)sl;
+                        const char *sp = NULL; uint64_t sl = 0;
+                        if (!tr_str(base, size, &pos, &sp, &sl)) goto fail;
                     }
-                }
-            } else {
-                static const uint8_t sz_tbl[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
-                if (vt < 13) pos += sz_tbl[vt];
-            }
+                } else goto fail;
+            } else if (vt < 13 && sz_tbl[vt] > 0) {
+                if (!tr_bytes(base, size, &pos, NULL, sz_tbl[vt])) goto fail;
+            } else goto fail;
         }
-        if (pos > size) break;
     }
+
+    if (t->n_vocab == 0 || !t->tokens || !t->tok_ht) goto fail;
 
     t->im_start_id    = tok_lookup(t, "<|im_start|>", 12);
     t->im_end_id      = tok_lookup(t, "<|im_end|>", 10);
@@ -285,6 +296,11 @@ jko_tokenizer_t *jko_tokenizer_load_gguf(const jko_gguf_t *g) {
     }
     free(tok_types);
     return t;
+
+fail:
+    free(tok_types);
+    jko_tokenizer_free(t);
+    return NULL;
 }
 
 void jko_tokenizer_free(jko_tokenizer_t *t) {

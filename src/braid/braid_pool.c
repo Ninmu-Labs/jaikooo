@@ -572,8 +572,8 @@ int braid_pool_sync_misses(braid_pool_t *p, braid_uring_t *u, const braid_layer_
             } else {
                 uint8_t cand_f = cms_est(&p->cms, gidx);
                 uint8_t vict_f = cms_est(&p->cms, (uint32_t)victim);
-                // Admit if candidate frequency beats victim, OR victim is stale (> 16 layers old)
-                if (cand_f > vict_f || (p->tick > p->state[victim].last_tick + 16ULL && cand_f >= vict_f)) {
+                // Admit if candidate frequency beats victim, OR victim is stale (> 128 layers old; > 106-pass loop cycle)
+                if (cand_f > vict_f || (p->tick > p->state[victim].last_tick + 128ULL && cand_f >= vict_f)) {
                     admit = true;
                 }
             }

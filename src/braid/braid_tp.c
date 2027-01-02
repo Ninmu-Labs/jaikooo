@@ -98,34 +98,50 @@ static int send_full_blocking(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
     while (off < len) {
-        ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
+        ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w == 0) return -1;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int pr = poll(&pfd, 1, 120000);
+            if (pr > 0) continue;
+            if (pr < 0 && errno == EINTR) continue;
             return -1;
         }
-        if (w == 0) return -1;
-        off += (size_t)w;
+        return -1;
     }
     return 0;
 }
 
-static int recv_full_blocking(int fd, void *buf, size_t len) {
+static int recv_full_blocking_to(int fd, void *buf, size_t len, int timeout_ms) {
     uint8_t *p = (uint8_t *)buf;
     size_t off = 0;
     while (off < len) {
-        ssize_t r = recv(fd, p + off, len - off, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
+        ssize_t r = recv(fd, p + off, len - off, MSG_DONTWAIT);
+        if (r > 0) { off += (size_t)r; continue; }
+        if (r == 0) return -1;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // Once partial bytes arrive, enforce a finite 120s framing deadline even if idle wait is infinite (-1)
+            int wait_ms = (off == 0) ? timeout_ms : ((timeout_ms < 0 || timeout_ms > 120000) ? 120000 : timeout_ms);
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr > 0) continue;
+            if (pr < 0 && errno == EINTR) continue;
             return -1;
         }
-        if (r == 0) return -1;
-        off += (size_t)r;
+        return -1;
     }
 #ifdef TCP_QUICKACK
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
 #endif
     return 0;
+}
+
+static int recv_full_blocking(int fd, void *buf, size_t len) {
+    return recv_full_blocking_to(fd, buf, len, 120000);
 }
 
 // Fast Zen 5 AVX-512 FP32 -> BF16 round-to-nearest-even packing
@@ -320,7 +336,7 @@ static int exchange_full_duplex_to(int fd, const void *tx, void *rx, size_t len,
 }
 
 static int exchange_full_duplex(int fd, const void *tx, void *rx, size_t len) {
-    return exchange_full_duplex_to(fd, tx, rx, len, 120000, len <= 262144ULL);
+    return exchange_full_duplex_to(fd, tx, rx, len, 120000, len <= 1048576ULL);
 }
 
 static void *tp_s2_worker(void *arg) {
@@ -346,7 +362,7 @@ static void *tp_s2_worker(void *arg) {
 }
 
 static int exchange_striped(braid_tp_t *tp, const void *tx, void *rx, size_t len) {
-    if (!tp->s2_alive || tp->fd2 < 0 || len < 131072ULL) {
+    if (!tp->s2_alive || tp->fd2 < 0 || len < 32768ULL) {
         return exchange_full_duplex(tp->fd, tx, rx, len);
     }
     size_t half = (len >> 1) & ~63ULL;
@@ -551,7 +567,7 @@ static int do_allreduce_sum_sync(braid_tp_t *tp, float *buf, size_t n) {
             if (allreduce_q8_pipelined(tp, buf, n_blks) != 0) return -1;
         } else {
             f32_to_q8_128_vec(buf, tp->tx_buf, n_blks);
-            if (exchange_full_duplex(tp->fd, tp->tx_buf, tp->rx_buf, wire_bytes) != 0) return -1;
+            if (exchange_striped(tp, tp->tx_buf, tp->rx_buf, wire_bytes) != 0) return -1;
             q8_128_sum_to_f32_vec(tp->tx_buf, tp->rx_buf, buf, n_blks);
         }
     } else if (tp->wire_mode == TP_WIRE_BF16) {
@@ -560,11 +576,11 @@ static int do_allreduce_sum_sync(braid_tp_t *tp, float *buf, size_t n) {
         } else {
             uint16_t *tx16 = (uint16_t *)tp->tx_buf;
             f32_to_bf16_vec(buf, tx16, n);
-            if (exchange_full_duplex(tp->fd, tp->tx_buf, tp->rx_buf, wire_bytes) != 0) return -1;
+            if (exchange_striped(tp, tp->tx_buf, tp->rx_buf, wire_bytes) != 0) return -1;
             bf16_sum_to_f32_vec(tx16, (const uint16_t *)tp->rx_buf, buf, n);
         }
     } else {
-        if (exchange_full_duplex(tp->fd, buf, tp->rx_buf, wire_bytes) != 0) return -1;
+        if (exchange_striped(tp, buf, tp->rx_buf, wire_bytes) != 0) return -1;
         const float *peer = (const float *)tp->rx_buf;
         for (size_t i = 0; i < n; i++) buf[i] += peer[i];
     }
@@ -585,7 +601,7 @@ int braid_tp_allreduce_prepacked_q8(braid_tp_t *tp, const uint8_t *tx_q8, float 
         tp->tx_buf  = realloc(tp->tx_buf, tp->buf_cap);
         tp->rx_buf  = realloc(tp->rx_buf, tp->buf_cap);
     }
-    if (exchange_full_duplex(tp->fd, tx_q8, tp->rx_buf, wire_bytes) != 0) return -1;
+    if (exchange_striped(tp, tx_q8, tp->rx_buf, wire_bytes) != 0) return -1;
     q8_128_sum_to_f32_vec(tx_q8, tp->rx_buf, dst_f32, n_blks);
     tp->comm_ns += tp_now_ns() - t0;
     return 0;
@@ -644,8 +660,14 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
             return NULL;
         }
         fprintf(stderr, "  [TP=2 Rank 0] Listening on %s:%d for Rank 1...\n", host[0] ? host : "0.0.0.0", port);
-        fd  = accept(sfd, NULL, NULL);
-        fd2 = (fd >= 0) ? accept(sfd, NULL, NULL) : -1;
+        fd = accept(sfd, NULL, NULL);
+        if (fd >= 0) {
+            // Bound 2nd-socket accept so a wedged or mismatched peer cannot block Rank 0 indefinitely
+            struct pollfd pfd = { .fd = sfd, .events = POLLIN };
+            int pr = poll(&pfd, 1, 60000);
+            if (pr > 0) fd2 = accept(sfd, NULL, NULL);
+            else fprintf(stderr, "  [TP=2 Rank 0] Timed out waiting for 2nd stripe socket\n");
+        }
         close(sfd);
         if (fd < 0 || fd2 < 0) { perror("tp accept"); if (fd >= 0) close(fd); if (fd2 >= 0) close(fd2); return NULL; }
     } else {
@@ -710,6 +732,23 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
     if (pthread_create(&tp->s2_thr, NULL, tp_s2_worker, tp) == 0) {
         tp->s2_alive = true;
     }
+    // Negotiate striping agreement so both ranks use identical single- vs dual-socket framing!
+    uint32_t s2_tx = tp->s2_alive ? 1U : 0U, s2_rx = 0U;
+    if (exchange_full_duplex_to(fd, &s2_tx, &s2_rx, sizeof(s2_tx), 30000, false) != 0) {
+        braid_tp_close(tp);
+        return NULL;
+    }
+    if (s2_rx == 0U && tp->s2_alive) {
+        pthread_mutex_lock(&tp->s2_mu);
+        tp->s2_quit = true;
+        pthread_cond_signal(&tp->s2_cv_go);
+        pthread_mutex_unlock(&tp->s2_mu);
+        pthread_join(tp->s2_thr, NULL);
+        pthread_mutex_destroy(&tp->s2_mu);
+        pthread_cond_destroy(&tp->s2_cv_go);
+        pthread_cond_destroy(&tp->s2_cv_done);
+        tp->s2_alive = false;
+    }
     pthread_mutex_init(&tp->async_mu, NULL);
     pthread_cond_init(&tp->async_cv_go, NULL);
     pthread_cond_init(&tp->async_cv_done, NULL);
@@ -717,8 +756,8 @@ braid_tp_t *braid_tp_init(uint32_t rank, uint32_t world, const char *bind_or_pee
         tp->async_alive = true;
     }
     const char *wname = (eff_mode == TP_WIRE_Q8) ? "Q8_128 1.03B" : (eff_mode == TP_WIRE_BF16 ? "BF16 2B" : "FP32 exact");
-    fprintf(stderr, "  [TP=2 Rank %u] Link READY (%s AllReduce, 2-sock striped + 350us spin + async overlap)\n",
-            rank, wname);
+    fprintf(stderr, "  [TP=2 Rank %u] Link READY (%s AllReduce, %s + 350us spin + async overlap)\n",
+            rank, wname, tp->s2_alive ? "2-sock striped" : "1-sock");
     return tp;
 }
 
@@ -726,8 +765,15 @@ uint32_t braid_tp_wire_mode(const braid_tp_t *tp) {
     return tp ? tp->wire_mode : TP_WIRE_FP32;
 }
 
+bool braid_tp_is_striped(const braid_tp_t *tp) {
+    return tp && tp->s2_alive && tp->fd2 >= 0;
+}
+
 void braid_tp_close(braid_tp_t *tp) {
     if (!tp) return;
+    // Interrupt any blocked socket I/O before joining worker threads so shutdown never hangs on a stalled peer!
+    if (tp->fd  >= 0) shutdown(tp->fd, SHUT_RDWR);
+    if (tp->fd2 >= 0) shutdown(tp->fd2, SHUT_RDWR);
     if (tp->async_alive) {
         pthread_mutex_lock(&tp->async_mu);
         while (tp->async_busy) pthread_cond_wait(&tp->async_cv_done, &tp->async_mu);
@@ -870,6 +916,11 @@ int braid_tp_send_cmd(braid_tp_t *tp, const braid_tp_msg_t *msg) {
 int braid_tp_recv_cmd(braid_tp_t *tp, braid_tp_msg_t *msg) {
     if (!tp) return -1;
     return recv_full_blocking(tp->fd, msg, sizeof(*msg));
+}
+
+int braid_tp_recv_cmd_wait(braid_tp_t *tp, braid_tp_msg_t *msg, int timeout_ms) {
+    if (!tp) return -1;
+    return recv_full_blocking_to(tp->fd, msg, sizeof(*msg), timeout_ms);
 }
 
 int braid_tp_send_bytes(braid_tp_t *tp, const void *buf, size_t len) {
