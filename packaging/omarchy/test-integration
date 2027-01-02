@@ -47,6 +47,7 @@ cat > "$prefix/bin/jaikooo" <<'STUB'
 printf '%s\n' "$(basename "$0")" "$@"
 STUB
 cp "$prefix/bin/jaikooo" "$prefix/bin/jaikooo-braid"
+cp "$prefix/bin/jaikooo" "$prefix/bin/jaikooo-glimmer"
 cat > "$prefix/bin/systemctl" <<'STUB'
 #!/bin/bash
 [[ $* == "--user daemon-reload" ]]
@@ -85,6 +86,22 @@ diff -u <(printf '%s\n' jaikooo-braid serve "$tmp/model with spaces" --bind 127.
     --sessions 4 --draft "$tmp/draft" --hsaco "$prefix/share/jaikooo/ds41_kernels.hsaco" \
     --vram-gib 2 --uma-gib max --tp-int8) "$tmp/braid"
 if env -i PATH="$PATH" JAIKOOO_ENGINE=braid JAIKOOO_MODEL="$tmp" JAIKOOO_SESSIONS=5 "$serve"; then
+    exit 1
+else
+    [[ $? == 78 ]]
+fi
+if env -i PATH="$PATH" JAIKOOO_ENGINE=braid JAIKOOO_MODEL="$tmp/model with spaces" JAIKOOO_STATELESS=1 "$serve"; then
+    exit 1
+else
+    [[ $? == 78 ]]
+fi
+touch "$tmp/api.token"
+env -i PATH="$PATH" JAIKOOO_ENGINE=glimmer JAIKOOO_MODEL="$tmp/model with spaces" \
+    JAIKOOO_DRAFT="$tmp/draft" JAIKOOO_AUTH_TOKEN_FILE="$tmp/api.token" JAIKOOO_STATELESS=1 JAIKOOO_TP_PEER="10.0.0.1:19420" "$serve" > "$tmp/glimmer"
+diff -u <(printf '%s\n' jaikooo-glimmer serve --bind 127.0.0.1 --port 11434 \
+    --sessions 4 --draft "$tmp/draft" --auth-token-file "$tmp/api.token" --stateless -m "$tmp/model with spaces" \
+    --tp 2 --rank 0 --peer 10.0.0.1:19420 --tp-wire q8) "$tmp/glimmer"
+if env -i PATH="$PATH" JAIKOOO_ENGINE=glimmer JAIKOOO_MODEL="$tmp/model with spaces" JAIKOOO_SESSIONS=5 "$serve"; then
     exit 1
 else
     [[ $? == 78 ]]
@@ -136,16 +153,20 @@ for path, want in {"/m/a/Qwen-4-35B.gguf": "Qwen4", "/m/qwen4/target.jko": "Qwen
 PY
     refuses() { if jaikooo-startup "$@" >/dev/null 2>&1; then echo "Expected a failure: $*" >&2; exit 1; fi; }
     [[ $(jaikooo-startup status --json) == '{"enabled": false, "model": ""}' ]]
-    # Qwen4, Inkling, DeepSeek once, and the one Nano model its unit names.
-    [[ $(jaikooo-startup list | wc -l) == 4 ]]
+    # Qwen4, Inkling, DeepSeek once, both Glimmer models, and the one Nano model its unit names.
+    [[ $(jaikooo-startup list | wc -l) == 6 ]]
     jaikooo-startup set qwen4 >/dev/null
     [[ $(ls "$STATE") == jaikooo.service ]]
     grep -qx "JAIKOOO_MODEL=$HOME/models/m/Qwen4-A-lossless.jko" "$HOME/.config/jaikooo/env"
     jaikooo-startup set nemochonk >/dev/null
     [[ $(ls "$STATE") == jaikooo-nano.service ]]
     [[ $(jaikooo-startup status --json) == '{"enabled": true, "model": "NemoChonk-Nano X"}' ]]
-    refuses set glimmer
-    refuses set target
+    jaikooo-startup set muse-glimmer >/dev/null
+    [[ $(ls "$STATE") == jaikooo.service ]]
+    grep -qx "JAIKOOO_ENGINE=glimmer" "$HOME/.config/jaikooo/env"
+    grep -qx "JAIKOOO_MODEL=$HOME/models/m/Muse-Glimmer-C.gguf" "$HOME/.config/jaikooo/env"
+    jaikooo-startup set nemochonk >/dev/null
+    refuses set llama
     refuses set n
     [[ $(ls "$STATE") == jaikooo-nano.service ]]
     printf '0\n\n' | jaikooo-startup choose >/dev/null

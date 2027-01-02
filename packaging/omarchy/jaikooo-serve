@@ -24,9 +24,16 @@ if [[ -n $draft ]]; then
     [[ -f $draft && -r $draft ]] || fail "Unreadable draft model"
     args+=(--draft "$draft")
 fi
+if [[ -n ${JAIKOOO_AUTH_TOKEN_FILE:-} ]]; then
+    [[ -f $JAIKOOO_AUTH_TOKEN_FILE && -r $JAIKOOO_AUTH_TOKEN_FILE ]] || fail "Unreadable auth token file"
+    args+=(--auth-token-file "$JAIKOOO_AUTH_TOKEN_FILE")
+fi
+stateless=${JAIKOOO_STATELESS:-0}
+[[ $stateless == 0 || $stateless == 1 ]] || fail "Set JAIKOOO_STATELESS to 0 or 1"
 case ${JAIKOOO_ENGINE:-core} in
     core)
         [[ $sessions =~ ^[1-8]$ ]] || fail "Core supports 1–8 sessions"
+        [[ $stateless == 1 ]] && args+=(--stateless)
         if [[ -n $model ]]; then
             [[ -f $model && -r $model ]] || fail "Unreadable model. Run jaikooo use first."
             args+=(-m "$model")
@@ -36,6 +43,7 @@ case ${JAIKOOO_ENGINE:-core} in
     braid)
         [[ -n $model && -r $model ]] || fail "Select a braid model with jaikooo use first."
         [[ $sessions =~ ^[1-4]$ ]] || fail "Braid supports 1–4 sessions"
+        [[ $stateless == 0 ]] || fail "Braid does not support JAIKOOO_STATELESS=1"
         kernel="$prefix/share/jaikooo/ds41_kernels.hsaco"
         [[ -r $kernel ]] || fail "Missing $kernel"
         uma=${JAIKOOO_UMA_GIB:-auto}
@@ -52,5 +60,20 @@ case ${JAIKOOO_ENGINE:-core} in
         esac
         exec "${JAIKOOO_BRAID_BIN:-$prefix/bin/jaikooo-braid}" serve "$model" "${args[@]}"
         ;;
-    *) fail "Set JAIKOOO_ENGINE to core or braid" ;;
+    glimmer)
+        [[ -n $model && -f $model && -r $model ]] || fail "Select a glimmer model with jaikooo use first."
+        [[ $sessions =~ ^[1-4]$ ]] || fail "Glimmer supports 1–4 sessions"
+        [[ $stateless == 1 ]] && args+=(--stateless)
+        args+=(-m "$model")
+        tp_peer=${JAIKOOO_TP_PEER:-${JAIKOOO_TP_LISTEN:-}}
+        if [[ -n $tp_peer ]]; then
+            args+=(--tp 2 --rank 0 --peer "$tp_peer")
+            case ${JAIKOOO_TP_WIRE:-q8} in
+                fp32|bf16|q8|int8) args+=(--tp-wire "${JAIKOOO_TP_WIRE:-q8}") ;;
+                *) fail "Set JAIKOOO_TP_WIRE to fp32, bf16, or q8" ;;
+            esac
+        fi
+        exec "${JAIKOOO_GLIMMER_BIN:-$prefix/bin/jaikooo-glimmer}" serve "${args[@]}"
+        ;;
+    *) fail "Set JAIKOOO_ENGINE to core, braid, or glimmer" ;;
 esac

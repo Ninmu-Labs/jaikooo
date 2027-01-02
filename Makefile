@@ -164,8 +164,8 @@ OMARCHY_DIR := packaging/omarchy
 STAGE := $(DESTDIR)$(PREFIX)
 UNITDIR ?= $(if $(filter /usr,$(PREFIX)),lib,share)/systemd/user
 
-install: all lib braid nano
-	install -Dm755 -t "$(STAGE)/bin" $(TARGET) $(BRAID) $(NANO) tools/jaikooo-hub tools/jaikooo-braid-pack
+install: all lib braid nano glimmer
+	install -Dm755 -t "$(STAGE)/bin" $(TARGET) $(BRAID) $(NANO) $(GLIMMER) tools/jaikooo-hub tools/jaikooo-braid-pack
 	install -Dm644 -t "$(STAGE)/share/jaikooo" $(HSACO_DS41) $(HSACO0)
 	install -Dm755 $(SHLIB) "$(STAGE)/lib/libjaikooo.so.1"
 	ln -sf libjaikooo.so.1 "$(STAGE)/lib/libjaikooo.so"

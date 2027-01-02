@@ -63,6 +63,10 @@ def classify_repo(repo_id: str, tags: list[str]) -> str:
     low = (repo_id + " " + " ".join(tags or [])).lower()
     if "deepseek-v4" in low or "deepseek_v4" in low:
         return "jaikooo-braid:DS41"
+    if "glimmer" in low:
+        return "jaikooo-glimmer"
+    if "nemochonk-nano" in low or "mistral-5-nano" in low or "mistral5-nano" in low:
+        return "jaikooo-nano"
     if "dflash" in low:
         return "jaikooo:DFlash2"
     if "dspark" in low:
@@ -456,7 +460,7 @@ def cmd_list(args) -> int:
     print("--------------------------------------------------------------------------------------------")
     print(f"  Active default : {cur or '(auto: Swift-Qwen4 if present)'}")
     print(f"  Active drafter : {cur_draft or '(none)'}")
-    print("  Switch model   : jaikooo use <path | swift | qwen4 | inkling> [--restart]")
+    print("  Switch model   : jaikooo use <path | swift | qwen4 | inkling | glimmer | deepseek> [--restart]")
     return 0
 
 
@@ -480,6 +484,8 @@ def cmd_use(args) -> int:
                 [m["path"] for m in models if m["kind"] == "Braid-DS41"],
                 key=lambda p: ("1214" not in os.path.basename(p).lower(), p),
             )
+        elif q in ("glimmer", "muse", "muse-glimmer"):
+            cands = [m["path"] for m in models if m["kind"] == "Glimmer"]
         else:
             cands = [m["path"] for m in models if q in m["path"].lower()]
         if not cands:
@@ -490,6 +496,8 @@ def cmd_use(args) -> int:
     # Auto-detect matching drafter unless overridden
     kind = model_kind(chosen)
     is_braid = kind == "Braid-DS41"
+    is_glimmer = kind == "Glimmer"
+    engine = "braid" if is_braid else "glimmer" if is_glimmer else "core"
     draft_path = ""
     if args.draft:
         if args.draft.lower() != "none":
@@ -504,7 +512,7 @@ def cmd_use(args) -> int:
             draft_path = same_dir[0]
         if not draft_path and not is_braid:
             # Elsewhere, take only a drafter made for the same model family.
-            family = "inkling" if want == "dspark" else "qwen4"
+            family = "inkling" if want == "dspark" else ("glimmer" if is_glimmer else "qwen4")
             for d in drafts:
                 if want in os.path.basename(d).lower() and family in os.path.basename(d).lower():
                     draft_path = d
@@ -516,7 +524,7 @@ def cmd_use(args) -> int:
     os.makedirs(os.path.dirname(ENV_PATH), exist_ok=True)
     with open(ENV_PATH, "w", encoding="utf-8") as f:
         f.write("# jaikooo default model configuration (managed by jaikooo-hub)\n")
-        f.write(f"JAIKOOO_ENGINE={'braid' if is_braid else 'core'}\n")
+        f.write(f"JAIKOOO_ENGINE={engine}\n")
         f.write(f"JAIKOOO_MODEL={chosen}\n")
         if draft_path:
             f.write(f"JAIKOOO_DRAFT={draft_path}\n")
@@ -571,7 +579,7 @@ def main() -> int:
     p_l.set_defaults(func=cmd_list)
 
     p_u = sub.add_parser("use", help="Set active default model (and auto-match drafter) in ~/.config/jaikooo/env")
-    p_u.add_argument("model", help="Model path or alias (e.g. swift, qwen4, inkling, or /path/to/model.jko)")
+    p_u.add_argument("model", help="Model path or alias (e.g. swift, qwen4, inkling, glimmer, deepseek, or /path/to/model.jko)")
     p_u.add_argument("--draft", default="", help="Override speculative drafter path, or 'none' to disable")
     p_u.add_argument("--restart", action="store_true", help="Restart jaikooo.service after switching")
     p_u.set_defaults(func=cmd_use)

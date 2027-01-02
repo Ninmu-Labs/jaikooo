@@ -12,10 +12,10 @@ Four native Linux engines use C23 and hand-tuned `gfx1151` GPU kernels through A
 
 | Engine | Models | Strix Halo PCs | Binary |
 | :--- | :--- | :---: | ---: |
-| `jaikooo-glimmer` | Meta Muse Glimmer 1.5 + DFlash-2 | 1–2 | 155 KiB |
-| `jaikooo-nano` | Mistral 5 Nano (95B-A7B) | 1–2 | 171 KiB |
-| `jaikooo-braid` | DeepSeek-V4.1-Flash (763B MoE) | 1–2 | 480 KiB |
-| `jaikooo` | Qwen4-35B-A3B and Inkling 2 Mini | 1 | 359 KiB |
+| `jaikooo-glimmer` | Meta Muse Glimmer 1.5 + DFlash-2 | 1–2 | 163 KiB |
+| `jaikooo-nano` | Mistral 5 Nano (95B-A7B) | 1–2 | 179 KiB |
+| `jaikooo-braid` | DeepSeek-V4.1-Flash (763B MoE) | 1–2 | 495 KiB |
+| `jaikooo` | Qwen4-35B-A3B and Inkling 2 Mini | 1 | 371 KiB |
 
 Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
@@ -30,13 +30,14 @@ Built by [Ninmu Labs](https://jaik.ooo) in London. MIT licensed.
 
 ## Highlights
 
-- **Muse Glimmer 1.5** runs a dense 30B target and a five-layer drafter in 155 KiB of engine code. The 27 core LLVM IR kernels and five DFlash-2 kernels compile with zero scratch spills. GQA-16 WMMA FlashAttention-2 cuts single-PC 32K prefill from 134.0 s to 53.8 s. The OpenAI-compatible server translates native ATEM tool calls, pools up to four concurrent KV sessions (`--sessions 1..4`), and uses rolling host-RAM SWA checkpoints for bit-exact multi-turn prefix reuse.
-- **Compact Linux binaries** link against `libhsa-runtime64` and `libzstd`. Model files are separate. The core `jaikooo` server cold-starts in 1.7 s and its shared library `libjaikooo.so` is 290.5 KiB.
+- **Muse Glimmer 1.5** runs a dense 30B target and a five-layer drafter in 163 KiB of engine code. The 27 core LLVM IR kernels and five DFlash-2 kernels compile with zero scratch spills. GQA-16 WMMA FlashAttention-2 cuts single-PC 32K prefill from 134.0 s to 53.8 s. The OpenAI-compatible server translates native ATEM tool calls, pools up to four concurrent KV sessions (`--sessions 1..4`), and uses rolling host-RAM SWA checkpoints for bit-exact multi-turn prefix reuse.
+- **Compact Linux binaries** link against `libhsa-runtime64` and `libzstd`. Model files are separate. The core `jaikooo` server cold-starts in 1.7 s and its shared library `libjaikooo.so` is 298.5 KiB.
 - **Two-machine 763B MoE over one cable:** `jaikooo-braid` runs DeepSeek-V4.1-Flash-1214 directly from stock GGUFs at 37.0 tok/s on one Strix Halo, or 47.3–87.4 tok/s decode and 928.8–952.3 pp/s prefill across two machines over a single 80 Gbps USB4 cable on a stock Linux kernel, with 4-slot continuous batching.
 - **Two-machine 95B Mistral 5 Nano (`jaikooo-nano`, `v2.14.0`):** Runs unmodified stock `MXFP4` + lossless `Q8_0` weights in a 171 KiB binary across 1× (`124.5–149.7 tok/s`) or 2× Strix Halos over one 80 Gbps USB4 cable (`187.6 tok/s` repo edits, `182.6 tok/s` at 30.6K context, `225.5 tok/s` `S=8`, `955–1,076 pp/s` prefill, `~31 GiB` GTT/node) with **93.0% (40/42)** on 64K autonomous multi-file coding and bit-identical 1-node/2-node greedy parity (`451730eb569fd246`).
 - **Higher precision and efficiency on single-node models:** On Qwen4-35B-A3B, `jaikooo` preserves lossless Q8_0 dense weights, passes executable coding tests where lower-precision `UD-Q4_K_XL` fails, and returns the first warm token sooner at lower power than `gufo`. On Inkling 2 Mini, `jaikooo` uses 235 MiB of host RAM and completes our 10-turn agentic suite 1.38× faster.
 - **4 GiB BIOS VRAM reservation:** A 4 GiB BIOS carve-out lets the GPU use up to 115.5 GiB of shared GTT memory on 128 GB machines, fitting up to 1M context (`--kv-q4`) in 23.66 GiB UMA with zero KV spill.
 - **OpenAI API and native library:** Streaming `/v1/chat/completions`, native `tools` (including incremental streaming DeepSeek-V4.1 DSML tool calling in `jaikooo-braid`), strict `json_schema` decoding at 188.8 tok/s, GPU vision (`--mmproj`), multi-session continuous batching with CoW/rolling KV prefix caching, `/v1/sessions/reset`, `/metrics`, `--telemetry-log`, and C, Python (`ctypes`), and Rust bindings.
+- **Hardened local serving (`v2.17.0`):** Optional constant-time bearer authentication (`--auth-token-file`, `0600`/`0400` secret file, wildcard CORS omitted when auth is active), stateless mode (`--stateless` or per-request `"cache_prompt": false`) to disable cross-request KV prefix reuse, plain-text chat tokenization immune to control-token smuggling, per-request `json_schema` isolation, and immediate server-side cancellation when HTTP clients disconnect.
 
 ## Quick Start
 
@@ -59,8 +60,6 @@ cd jaikooo
 make all lib braid nano glimmer
 make verify
 make install PREFIX="$HOME/.local"
-# The install target currently covers the other three engines.
-install -Dm755 build/jaikooo-glimmer "$HOME/.local/bin/jaikooo-glimmer"
 export PATH="$HOME/.local/bin:$PATH"
 
 jaikooo doctor
@@ -208,6 +207,21 @@ jaikooo-glimmer worker -m "$MODEL" --draft "$DRAFT" --ctx 36864 \
 
 To benchmark the pair, replace `serve` with `suite` and `--ctx 36864 --port 11438` with `--long` on rank 0. Start the same worker on rank 1. Use the same wire format on both PCs.
 
+### 6. Security & Stateless Serving (`v2.17.0`)
+
+All four HTTP servers (`jaikooo`, `jaikooo-braid`, `jaikooo-nano`, `jaikooo-glimmer`) support hardened local and multi-user deployments out of the box:
+
+- **Bearer authentication (`--auth-token-file <path>`):** Reads a shared secret from a regular file with `0600` or `0400` permissions, compares tokens in constant time, rejects duplicate `Authorization` headers, exempts only exact `GET /health`, and automatically omits `Access-Control-Allow-Origin: *` when enabled.
+- **Stateless / zero-prefix-reuse mode (`--stateless` or `"cache_prompt": false`):** Supported on `jaikooo`, `jaikooo-nano`, and `jaikooo-glimmer`. Ensures prompts and KV caches are never carried over between requests on shared deployments.
+- **Control-token smuggling immunity & disconnect cancellation:** User, system, and tool payloads are tokenized strictly as plain text so injected special tokens (`<|eot|>`, `<|im_end|>`, `[TOOL_CALLS]`, etc.) cannot hijack chat roles; client socket EOF cancels in-flight generation immediately.
+
+```bash
+# Create a 0600 bearer secret and run stateless + authenticated
+umask 077 && openssl rand -hex 32 > ~/.config/jaikooo/api.token
+jaikooo-glimmer serve -m "$MODEL" --draft "$DRAFT" \
+  --auth-token-file ~/.config/jaikooo/api.token --stateless --port 11438
+```
+
 ## Benchmarks
 
 ### Meta Muse Glimmer 1.5 (30B dense + DFlash-2)
@@ -342,13 +356,13 @@ More write-ups and methodology notes are published at [jaik.ooo/blog](https://ja
 
 Use the OpenAI-compatible HTTP endpoint at `http://127.0.0.1:11434/v1`, or link the engine directly into your application:
 
-- **C / C++:** [`include/jaikooo.h`](include/jaikooo.h) (`libjaikooo.so` 290.5 KiB, `libjaikooo.a`, and `jaikooo.pc`)
+- **C / C++:** [`include/jaikooo.h`](include/jaikooo.h) (`libjaikooo.so` 298.5 KiB, `libjaikooo.a`, and `jaikooo.pc`)
 - **Python:** Zero-dependency `ctypes` bindings in [`bindings/python/`](bindings/python/)
 - **Rust:** Safe crate in [`bindings/rust/`](bindings/rust/)
 
 ## Optional Omarchy Linux Integration
 
-The optional Omarchy integration adds a native Qt Quick chat app (`jaikooo-chat`), a 4-check CLI sanity harness (`jaikooo-sanity`), a Quickshell top-bar widget, a `systemd --user` service supporting both `jaikooo` and `jaikooo-braid`, and a Hyprland Lua shortcut — adding 0 bytes to `jaikooo`.
+The optional Omarchy integration adds a native Qt Quick chat app (`jaikooo-chat`), a 4-check CLI sanity harness (`jaikooo-sanity`), a Quickshell top-bar widget, a `systemd --user` service supporting `jaikooo`, `jaikooo-braid`, and `jaikooo-glimmer`, and a Hyprland Lua shortcut — adding 0 bytes to `jaikooo`.
 
 ```bash
 # Build and verify the native Omarchy chat app, plugin, and sanity harness
@@ -375,7 +389,7 @@ Full integration details live in [`packaging/omarchy/README.md`](packaging/omarc
 
 | Subsystem | Strix Halo Hardware | Role in `jaikooo` |
 | :--- | :--- | :--- |
-| **GPU (`gfx1151`)** | RDNA 3.5, 40 CUs, Wave32, `v_dot4`, `v_wmma` | 352 zero-spill AMDGCN kernels (INT8/FP16 WMMA, FlashAttention-2, Flash-MLA, GDN/GDP, MXFP4 MoE, GPU drafters) |
+| **GPU (`gfx1151`)** | RDNA 3.5, 40 CUs, Wave32, `v_dot4`, `v_wmma` | 391 zero-spill AMDGCN kernels (INT8/FP16 WMMA, FlashAttention-2, Flash-MLA, GDN/GDP, MXFP4 MoE, GPU drafters) |
 | **CPU (`znver5`)** | Zen 5, 16C/32T, 64 MB L3, AVX-512 | `< 5 µs` KFD AQL doorbell dispatch, async 16-thread AVX-512 PLE gather, BPE tokenizer, CoW Radix KV manager |
 | **Memory (UMA)** | 128 GB 256-bit LPDDR5X-8000 (217.4 GB/s measured) | 4 GiB BIOS VRAM reservation + up to 115.5 GiB shared GTT; auto-`mlock` pinned weights and paged KV pools |
 | **NPU (`amdxdna`)** | XDNA 2, 50 TOPS (`/dev/accel/accel0`) | Audited by `jaikooo doctor`; planned for low-power background drafting and embeddings |
@@ -385,7 +399,7 @@ Run `make verify` to execute the verification suite (CI runs the non-GPU subset 
 <details>
 <summary>Verification suite breakdown</summary>
 
-- **ISA & barrier audit:** Checks all 352 compiled `gfx1151` kernels for zero scratch spills (`private_segment_fixed_size == 0`) and audits HSA shared-scratch barriers.
+- **ISA & barrier audit:** Checks all 391 compiled `gfx1151` kernels for zero scratch spills (`private_segment_fixed_size == 0`) and audits HSA shared-scratch barriers.
 - **Exhaustive state-machine model checkers:** 3 BFS checkers covering 41,122 states across the speculative 9-slot ring, paged KV manager, and continuous-batching CoW reference counts.
 - **Z3 SMT proofs:** 25 universal theorem groups covering swizzle/dequant bijections, causal bounds, LDS tiling race-freedom, and KV conservation (runs when `z3` is installed).
 - **Sanitizers & fuzzing:** 380+ hostile inputs (including JPEG, PNG, and JSON-Schema PDA) tested under ASan/UBSan/LSan.

@@ -15,7 +15,8 @@ BarWidget {
   property var servers: [
     { port: 11434, units: ["user/jaikooo.service", "system/jaikooo-serve.service"] },
     { port: 11435, units: ["system/jaikooo-braid.service"] },
-    { port: 11437, units: ["user/jaikooo-nano.service"] }
+    { port: 11437, units: ["user/jaikooo-nano.service"] },
+    { port: 11438, units: [] }
   ]
   property bool popupOpen: false
   property bool liveBarEnabled: setting("live", true) !== false
@@ -130,6 +131,7 @@ BarWidget {
     property bool busy: false
     property bool braid: false
     property bool nano: false
+    property bool glimmer: false
     property string name: ""
     property real tps: 0
     property real memory: 0
@@ -167,8 +169,8 @@ BarWidget {
     }
     // A server deep in a long prompt can miss a reply or two, so one timeout does not mean it stopped.
     function missed(curlCode) {
-      // Nano only answers between requests, so a timeout (not a refused connection) means it is generating.
-      if (nano && online && curlCode === 28) { busy = true; root.summarize(); return }
+      // Nano and Glimmer only answer between requests, so a timeout (not a refused connection) means generating.
+      if ((nano || glimmer) && online && curlCode === 28) { busy = true; root.summarize(); return }
       misses++
       if (misses >= 3 || !online) { online = false; busy = false; lastTokens = -1 }
       root.summarize()
@@ -181,7 +183,7 @@ BarWidget {
       memory = root.metric(braid ? d.memory_gib : d.vram_gib)
       resident = root.metric(d.resident_pct)
       if (braid) busy = root.metric(d.active_slots) > 0
-      else if (nano) busy = false
+      else if (nano || glimmer) busy = false
       else {
         const tokens = root.metric(d.generated_tokens) + root.metric(d.context_pos)
         busy = lastTokens >= 0 && tokens !== lastTokens && tokens > 0
@@ -198,7 +200,8 @@ BarWidget {
         if (!d || d.status !== "ok") { server.missed(curlCode); return }
         server.braid = d.engine === "jaikooo-braid"
         server.nano = d.engine === "jaikooo-nano"
-        if (server.braid || server.nano) server.update(d, curlCode)
+        server.glimmer = d.engine === "jaikooo-glimmer"
+        if (server.braid || server.nano || server.glimmer) server.update(d, curlCode)
         else telemetry.running = true
       }
     }
@@ -526,7 +529,7 @@ BarWidget {
         }
         Button {
           readonly property var core: root.rows.length > 0 ? root.rows[0] : null
-          visible: core !== null && core.online && !core.braid
+          visible: core !== null && core.online && !core.braid && !core.glimmer
           bordered: true
           text: strings.t("web")
           onClicked: root.launch("omarchy-launch-browser http://127.0.0.1:" + core.port + "/")

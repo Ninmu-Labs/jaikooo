@@ -13,7 +13,7 @@ import sys
 
 CORE, NANO = "jaikooo.service", "jaikooo-nano.service"
 CONFIG = os.path.expanduser("~/.config/jaikooo")
-CORE_KINDS = ("Qwen4", "Swift-Qwen4", "Inkling2", "Braid-DS41")
+CORE_KINDS = ("Qwen4", "Swift-Qwen4", "Inkling2", "Braid-DS41", "Glimmer")
 USAGE = "Usage: jaikooo-startup [status [--json] | list | set <model> | off | choose]"
 
 
